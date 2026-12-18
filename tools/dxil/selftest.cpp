@@ -1,0 +1,545 @@
+// tools/dxil/selftest.cpp — prueba manual de mesh_dxil (no se compila por
+// CMake; ver tools/dxil/README.md). Uso:
+//   cl ... selftest.cpp <obj mesh_dxil> /Fe selftest.exe
+//   selftest.exe <dir con ms.cso y ps.cso>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "dxil_converter.h"
+#include "dxc_com.h"
+#include "llvm_ir.h"
+
+using namespace mh::dxil;
+
+static std::vector<uint8_t> ReadAll(const char* path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return {};
+    std::streamoff sz = in.tellg();
+    std::vector<uint8_t> v(static_cast<size_t>(sz));
+    in.seekg(0);
+    in.read(reinterpret_cast<char*>(v.data()), sz);
+    return v;
+}
+
+static bool Contains(const std::string& s, const char* needle) {
+    return s.find(needle) != std::string::npos;
+}
+
+static size_t CountOccurrences(const std::string& s, const char* needle) {
+    size_t n = 0, pos = 0;
+    const size_t len = std::strlen(needle);
+    while ((pos = s.find(needle, pos)) != std::string::npos) {
+        ++n;
+        pos += len;
+    }
+    return n;
+}
+
+static bool ReadTextFile(const std::wstring& path, std::string& out) {
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    if (!in) return false;
+    out.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return true;
+}
+
+// Contrato §3.6 sin DXC: ambas rutas de topologia (request registro
+// 3=TRIANGLE y metadata DXIL 2=TRIANGLE) comparten predicado y E_INVALIDARG.
+static bool RunTopologyContractPure() {
+    const bool reqOk = IsTriangleOutputTopology(3) && !IsTriangleOutputTopology(0) &&
+                       !IsTriangleOutputTopology(1) && !IsTriangleOutputTopology(2) &&
+                       !IsTriangleOutputTopology(4) && !IsTriangleOutputTopology(0xFFFFu);
+    const bool msOk = IsTriangleMsTopology(2) && !IsTriangleMsTopology(0) && !IsTriangleMsTopology(1) &&
+                      !IsTriangleMsTopology(3) && !IsTriangleMsTopology(4) && !IsTriangleMsTopology(0xFFFFLL);
+    const bool hrOk = kHrInvalidArg == static_cast<std::int32_t>(0x80070057L) &&
+                      std::strcmp(kTopologyRejectReason, "output topology != triangle (3)") == 0;
+    const std::string msFixture =
+        "; Function Attrs: nounwind\n"
+        "define void @main() {\n"
+        "  ret void\n"
+        "}\n"
+        "!dx.shaderModel = !{!3}\n"
+        "!dx.entryPoints = !{!5}\n"
+        "!3 = !{!\"ms\", i32 6, i32 6}\n"
+        "!5 = !{void ()* @main, !\"main\", !6, null, !13}\n"
+        "!6 = !{null, !7, null}\n"
+        "!7 = !{!8, !11}\n"
+        "!8 = !{i32 0, !\"SV_Position\", i8 9, i8 3, !9, i8 4, i32 1, i8 4, i32 0, i8 0, !10}\n"
+        "!9 = !{i32 0}\n"
+        "!10 = !{i32 3, i32 15}\n"
+        "!11 = !{i32 1, !\"NORMAL\", i8 9, i8 0, !9, i8 2, i32 1, i8 3, i32 1, i8 0, !12}\n"
+        "!12 = !{i32 3, i32 7}\n"
+        "!13 = !{i32 9, !14}\n"
+        "!14 = !{!15, i32 64, i32 126, i32 2, i32 0}\n"
+        "!15 = !{i32 128, i32 1, i32 1}\n";
+    bool parseOk = true;
+    try {
+        const ir::MsInfo tri = ir::ParseMsInfo(msFixture);
+        parseOk = parseOk && tri.triangle && IsTriangleMsTopology(tri.topology_raw);
+        std::string lineFixture = msFixture;
+        const size_t lp = lineFixture.find("i32 2, i32 0");
+        if (lp == std::string::npos) return false;
+        lineFixture.replace(lp, 12, "i32 1, i32 0");
+        const ir::MsInfo line = ir::ParseMsInfo(lineFixture);
+        parseOk = parseOk && !line.triangle && !IsTriangleMsTopology(line.topology_raw);
+        std::string pointFixture = msFixture;
+        const size_t pp = pointFixture.find("i32 2, i32 0");
+        pointFixture.replace(pp, 12, "i32 0, i32 0");
+        const ir::MsInfo point = ir::ParseMsInfo(pointFixture);
+        parseOk = parseOk && !point.triangle && !IsTriangleMsTopology(point.topology_raw);
+    } catch (const std::exception&) {
+        parseOk = false;
+    }
+    std::printf("topo_contract req_ok=%d ms_ok=%d hr_ok=%d parse_ok=%d\n", static_cast<int>(reqOk),
+                static_cast<int>(msOk), static_cast<int>(hrOk), static_cast<int>(parseOk));
+    return reqOk && msOk && hrOk && parseOk;
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "topo") {
+        return RunTopologyContractPure() ? 0 : 1;
+    }
+    if (argc >= 4 && std::string(argv[1]) == "dump") {
+        uint32_t failed = 0;
+        uint32_t ok = ConvertDumpDirectory(std::wstring(argv[2], argv[2] + std::strlen(argv[2])),
+                                           std::wstring(argv[3], argv[3] + std::strlen(argv[3])),
+                                           argc >= 5 ? std::wstring(argv[4], argv[4] + std::strlen(argv[4]))
+                                                     : std::wstring(),
+                                           &failed);
+        std::printf("dump ok=%u failed=%u\n", ok, failed);
+        return (failed == 0) ? 0 : 1;
+    }
+    if (argc >= 3 && std::string(argv[1]) == "trysingle") {
+        auto bytes = ReadAll(argv[2]);
+        if (bytes.empty()) return 2;
+        ConvertRequest q;
+        q.ms_bytecode = bytes;
+        q.output_topology = 3;
+        q.needs_lower16 = true;
+        q.cache_root = L"cache_single";
+        q.failed_dir = L"failed_single";
+        q.log_dir = L".";
+        ConvertResult rr = ConvertMeshShader(q);
+        bool had16 = false;
+        {
+            std::string inll, ierr;
+            if (dxc::Disassemble(bytes, &inll, &ierr) == 0) had16 = ir::HasNative16Types(inll);
+        }
+        const bool res16 = (rr.flags & kVariantFlagNeedsLower16) != 0u;
+        const bool fb16 = (rr.meta.fallback.flags & kVariantFlagNeedsLower16) != 0u;
+        std::printf("trysingle ok=%d hr=%08x flags=%08x reason=%s fb_cs=%u fb_vs=%u fast=%d needs16_in=%d res=%d fb=%d\n",
+                    static_cast<int>(rr.ok), static_cast<unsigned>(rr.hresult), rr.flags, rr.reason.c_str(),
+                    rr.meta.fallback.cs_size, rr.meta.fallback.vs_size,
+                    static_cast<int>((rr.meta.fast.flags & kVariantFlagAvailable) != 0), static_cast<int>(had16),
+                    static_cast<int>(res16), static_cast<int>(fb16));
+        if (!rr.ok) return 1;
+        if (res16 != had16 || fb16 != had16) return 1;
+        return 0;
+    }
+    std::string dir = argc > 1 ? argv[1] : ".";
+    auto ms = ReadAll((dir + "\\ms.cso").c_str());
+    auto ps = ReadAll((dir + "\\ps.cso").c_str());
+    std::printf("ms=%zu ps=%zu\n", ms.size(), ps.size());
+    if (ms.empty() || ps.empty()) return 2;
+
+    // Shader model real del MS de entrada (p.ej. ms_6_5 con debug).
+    int smMaj = 6, smMin = 5;
+    bool inputHad16 = false;
+    {
+        std::string msll, merr;
+        if (dxc::Disassemble(ms, &msll, &merr) == 0) {
+            inputHad16 = ir::HasNative16Types(msll);
+            const size_t p = msll.find("!\"ms\", i32 ");
+            if (p != std::string::npos) {
+                size_t i = p + std::strlen("!\"ms\", i32 ");
+                int a = 0, b = 0;
+                while (i < msll.size() && msll[i] >= '0' && msll[i] <= '9') {
+                    a = a * 10 + (msll[i] - '0');
+                    ++i;
+                }
+                const size_t q = msll.find(", i32 ", i);
+                if (q != std::string::npos) {
+                    size_t j = q + std::strlen(", i32 ");
+                    while (j < msll.size() && msll[j] >= '0' && msll[j] <= '9') {
+                        b = b * 10 + (msll[j] - '0');
+                        ++j;
+                    }
+                    if (a > 0 && b >= 0) {
+                        smMaj = a;
+                        smMin = b;
+                    }
+                }
+            }
+        }
+        std::printf("input_ms_sm=%d.%d input_had_native16=%d\n", smMaj, smMin, static_cast<int>(inputHad16));
+    }
+    char csSmNeedle[64], vsSmNeedle[64];
+    std::snprintf(csSmNeedle, sizeof csSmNeedle, "!\"cs\", i32 %d, i32 %d", smMaj, smMin);
+    std::snprintf(vsSmNeedle, sizeof vsSmNeedle, "!\"vs\", i32 %d, i32 %d", smMaj, smMin);
+
+    const uint64_t ms8 = Sha256Hash64(ms.data(), ms.size());
+    const uint64_t ps8 = Sha256Hash64(ps.data(), ps.size());
+    const uint64_t lh = ComputeLayoutHash(10, ms8, ps8, 0, 0xABC, 128, 1, 1, 64, 126, 3, false);
+    std::printf("ms8=%016llx ps8=%016llx lh=%016llx\n", static_cast<unsigned long long>(ms8),
+                static_cast<unsigned long long>(ps8), static_cast<unsigned long long>(lh));
+    auto canon = LayoutCanonicalBytes(10, ms8, ps8, 0, 0xABC, 128, 1, 1, 64, 126, 3, false);
+    std::printf("canon len=%zu magic=%02x%02x%02x%02x\n", canon.size(), canon[0], canon[1], canon[2], canon[3]);
+    if (canon.size() != 60) return 3;
+    if (Crc32Ieee("123456789", 9) != 0xCBF43926u) {
+        std::printf("crc FAIL\n");
+        return 4;
+    }
+    std::printf("sha256abc=%016llx\n", static_cast<unsigned long long>(Sha256Hash64("abc", 3)));
+
+    // M6: HasNative16Types ignora SSA/named/metadata/datalayout y detecta tipos reales.
+    {
+        const bool s1 = ir::HasNative16Types("define void @main() {\n  %.i16 = fmul fast float %a, %b\n}\n");
+        const bool s2 = ir::HasNative16Types("define void @main() {\n  %x = fpext half %h to float\n}\n");
+        const bool s3 = ir::HasNative16Types("%\"class.Buffer<vector<half, 4> >\" = type { <4 x half> }\n");
+        const bool s4 = ir::HasNative16Types("define void @main() {\n  %p = load i16, i16* %q\n}\n");
+        const bool s5 = ir::HasNative16Types("target datalayout = \"i16:32\"\n%i16 = add i32 1, 2\n@half = global i32 0\n");
+        std::printf("has16 ssa_i16=%d half=%d vec_half=%d i16_type=%d false_pos=%d\n", (int)s1, (int)s2, (int)s3,
+                    (int)s4, (int)s5);
+        if (s1 || !s2 || !s3 || !s4 || s5) return 36;
+    }
+
+    // R6: leftover check de LowerNative16 token-aware (no confunde %.i16 con tipo).
+    {
+        auto tryLower = [](const std::string& ll, std::string* out) -> bool {
+            try {
+                *out = ir::LowerNative16(ll);
+                return true;
+            } catch (const std::exception& e) {
+                *out = e.what();
+                return false;
+            }
+        };
+        const std::string head =
+            "target datalayout = \"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64\"\n"
+            "%dx.types.Handle = type { i8* }\n\n"
+            "define void @main() {\n";
+        const std::string tail =
+            "  ret void\n}\n\n"
+            "!dx.entryPoints = !{!0}\n"
+            "!0 = !{void ()* @main, !\"main\", null, null, null}\n";
+        std::string out;
+        const std::string good = head +
+            "  %h = fpext half %raw to float\n"
+            "  %.i16 = add i32 %a, 1\n" + tail;
+        const bool goodOk = tryLower(good, &out);
+        const bool goodTransformed = Contains(out, "fmul float %raw, 1.000000e+00") &&
+                                     Contains(out, "%.i16 = add i32");
+        const std::string badHalf = head + "  %x = fadd fast half %a, %b\n" + tail;
+        const bool badHalfRejected = !tryLower(badHalf, &out) &&
+                                     Contains(out, "native 16-bit ops other than typed loads");
+        const std::string badI16 = head + "  %y = add i16 %a, 1\n" + tail;
+        const bool badI16Rejected = !tryLower(badI16, &out) &&
+                                    Contains(out, "native 16-bit ops other than typed loads");
+        std::printf("lower16_leftover fpext_ssa_ok=%d half_rejected=%d i16_rejected=%d\n",
+                    (int)(goodOk && goodTransformed), (int)badHalfRejected, (int)badI16Rejected);
+        if (!goodOk || !goodTransformed || !badHalfRejected || !badI16Rejected) return 37;
+    }
+
+    ConvertRequest req;
+    req.ms_bytecode = ms;
+    req.ps_bytecode = ps;
+    req.layout_hash = lh;
+    req.mesh_group_id = 0x1234;
+    req.dxil_ms_hash = ms8;
+    req.dxil_ps_hash = ps8;
+    req.root_sig_hash = 0xABC;
+    req.shader_max_verts = 64;
+    req.shader_max_prims = 126;
+    req.output_topology = 3;
+    // R7: el proxy pasa siempre needs_lower16=true (pasada obligatoria en MS);
+    // el flag NEEDS_LOWER16 del resultado solo debe salir si el MS tenia 16-bit real.
+    req.needs_lower16 = true;
+    req.cache_root = std::wstring(L"cache");
+    req.failed_dir = std::wstring(L"failed");
+    req.log_dir = std::wstring(L".");
+
+    ConvertResult r = ConvertMeshShader(req);
+    std::printf("conv ok=%d cache=%d hr=%08x flags=%08x crc=%08x reason=%s\n", static_cast<int>(r.ok),
+                static_cast<int>(r.from_cache), static_cast<unsigned>(r.hresult), r.flags, r.artifact_crc32,
+                r.reason.c_str());
+    std::printf("meta fast flags=%x maxV=%u maxP=%u cs=%u vs=%u | fb flags=%x maxV=%u maxP=%u vb=%u mg=%u idxreg=%u cs=%u vs=%u crc=%08x\n",
+                r.meta.fast.flags, r.meta.fast.max_verts, r.meta.fast.max_prims, r.meta.fast.cs_size,
+                r.meta.fast.vs_size, r.meta.fallback.flags, r.meta.fallback.max_verts, r.meta.fallback.max_prims,
+                r.meta.fallback.vertex_bytes, r.meta.fallback.max_groups, r.meta.fallback.idx_region,
+                r.meta.fallback.cs_size, r.meta.fallback.vs_size, r.meta.bundle_crc32);
+    if (!r.ok) {
+        std::printf("CONVERT FAILED\n");
+        return 5;
+    }
+    if (!(r.flags & kVariantFlagAvailable)) return 6;
+    if (!(r.meta.fast.flags & kVariantFlagAvailable)) {
+        std::printf("FAST unavailable: %s\n", r.reason.c_str());
+    } else if (!(r.meta.fast.flags & kVariantFlagIndexOnly)) {
+        return 7;
+    }
+    if (!(r.meta.fallback.flags & kVariantFlagAvailable)) return 8;
+    if (!(r.meta.fast.flags & kVariantFlagNanSanitized) || !(r.meta.fallback.flags & kVariantFlagNanSanitized))
+        std::printf("warn: nan sanitized bits missing fast=%x fb=%x\n", r.meta.fast.flags, r.meta.fallback.flags);
+    if (r.meta.bundle_crc32 != r.artifact_crc32) return 9;
+    {
+        const bool resNeeds16 = (r.flags & kVariantFlagNeedsLower16) != 0u;
+        const bool fbNeeds16 = (r.meta.fallback.flags & kVariantFlagNeedsLower16) != 0u;
+        const bool fastNeeds16 = (r.meta.fast.flags & kVariantFlagNeedsLower16) != 0u;
+        std::printf("needs_lower16_flag input16=%d result=%d fb=%d fast=%d\n", (int)inputHad16, (int)resNeeds16,
+                    (int)fbNeeds16, (int)fastNeeds16);
+        if (resNeeds16 != inputHad16 || fbNeeds16 != inputHad16) return 38;
+        if ((r.meta.fast.flags & kVariantFlagAvailable) && fastNeeds16 != inputHad16) return 39;
+    }
+
+    std::string ll, err;
+    if (!r.fast_vs.empty()) {
+        std::int32_t dhr = dxc::Disassemble(r.fast_vs, &ll, &err);
+        const size_t selects = CountOccurrences(ll, " = select i1");
+        // B8: los 4 storeOutput.f32 de SV_Position (outputSigId 0 en el sample)
+        // deben consumir valores ya saneados (%emu.tN), no el valor crudo.
+        size_t svStores = 0, svSanitized = 0, svPos = 0;
+        const std::string svNeedle = "storeOutput.f32(i32 5, i32 0, i32 0, i8 ";
+        while ((svPos = ll.find(svNeedle, svPos)) != std::string::npos) {
+            size_t le = ll.find('\n', svPos);
+            std::string line = ll.substr(svPos, le == std::string::npos ? std::string::npos : le - svPos);
+            ++svStores;
+            if (line.find("float %emu.t") != std::string::npos) ++svSanitized;
+            svPos += svNeedle.size();
+        }
+        std::printf("fast_vs disasm hr=%08x len=%zu sanitize=%d selects=%zu storeOutput=%zu svpos_stores=%zu/%zu sm_ok=%d\n",
+                    static_cast<unsigned>(dhr), ll.size(), Contains(ll, "2139095040"), selects,
+                    CountOccurrences(ll, "call void @dx.op.storeOutput"), svSanitized, svStores,
+                    Contains(ll, vsSmNeedle));
+        if (dhr != 0 || !Contains(ll, "2139095040") || selects < 4 || Contains(ll, "!dbg") ||
+            !Contains(ll, vsSmNeedle) || (svStores > 0 && svSanitized != svStores))
+            return 10;
+    }
+    if (!r.fast_cs.empty()) {
+        std::int32_t dhr = dxc::Disassemble(r.fast_cs, &ll, &err);
+        std::printf("fast_cs disasm hr=%08x len=%zu idxstore=%d sm_ok=%d\n", static_cast<unsigned>(dhr), ll.size(),
+                    Contains(ll, "rawBufferStore.i32"), Contains(ll, csSmNeedle));
+        if (dhr != 0 || !Contains(ll, "rawBufferStore.i32") || Contains(ll, "!dbg") || !Contains(ll, csSmNeedle)) return 11;
+    }
+    {
+        std::int32_t dhr = dxc::Disassemble(r.fallback_cs, &ll, &err);
+        const size_t sanitizeChecks = CountOccurrences(ll, "2139095040");
+        const size_t fbSelects = CountOccurrences(ll, " = select i1");
+        std::printf("fb_cs disasm hr=%08x len=%zu sanitize=%zu selects=%zu f32store=%d sm_ok=%d\n",
+                    static_cast<unsigned>(dhr), ll.size(), sanitizeChecks, fbSelects,
+                    Contains(ll, "rawBufferStore.f32"), Contains(ll, csSmNeedle));
+        if (dhr != 0 || sanitizeChecks < 4 || fbSelects < 4 || !Contains(ll, "rawBufferStore.f32") ||
+            Contains(ll, "!dbg") || !Contains(ll, csSmNeedle))
+            return 12;
+        std::int32_t vdhr = dxc::Disassemble(r.fallback_vs, &ll, &err);
+        std::printf("fb_vs disasm hr=%08x len=%zu sm_ok=%d\n", static_cast<unsigned>(vdhr), ll.size(),
+                    Contains(ll, vsSmNeedle));
+        if (vdhr != 0 || Contains(ll, "!dbg") || !Contains(ll, vsSmNeedle)) return 13;
+    }
+
+    ConvertResult r2 = ConvertMeshShader(req);
+    std::printf("cache call ok=%d cache=%d crc=%08x eq=%d\n", static_cast<int>(r2.ok),
+                static_cast<int>(r2.from_cache), r2.artifact_crc32,
+                static_cast<int>(r2.artifact_crc32 == r.artifact_crc32 && r2.fallback_cs == r.fallback_cs));
+    if (!r2.ok || !r2.from_cache || r2.fallback_cs != r.fallback_cs) return 14;
+
+    MetaFile lm{};
+    std::vector<uint8_t> fcs, fvs, bcs, bvs;
+    std::string lerr;
+    bool lb = LoadBundle(L"cache", lh, lm, &fcs, &fvs, &bcs, &bvs, &lerr);
+    std::printf("LoadBundle=%d err=%s crc=%08x\n", static_cast<int>(lb), lerr.c_str(), lm.bundle_crc32);
+    if (!lb || lm.bundle_crc32 != r.meta.bundle_crc32 || bcs != r.fallback_cs) return 15;
+
+    ConvertRequest ra = req;
+    ra.as_bytecode = {1, 2, 3};
+    ra.layout_hash = 12345;
+    ConvertResult rAs = ConvertMeshShader(ra);
+    std::printf("as reject ok=%d hr=%08x flags=%08x reason=%s\n", static_cast<int>(rAs.ok),
+                static_cast<unsigned>(rAs.hresult), rAs.flags, rAs.reason.c_str());
+    if (rAs.ok || rAs.hresult != static_cast<std::int32_t>(0x80070057L) ||
+        !(rAs.flags & kVariantFlagRejected) || !(rAs.flags & kVariantFlagAmplification))
+        return 16;
+    {
+        // M10: JSON de fallo con hresult/hr "0x%08x".
+        char name[128];
+        std::snprintf(name, sizeof name, "%llu_%016llx.json", static_cast<unsigned long long>(req.mesh_group_id),
+                      static_cast<unsigned long long>(ms8));
+        std::string j;
+        const bool readOk = ReadTextFile(std::wstring(L"failed\\") + std::filesystem::path(name).wstring(), j);
+        const bool jsonOk = readOk && Contains(j, "\"hresult\":\"0x80070057\"") && Contains(j, "\"hr\":\"0x80070057\"");
+        std::printf("json_fail_0x ok=%d file=%s\n", static_cast<int>(jsonOk), name);
+        if (!jsonOk) return 24;
+    }
+
+    ConvertRequest rt = req;
+    rt.output_topology = 1;
+    rt.layout_hash = 999;
+    ConvertResult rTopo = ConvertMeshShader(rt);
+    std::printf("topo reject ok=%d hr=%08x flags=%08x reason=%s\n", static_cast<int>(rTopo.ok),
+                static_cast<unsigned>(rTopo.hresult), rTopo.flags, rTopo.reason.c_str());
+    if (rTopo.ok || rTopo.hresult != static_cast<std::int32_t>(0x80070057L) || !(rTopo.flags & kVariantFlagRejected))
+        return 17;
+    {
+        char name[128];
+        std::snprintf(name, sizeof name, "%llu_%016llx.json", static_cast<unsigned long long>(req.mesh_group_id),
+                      static_cast<unsigned long long>(ms8));
+        std::string j;
+        const bool readOk = ReadTextFile(std::wstring(L"failed\\") + std::filesystem::path(name).wstring(), j);
+        const bool jsonOk = readOk && Contains(j, "\"hresult\":\"0x80070057\"") &&
+                            Contains(j, "\"hr\":\"0x80070057\"") && Contains(j, "output topology != triangle (3)");
+        std::printf("json_fail_topo_0x ok=%d file=%s\n", static_cast<int>(jsonOk), name);
+        if (!jsonOk) return 40;
+    }
+
+    // Contrato §3.6: las dos rutas de topologia (request registro 3=TRIANGLE
+    // y metadata DXIL 2=TRIANGLE) comparten predicado y E_INVALIDARG.
+    if (!RunTopologyContractPure()) return 41;
+
+    ConvertRequest rf = req;
+    rf.force_fallback = true;
+    rf.layout_hash = lh ^ 1;
+    rf.cache_root = L"cache_fb";
+    ConvertResult rFb = ConvertMeshShader(rf);
+    std::printf("force_fb ok=%d fast_avail=%d fb_avail=%d reason=%s\n", static_cast<int>(rFb.ok),
+                static_cast<int>((rFb.meta.fast.flags & kVariantFlagAvailable) != 0),
+                static_cast<int>((rFb.meta.fallback.flags & kVariantFlagAvailable) != 0), rFb.reason.c_str());
+    if (!rFb.ok || (rFb.meta.fast.flags & kVariantFlagAvailable) ||
+        !(rFb.meta.fallback.flags & kVariantFlagAvailable))
+        return 18;
+
+    std::int32_t lhr = 0;
+    std::string lerr2;
+    auto low = Lower16Bytecode(ps, &lhr, &lerr2);
+    std::printf("Lower16 ps hr=%08x size=%zu err=%s\n", static_cast<unsigned>(lhr), low.size(), lerr2.c_str());
+    if (lhr != 0 || low.empty()) return 19;
+    {
+        std::string lowll, lerr3;
+        if (dxc::Disassemble(low, &lowll, &lerr3) != 0 || Contains(lowll, "!dbg") || Contains(lowll, "@llvm.dbg"))
+            return 25;
+        std::printf("Lower16 ps debug_stripped=1\n");
+    }
+
+    auto nvs = NullVsBytecode();
+    std::printf("NullVs size=%zu\n", nvs.size());
+    if (nvs.empty()) return 20;
+    if (dxc::Disassemble(nvs, &ll, &err) != 0) return 21;
+
+    // Limites acotados: shader_max_prims < maxPrims y SetMeshOutputCounts
+    // dinamico => FAST descartado, FALLBACK sigue disponible.
+    {
+        ConvertRequest rb = req;
+        rb.layout_hash = lh ^ 2;
+        rb.shader_max_prims = 100;
+        rb.cache_root = L"cache_bound";
+        ConvertResult rB = ConvertMeshShader(rb);
+        std::printf("bound_prims ok=%d fast_avail=%d fb_avail=%d reason=%s\n", static_cast<int>(rB.ok),
+                    static_cast<int>((rB.meta.fast.flags & kVariantFlagAvailable) != 0),
+                    static_cast<int>((rB.meta.fallback.flags & kVariantFlagAvailable) != 0), rB.reason.c_str());
+        if (!rB.ok || (rB.meta.fast.flags & kVariantFlagAvailable) ||
+            !(rB.meta.fallback.flags & kVariantFlagAvailable))
+            return 22;
+        ConvertRequest rv = req;
+        rv.layout_hash = lh ^ 3;
+        rv.shader_max_verts = 32;
+        rv.cache_root = L"cache_bound";
+        ConvertResult rV = ConvertMeshShader(rv);
+        std::printf("bound_verts ok=%d fast_avail=%d fb_avail=%d reason=%s\n", static_cast<int>(rV.ok),
+                    static_cast<int>((rV.meta.fast.flags & kVariantFlagAvailable) != 0),
+                    static_cast<int>((rV.meta.fallback.flags & kVariantFlagAvailable) != 0), rV.reason.c_str());
+        if (!rV.ok || (rV.meta.fast.flags & kVariantFlagAvailable) ||
+            !(rV.meta.fallback.flags & kVariantFlagAvailable))
+            return 23;
+    }
+
+    // C5: secuencia de cache poisoning:
+    //  (1) force_fallback -> bundle fallback-only;
+    //  (2) allow_fast=true mismo layout_hash -> reconvierte y publica ambas;
+    //  (3) allow_fast=true -> hit de cache.
+    {
+        ConvertRequest rp = req;
+        rp.layout_hash = lh ^ 0x00000000000F0F0FULL;
+        rp.cache_root = L"cache_poison";
+        rp.force_fallback = true;
+        ConvertResult p1 = ConvertMeshShader(rp);
+        std::printf("poison1 force_fb ok=%d cache=%d fast=%d fb=%d\n", static_cast<int>(p1.ok),
+                    static_cast<int>(p1.from_cache),
+                    static_cast<int>((p1.meta.fast.flags & kVariantFlagAvailable) != 0),
+                    static_cast<int>((p1.meta.fallback.flags & kVariantFlagAvailable) != 0));
+        if (!p1.ok || (p1.meta.fast.flags & kVariantFlagAvailable) ||
+            !(p1.meta.fallback.flags & kVariantFlagAvailable))
+            return 26;
+        rp.force_fallback = false;
+        ConvertResult p2 = ConvertMeshShader(rp);
+        std::printf("poison2 allow_fast ok=%d cache=%d fast=%d index_only=%d fb=%d\n", static_cast<int>(p2.ok),
+                    static_cast<int>(p2.from_cache),
+                    static_cast<int>((p2.meta.fast.flags & kVariantFlagAvailable) != 0),
+                    static_cast<int>((p2.meta.fast.flags & kVariantFlagIndexOnly) != 0),
+                    static_cast<int>((p2.meta.fallback.flags & kVariantFlagAvailable) != 0));
+        if (!p2.ok || p2.from_cache || (p2.meta.fast.flags & (kVariantFlagAvailable | kVariantFlagIndexOnly)) !=
+                                                (kVariantFlagAvailable | kVariantFlagIndexOnly) ||
+            !(p2.meta.fallback.flags & kVariantFlagAvailable))
+            return 27;
+        ConvertResult p3 = ConvertMeshShader(rp);
+        std::printf("poison3 cache_hit ok=%d cache=%d fast=%d\n", static_cast<int>(p3.ok),
+                    static_cast<int>(p3.from_cache),
+                    static_cast<int>((p3.meta.fast.flags & kVariantFlagAvailable) != 0));
+        if (!p3.ok || !p3.from_cache || !(p3.meta.fast.flags & kVariantFlagAvailable)) return 28;
+        // force_fallback=true sobre bundle con FAST puede reutilizarse (fallback valido).
+        ConvertRequest p4req = rp;
+        p4req.force_fallback = true;
+        ConvertResult p4 = ConvertMeshShader(p4req);
+        if (!p4.ok || !p4.from_cache) return 29;
+    }
+
+    // B2: bundle con el mismo layout_hash pero hash de request distinto no se acepta.
+    {
+        ConvertRequest rb = req;
+        rb.layout_hash = lh ^ 0x000000000000B2B2ULL;
+        rb.cache_root = L"cache_b2";
+        ConvertResult b1 = ConvertMeshShader(rb);
+        if (!b1.ok) return 30;
+        ConvertRequest rb2 = rb;
+        rb2.dxil_ms_hash = ms8 ^ 0xDEADBEEFULL;
+        ConvertResult b2 = ConvertMeshShader(rb2);
+        std::printf("b2_hash_mismatch ok=%d cache=%d\n", static_cast<int>(b2.ok), static_cast<int>(b2.from_cache));
+        if (!b2.ok || b2.from_cache) return 31;
+    }
+
+    // B9: LoadBundle rechaza meta.bin con max_groups incoherente.
+    {
+        ConvertRequest rc = req;
+        rc.layout_hash = lh ^ 0x000000000000B9B9ULL;
+        rc.cache_root = L"cache_b9";
+        rc.force_fallback = true;
+        ConvertResult c1 = ConvertMeshShader(rc);
+        if (!c1.ok) return 32;
+        MetaFile m{};
+        std::string lerr4;
+        if (!LoadBundle(rc.cache_root, rc.layout_hash, m, nullptr, nullptr, nullptr, nullptr, &lerr4)) return 33;
+        const std::wstring metaPath = BundleDir(rc.cache_root, rc.layout_hash) + L"\\meta.bin";
+        std::vector<uint8_t> bytes;
+        {
+            std::ifstream in(std::filesystem::path(metaPath), std::ios::binary);
+            bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        }
+        if (bytes.size() != sizeof(MetaFile)) return 34;
+        uint32_t badGroups = m.fallback.max_groups + 1;
+        std::memcpy(bytes.data() + 128 + 12, &badGroups, 4);
+        {
+            std::ofstream out(std::filesystem::path(metaPath), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        MetaFile bad{};
+        std::string berr;
+        const bool rejected = !LoadBundle(rc.cache_root, rc.layout_hash, bad, nullptr, nullptr, nullptr, nullptr, &berr);
+        std::printf("b9_corrupt_rejected=%d err=%s\n", static_cast<int>(rejected), berr.c_str());
+        if (!rejected) return 35;
+    }
+
+    std::printf("RESULT_OK\n");
+    return 0;
+}

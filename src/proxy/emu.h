@@ -1,0 +1,126 @@
+// Hito 3: emulacion Mesh -> Compute + Vertex dentro del proxy d3d12.dll.
+// - CheckFeatureSupport spoof per-device (native16) + patron de root signature
+//   variante (gfx/compute) + PSOs emulados + DispatchMesh real por chunks.
+// - Todo el estado caliente es O(1) por puntero/VA; sin escaneos GPU.
+#pragma once
+
+#include <d3d12.h>
+
+#include <cstdint>
+#include <cstddef>
+#include <string>
+#include <vector>
+
+#include "stream.h"
+
+namespace mh::emu {
+
+struct RsParamLayout {
+    uint32_t type = 0;  // D3D12_ROOT_PARAMETER_TYPE
+    uint32_t shaderRegister = 0;
+    uint32_t space = 0;
+    uint32_t numDwords = 0;
+};
+
+struct RootSigRewrite {
+    bool rewriteGfx = false;
+    std::vector<uint8_t> gfxBlob;
+    std::vector<uint8_t> computeBlob;
+    uint32_t numParams = 0;
+    uint32_t nodeMask = 0;
+    int emuUav = -1;
+    int emuSrv = -1;
+    int emuArgs = -1;
+    int emuOff = -1;
+    std::vector<RsParamLayout> params;  // layout original (M8)
+};
+
+struct EmuDeviceOps {
+    HRESULT (*createComputePso)(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, REFIID riid,
+                                void** out) = nullptr;
+    HRESULT (*createGfxPso)(ID3D12Device2* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* d, REFIID riid,
+                            void** out) = nullptr;
+    HRESULT (*createBuffer)(ID3D12Device* dev, D3D12_HEAP_TYPE heap, UINT64 size, D3D12_RESOURCE_FLAGS flags,
+                            D3D12_RESOURCE_STATES state, ID3D12Resource** out) = nullptr;
+    HRESULT (*createRootSignature)(ID3D12Device* dev, UINT nodeMask, const void* blob, SIZE_T len, REFIID riid,
+                                   void** out) = nullptr;
+};
+
+struct EmuClOps {
+    void (STDMETHODCALLTYPE* resourceBarrier)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*) = nullptr;
+    void (STDMETHODCALLTYPE* setPipelineState)(ID3D12GraphicsCommandList*, ID3D12PipelineState*) = nullptr;
+    void (STDMETHODCALLTYPE* setComputeRootSignature)(ID3D12GraphicsCommandList*, ID3D12RootSignature*) = nullptr;
+    void (STDMETHODCALLTYPE* setGraphicsRootSignature)(ID3D12GraphicsCommandList*, ID3D12RootSignature*) = nullptr;
+    void (STDMETHODCALLTYPE* setComputeRootDescriptorTable)(ID3D12GraphicsCommandList*, UINT,
+                                                            D3D12_GPU_DESCRIPTOR_HANDLE) = nullptr;
+    void (STDMETHODCALLTYPE* setGraphicsRootDescriptorTable)(ID3D12GraphicsCommandList*, UINT,
+                                                             D3D12_GPU_DESCRIPTOR_HANDLE) = nullptr;
+    void (STDMETHODCALLTYPE* setComputeRoot32BitConstants)(ID3D12GraphicsCommandList*, UINT, UINT, const void*,
+                                                           UINT) = nullptr;
+    void (STDMETHODCALLTYPE* setGraphicsRoot32BitConstants)(ID3D12GraphicsCommandList*, UINT, UINT, const void*,
+                                                            UINT) = nullptr;
+    void (STDMETHODCALLTYPE* setComputeRootConstantBufferView)(ID3D12GraphicsCommandList*, UINT,
+                                                               D3D12_GPU_VIRTUAL_ADDRESS) = nullptr;
+    void (STDMETHODCALLTYPE* setGraphicsRootConstantBufferView)(ID3D12GraphicsCommandList*, UINT,
+                                                                D3D12_GPU_VIRTUAL_ADDRESS) = nullptr;
+    void (STDMETHODCALLTYPE* setComputeRootShaderResourceView)(ID3D12GraphicsCommandList*, UINT,
+                                                               D3D12_GPU_VIRTUAL_ADDRESS) = nullptr;
+    void (STDMETHODCALLTYPE* setGraphicsRootShaderResourceView)(ID3D12GraphicsCommandList*, UINT,
+                                                                D3D12_GPU_VIRTUAL_ADDRESS) = nullptr;
+    void (STDMETHODCALLTYPE* setComputeRootUnorderedAccessView)(ID3D12GraphicsCommandList*, UINT,
+                                                                D3D12_GPU_VIRTUAL_ADDRESS) = nullptr;
+    void (STDMETHODCALLTYPE* setGraphicsRootUnorderedAccessView)(ID3D12GraphicsCommandList*, UINT,
+                                                                 D3D12_GPU_VIRTUAL_ADDRESS) = nullptr;
+    void (STDMETHODCALLTYPE* iasetIndexBuffer)(ID3D12GraphicsCommandList*, const D3D12_INDEX_BUFFER_VIEW*) = nullptr;
+    void (STDMETHODCALLTYPE* iasetPrimitiveTopology)(ID3D12GraphicsCommandList*, D3D12_PRIMITIVE_TOPOLOGY) = nullptr;
+    void (STDMETHODCALLTYPE* dispatch)(ID3D12GraphicsCommandList*, UINT, UINT, UINT) = nullptr;
+    void (STDMETHODCALLTYPE* drawIndexedInstanced)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT) = nullptr;
+    HRESULT (STDMETHODCALLTYPE* createBuffer)(ID3D12Device*, D3D12_HEAP_TYPE, UINT64, D3D12_RESOURCE_FLAGS,
+                                              D3D12_RESOURCE_STATES, ID3D12Resource**) = nullptr;
+};
+
+// Inicializacion perezosa (fuera de DllMain): directorios y cache root.
+void Init(const std::wstring& proxyDir, const std::wstring& exeDir, const std::wstring& logDir) noexcept;
+
+// Feature support / D3D12CreateDevice.
+void SetSpoof122(bool v) noexcept;
+bool GetSpoof122() noexcept;
+void SetDeviceNative16(ID3D12Device* dev, bool supported) noexcept;
+bool GetDeviceNative16(ID3D12Device* dev) noexcept;
+
+// Root signatures.
+void SetRootSigApi(PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serialize,
+                   PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER createDeserializer) noexcept;
+bool BuildRootSignatureVariants(const void* blob, SIZE_T len, RootSigRewrite& out) noexcept;
+// Hito 4.1: si el blob es un contenedor de shader/root signature deserializable,
+// devuelve el blob de root signature serializado canonico (identidad estable
+// entre el runtime y mesh_warmer). false si no se puede canonicalizar.
+bool CanonicalizeRootSignature(const void* blob, SIZE_T len, std::vector<uint8_t>& out) noexcept;
+void RegisterRootSignature(void* rs, UINT nodeMask, const void* originalBlob, SIZE_T originalLen,
+                           const RootSigRewrite& rw, ID3D12RootSignature* computeRs) noexcept;
+
+// CreatePipelineState con subobjeto MS.
+HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
+                                     const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** out,
+                                     const EmuDeviceOps& ops) noexcept;
+
+// Command signatures con DISPATCH_MESH (ExecuteIndirect no ejecuta mesh real).
+void RegisterCommandSignature(void* sig, bool mesh) noexcept;
+bool IsMeshCommandSignature(const void* sig) noexcept;
+
+// DispatchMesh real (nunca llama al DispatchMesh original).
+// Devuelve true si la variante FAST/FALLBACK se grabo realmente (compute+draw
+// emitidos en la command list); false si salio por fail-safe/skip sin dibujar.
+bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z, const EmuClOps& ops) noexcept;
+
+// M1: estado de upload ring por command list + fence por cola.
+void OnClReset(void* cl) noexcept;
+using PFN_QueueExecuteCommandLists = void (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT,
+                                                               ID3D12CommandList* const*);
+void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12CommandList* const* lists,
+                               PFN_QueueExecuteCommandLists orig) noexcept;
+// R5: registra colas directas creadas por dispositivo para detectar multi-cola.
+void OnCommandQueueCreated(ID3D12Device* dev, ID3D12CommandQueue* queue,
+                           D3D12_COMMAND_LIST_TYPE type) noexcept;
+
+}  // namespace mh::emu

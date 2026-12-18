@@ -1,0 +1,711 @@
+// Pruebas Hito 4 (logica pura de mesh_warmer, sin GPU/D3D12):
+//  - parseo CLI y valores por defecto / errores de uso
+//  - descubrimiento de bundles y planificacion de jobs con/sin variantes
+//  - scheduler paralelo determinista (1 y 4 hilos), fallo parcial y tiempos
+//  - nombre de fichero de fallo <mgid|unknown>_<ms_hash16>.json
+//  - JSON de fallo y reporte final escapado/determinista
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cwchar>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../../src/warmer/warmer_logic.h"
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool cond, const char* what) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL warmer_logic: %s\n", what);
+        ++g_failures;
+    }
+}
+
+using namespace mh::warmer;
+
+std::vector<std::wstring> W(std::initializer_list<const wchar_t*> xs) {
+    std::vector<std::wstring> v;
+    for (const wchar_t* s : xs) v.emplace_back(s);
+    return v;
+}
+
+void TestCli() {
+    {
+        WarmerOptions o;
+        std::string err;
+        Check(ParseCli({}, o, err) == CliResult::Ok, "CLI vacio OK");
+        Check(o.threads == 0 && o.priority == Priority::Below && o.commitTimeoutMs == 30000, "CLI defaults");
+        Check(!o.dryRun && !o.quiet && !o.prepare && !o.staged && !o.emitSampleRs, "CLI flags defaults off");
+    }
+    {
+        WarmerOptions o;
+        std::string err;
+        const auto args = W({L"--registry", L"reg.bin", L"--cache-root", L"cache/translated", L"--log-dir", L"logs",
+                             L"--failed-dir", L"logs/failed", L"--report", L"r.json", L"--threads", L"7",
+                             L"--priority", L"idle", L"--exe-name", L"Game.exe", L"--shaders-dir", L"sh",
+                             L"--rs-dir", L"rs", L"--ps-dir", L"ps", L"--commit-timeout-ms", L"1234",
+                             L"--dry-run", L"--quiet", L"--staged", L"--keep-stage", L"--prepare"});
+        Check(ParseCli(args, o, err) == CliResult::Ok, "CLI completo OK");
+        Check(o.registry == L"reg.bin" && o.cacheRoot == L"cache/translated" && o.logDir == L"logs", "CLI paths");
+        Check(o.failedDir == L"logs/failed" && o.report == L"r.json", "CLI failed/report");
+        Check(o.threads == 7 && o.priority == Priority::Idle, "CLI threads/priority");
+        Check(o.exeName == L"Game.exe" && o.shadersDir == L"sh" && o.rsDir == L"rs" && o.psDir == L"ps",
+              "CLI sidecar dirs");
+        Check(o.commitTimeoutMs == 1234 && o.dryRun && o.quiet && o.staged && o.keepStage && o.prepare,
+              "CLI flags");
+    }
+    {
+        WarmerOptions o;
+        std::string err;
+        Check(ParseCli(W({L"--emit-sample-rs", L"out"}), o, err) == CliResult::Ok && o.emitSampleRs &&
+                  o.emitSampleRsDir == L"out",
+              "CLI emit-sample-rs");
+        Check(ParseCli(W({L"--priority", L"normal"}), o, err) == CliResult::Ok && o.priority == Priority::Normal,
+              "CLI priority normal");
+        Check(ParseCli(W({L"--help"}), o, err) == CliResult::Help || o.help, "CLI help");
+    }
+    {
+        WarmerOptions o;
+        std::string err;
+        Check(ParseCli(W({L"--nope"}), o, err) == CliResult::Error && !err.empty(), "CLI opcion desconocida error");
+        Check(ParseCli(W({L"--threads"}), o, err) == CliResult::Error, "CLI valor ausente error");
+        Check(ParseCli(W({L"--threads", L"abc"}), o, err) == CliResult::Error, "CLI threads no numerico error");
+        Check(ParseCli(W({L"--threads", L"0"}), o, err) == CliResult::Error, "CLI threads 0 error");
+        Check(ParseCli(W({L"--priority", L"high"}), o, err) == CliResult::Error, "CLI priority invalida error");
+        Check(ParseCli(W({L"--commit-timeout-ms", L"-5"}), o, err) == CliResult::Error, "CLI timeout negativo error");
+        Check(ParseCli(W({L"--registry"}), o, err) == CliResult::Error, "CLI registry sin valor error");
+        Check(ParseCli(W({L"--registry", L""}), o, err) == CliResult::Error, "CLI registry vacio error");
+        Check(ParseCli(W({L"--sdk-version", L"xyz"}), o, err) == CliResult::Error, "CLI sdk-version invalido error");
+    }
+    Check(ClampThreadCount(0, 0) == 1, "threads auto hw=0 -> 1");
+    Check(ClampThreadCount(0, 16) == 16, "threads auto hw=16");
+    Check(ClampThreadCount(0, 128) == 32, "threads auto acotado a 32");
+    Check(ClampThreadCount(5, 16) == 5, "threads explicit 5");
+    Check(ClampThreadCount(100, 16) == 32, "threads explicit acotado a 32");
+    Check(ClampThreadCount(-3, 8) == 8, "threads negativo usa hw");
+    Check(PriorityClassValue(Priority::Idle) == 0x40u, "priority idle -> IDLE_PRIORITY_CLASS");
+    Check(PriorityClassValue(Priority::Below) == 0x4000u, "priority below -> BELOW_NORMAL_PRIORITY_CLASS");
+    Check(PriorityClassValue(Priority::Normal) == 0x20u, "priority normal -> NORMAL_PRIORITY_CLASS");
+    Check(std::string(PriorityName(Priority::Idle)) == "idle" && std::string(PriorityName(Priority::Below)) == "below" &&
+              std::string(PriorityName(Priority::Normal)) == "normal",
+          "PriorityName mapea enum");
+}
+
+void TestFormatAndFailure() {
+    Check(FormatHex16(0x0123456789abcdefull) == "0123456789abcdef", "FormatHex16");
+    Check(FormatHex16(0) == "0000000000000000", "FormatHex16 0");
+    Check(FormatHex32(0xdeadbeefu) == "deadbeef", "FormatHex32");
+    Check(HashHex64(0xabcull) == "0x0000000000000abc", "HashHex64 prefijo 0x");
+    Check(FailureFileName(42, 0x1122334455667788ull) == "42_1122334455667788.json", "FailureFileName con mgid");
+    Check(FailureFileName(0, 0) == "unknown_0000000000000000.json", "FailureFileName unknown");
+    uint64_t h = 0;
+    Check(ParseLayoutHashDirName("0123456789ABCDEF", h) && h == 0x0123456789abcdefull, "ParseLayoutHashDirName");
+    Check(!ParseLayoutHashDirName("0123456789abcde", h), "ParseLayoutHashDirName corto");
+    Check(!ParseLayoutHashDirName("0123456789abcdeg", h), "ParseLayoutHashDirName no hex");
+    Check(ParseLayoutHashDirName("0000000000000000", h) && h == 0, "ParseLayoutHashDirName ceros");
+}
+
+void TestDiscoveryAndPlanning() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path tmp = fs::temp_directory_path(ec) /
+                         ("mesh_hybrid_warmer_test_" + std::to_string(stamp));
+    if (ec) return;
+    const fs::path v10 = tmp / "v10";
+    fs::create_directories(v10 / "0000000000000002", ec);
+    fs::create_directories(v10 / "0000000000000001", ec);
+    fs::create_directories(v10 / "not_a_hash", ec);
+    fs::create_directories(v10 / "0000000000000003", ec);
+    {
+        // Un fichero suelto en v10 debe ignorarse.
+        std::FILE* f = std::fopen((v10 / "archivo.txt").string().c_str(), "wb");
+        if (f) std::fclose(f);
+    }
+    const auto found = DiscoverBundles(tmp.wstring(), 10);
+    Check(found.size() == 4, "DiscoverBundles encuentra 4 directorios (ignora ficheros)");
+    Check(found.size() >= 4 && found[0].dirName == "0000000000000001" && found[1].dirName == "0000000000000002",
+          "DiscoverBundles orden deterministico");
+    bool sawInvalid = false;
+    for (const auto& d : found) {
+        if (d.dirName == "not_a_hash") sawInvalid = !d.nameValid;
+        if (d.nameValid) Check(d.layoutHash != 0 || d.dirName == "0000000000000000", "DiscoverBundles hash");
+    }
+    Check(sawInvalid, "DiscoverBundles marca nombre invalido");
+    Check(DiscoverBundles((tmp / "missing").wstring(), 10).empty(), "DiscoverBundles sin raiz vacio");
+    fs::remove_all(tmp, ec);
+
+    // Planificacion con/sin variantes.
+    {
+        BundleSummary b;
+        b.valid = false;
+        b.fastAvailable = true;
+        b.fastCsSize = 10;
+        Check(PlanBundleJobs(b, 0).empty(), "bundle invalido no genera jobs");
+    }
+    {
+        BundleSummary b;
+        b.valid = true;
+        b.layoutHash = 0xabc;
+        b.meshGroupId = 77;
+        b.msHash = 1;
+        b.psHash = 2;
+        b.rootSigHash = 3;
+        b.fastAvailable = true;
+        b.fastCsSize = 100;
+        b.fastVsSize = 200;
+        b.fallbackAvailable = true;
+        b.fallbackCsSize = 300;
+        b.fallbackVsSize = 400;
+        const auto jobs = PlanBundleJobs(b, 5);
+        Check(jobs.size() == 4, "bundle completo genera 4 jobs");
+        if (jobs.size() == 4) {
+            Check(jobs[0].stage == JobStage::CsFast && std::string(jobs[0].stageName()) == "cs_fast" &&
+                      std::string(jobs[0].variantName()) == "fast",
+                  "job 0 cs_fast/fast");
+            Check(jobs[1].stage == JobStage::CsFallback && std::string(jobs[1].stageName()) == "cs_fallback" &&
+                      std::string(jobs[1].variantName()) == "fallback",
+                  "job 1 cs_fallback/fallback");
+            Check(jobs[2].stage == JobStage::VsFast && IsGraphicsStage(jobs[2].stage), "job 2 vs_fast");
+            Check(jobs[3].stage == JobStage::VsFallback && IsGraphicsStage(jobs[3].stage), "job 3 vs_fallback");
+            Check(jobs[0].bundleIndex == 5 && jobs[0].layoutHash == 0xabc && jobs[0].meshGroupId == 77 &&
+                      jobs[0].msHash == 1 && jobs[0].psHash == 2 && jobs[0].rootSigHash == 3,
+                  "job hereda datos del bundle");
+        }
+    }
+    {
+        BundleSummary b;
+        b.valid = true;
+        b.layoutHash = 9;
+        b.fallbackAvailable = true;
+        b.fallbackCsSize = 1;
+        b.fallbackVsSize = 0;
+        const auto jobs = PlanBundleJobs(b, 0);
+        Check(jobs.size() == 1 && jobs[0].stage == JobStage::CsFallback, "solo fallback cs si vs vacio");
+    }
+    {
+        BundleSummary b;
+        b.valid = true;
+        b.layoutHash = 9;
+        b.fastAvailable = false;
+        b.fastCsSize = 100;  // sin AVAILABLE no se planifica
+        b.fastVsSize = 100;
+        Check(PlanBundleJobs(b, 0).empty(), "fast sin AVAILABLE no genera jobs");
+    }
+    {
+        BundleSummary b;
+        b.valid = true;
+        b.layoutHash = 9;
+        b.fastAvailable = true;
+        b.fastCsSize = 0;  // fast_cs vacio
+        b.fastVsSize = 100;
+        const auto jobs = PlanBundleJobs(b, 0);
+        Check(jobs.size() == 1 && jobs[0].stage == JobStage::VsFast, "fast cs vacio no genera cs_fast");
+    }
+    {
+        std::vector<BundleSummary> bs(3);
+        bs[0].valid = false;
+        bs[1].valid = true;
+        bs[1].fastAvailable = true;
+        bs[1].fastCsSize = 1;
+        bs[1].fastVsSize = 1;
+        bs[2].valid = true;
+        bs[2].fallbackAvailable = true;
+        bs[2].fallbackCsSize = 1;
+        bs[2].fallbackVsSize = 1;
+        const auto all = PlanAllJobs(bs);
+        Check(all.size() == 4, "PlanAllJobs suma jobs de bundles validos");
+        Check(all.size() == 4 && all[0].bundleIndex == 1 && all[2].bundleIndex == 2, "PlanAllJobs indices");
+    }
+}
+
+void TestScheduler() {
+    std::vector<PlannedJob> jobs;
+    for (uint64_t i = 0; i < 8; ++i) {
+        PlannedJob j;
+        j.layoutHash = 100 + i;
+        j.bundleIndex = static_cast<size_t>(i);
+        j.stage = static_cast<JobStage>(static_cast<uint32_t>(i % 4));
+        jobs.push_back(j);
+    }
+    auto mock = [](const PlannedJob& j) {
+        JobOutcome o;
+        const uint64_t idx = j.layoutHash - 100;
+        if (idx == 3) {
+            o.ok = false;
+            o.hresult = static_cast<int32_t>(0x80070057u);
+            o.reason = "mock_failed";
+        } else {
+            o.ok = true;
+            o.hresult = 0;
+            o.reason = "ok";
+            o.psSource = (idx & 1) ? "sidecar" : "none";
+            o.rootSigSource = "sidecar";
+        }
+        return o;
+    };
+
+    uint64_t total1 = 0, total4 = 0;
+    const auto r1 = RunJobsParallel(jobs, 1, mock, &total1);
+    const auto r4 = RunJobsParallel(jobs, 4, mock, &total4);
+    Check(r1.size() == jobs.size() && r4.size() == jobs.size(), "scheduler devuelve todos los jobs");
+    Check(r1.size() == 8 && r4.size() == 8, "scheduler 8 resultados");
+    uint32_t ok = 0, failed = 0;
+    for (size_t i = 0; i < r1.size(); ++i) {
+        Check(r1[i].ok == (i != 3) && r4[i].ok == (i != 3), "scheduler fallo parcial consistente");
+        Check(r1[i].hresult == r4[i].hresult && r1[i].reason == r4[i].reason, "scheduler resultado determinista");
+        Check(r1[i].psSource == r4[i].psSource && r1[i].rootSigSource == r4[i].rootSigSource,
+              "scheduler metadatos deterministas");
+        if (r4[i].ok) ++ok; else ++failed;
+    }
+    Check(ok == 7 && failed == 1, "scheduler contadores ok/failed");
+    Check(total1 <= 60000 && total4 <= 60000, "scheduler total_time_ms razonable");
+    for (const auto& o : r4) Check(o.timeMs <= 60000, "scheduler time_ms por job presente");
+
+    // Excepcion del compilador -> fallo E_FAIL capturado, nunca propaga.
+    auto throwing = [](const PlannedJob&) -> JobOutcome { throw std::runtime_error("boom"); };
+    const auto rt = RunJobsParallel(jobs, 3, throwing, nullptr);
+    bool allFail = rt.size() == jobs.size();
+    for (const auto& o : rt)
+        allFail = allFail && !o.ok && static_cast<uint32_t>(o.hresult) == 0x80004005u && o.reason == "exception";
+    Check(allFail, "scheduler captura excepcion como E_FAIL/exception");
+    const auto empty = RunJobsParallel({}, 4, mock, nullptr);
+    Check(empty.empty(), "scheduler sin jobs");
+}
+
+void TestRegistryDiscoveryAndFailure() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path root = fs::temp_directory_path(ec) /
+                          ("mesh_hybrid_discovery_test_" + std::to_string(stamp));
+    if (ec) return;
+    fs::remove_all(root, ec);
+
+    // Estructura tipo repo: build/bin/Release + build/warm_sample/reg + cache/translated
+    const fs::path exeDir = root / "build" / "bin" / "Release";
+    const fs::path cwd = root;
+    const fs::path logDir = root / "some_logs";
+    fs::create_directories(exeDir, ec);
+    const fs::path regPath = root / "build" / "warm_sample" / "reg" / "mesh_registry.bin";
+    fs::create_directories(regPath.parent_path(), ec);
+    {
+        std::FILE* f = std::fopen(regPath.string().c_str(), "wb");
+        if (f) {
+            const char b[4] = {'M', 'R', 'E', 'G'};
+            std::fwrite(b, 1, 4, f);
+            std::fclose(f);
+        }
+    }
+    const auto regCands = BuildRegistryCandidates(logDir.wstring(), exeDir.wstring(), cwd.wstring());
+    Check(regCands.size() >= 7, "BuildRegistryCandidates incluye orden base + ancestros");
+    if (!regCands.empty()) {
+        Check(regCands[0].find(L"mesh_registry.bin") != std::wstring::npos, "primer candidato registro");
+        Check(regCands[0].find(L"some_logs") != std::wstring::npos, "logDir primero");
+    }
+    bool exists = false;
+    const std::wstring found = DiscoverRegistryPath(regCands, &exists);
+    Check(exists, "DiscoverRegistryPath encuentra registro en build/warm_sample/reg");
+    Check(_wcsicmp(found.c_str(), regPath.wstring().c_str()) == 0, "DiscoverRegistryPath ruta exacta");
+    {
+        // Primer fichero existente gana: crear candidato anterior.
+        const fs::path earlier = logDir / "mesh_registry.bin";
+        fs::create_directories(logDir, ec);
+        std::FILE* f = std::fopen(earlier.string().c_str(), "wb");
+        if (f) std::fclose(f);
+        bool ex2 = false;
+        const std::wstring f2 = DiscoverRegistryPath(regCands, &ex2);
+        Check(ex2 && _wcsicmp(f2.c_str(), earlier.wstring().c_str()) == 0, "primer existente gana");
+        fs::remove(earlier, ec);
+    }
+    {
+        const fs::path emptyRoot = fs::temp_directory_path(ec) /
+                                   ("mesh_hybrid_empty_repo_" + std::to_string(stamp + 1));
+        const auto missingCands = BuildRegistryCandidates((emptyRoot / "nologs").wstring(),
+                                                          (emptyRoot / "noexe").wstring(),
+                                                          (emptyRoot / "nocwd").wstring());
+        bool ex3 = true;
+        const std::wstring m = DiscoverRegistryPath(missingCands, &ex3);
+        Check(!ex3, "DiscoverRegistryPath sin ficheros -> exists=false");
+        Check(!m.empty(), "DiscoverRegistryPath devuelve primer candidato por defecto");
+        Check(!missingCands.empty() && m == missingCands.front(), "default = primer candidato");
+    }
+
+    // Cache root: primer candidato con bundles (v10/<hash>) gana.
+    const fs::path cacheExe = exeDir / "cache" / "translated";
+    const fs::path cacheBuild = cwd / "cache" / "translated";
+    const fs::path cacheWarm = cwd / "build" / "warm_sample" / "cache" / "translated";
+    fs::create_directories(cacheExe / "v10" / "0000000000000001", ec);
+    fs::create_directories(cacheBuild / "v10" / "0000000000000002", ec);
+    fs::create_directories(cacheWarm / "v10" / "0000000000000003", ec);
+    const auto cacheCands = BuildCacheRootCandidates(exeDir.wstring(), cwd.wstring());
+    Check(cacheCands.size() >= 3, "BuildCacheRootCandidates incluye exeDir/cwd/build/cache");
+    bool hasBundles = false;
+    const std::wstring chosen = DiscoverCacheRoot(cacheCands, 10, &hasBundles);
+    Check(hasBundles, "DiscoverCacheRoot hasBundles=true");
+    Check(_wcsicmp(chosen.c_str(), cacheExe.wstring().c_str()) == 0, "cache root con bundles exeDir primero");
+    fs::remove_all(cacheExe, ec);
+    const std::wstring chosen2 = DiscoverCacheRoot(cacheCands, 10, &hasBundles);
+    Check(hasBundles && _wcsicmp(chosen2.c_str(), cacheBuild.wstring().c_str()) == 0,
+          "cache root salta candidato sin bundles y elige cwd\\cache\\translated");
+    fs::remove_all(cacheBuild, ec);
+    const std::wstring chosen3 = DiscoverCacheRoot(cacheCands, 10, &hasBundles);
+    Check(hasBundles && _wcsicmp(chosen3.c_str(), cacheWarm.wstring().c_str()) == 0,
+          "cache root elige build\\warm_sample\\cache\\translated");
+    fs::remove_all(cacheWarm, ec);
+    const std::wstring chosen4 = DiscoverCacheRoot(cacheCands, 10, &hasBundles);
+    Check(!hasBundles && !chosen4.empty() && chosen4 == cacheCands.front(),
+          "cache root sin bundles usa el primero por defecto");
+
+    // Artefacto unknown_registry_<fnv16>.json y JSON de fallo.
+    const std::string fname = RegistryFailureFileName(L"C:\\repo\\logs\\mesh_registry.bin", "registry_missing");
+    Check(fname.rfind("unknown_registry_", 0) == 0 && fname.size() == 17 + 16 + 5,
+          "nombre unknown_registry_<fnv16>.json");
+    Check(fname.substr(fname.size() - 5) == ".json", "extension json");
+    const std::string fname2 = RegistryFailureFileName(L"C:\\repo\\logs\\mesh_registry.bin", "registry_missing");
+    Check(fname == fname2, "fnv determinista");
+    const std::string fname3 = RegistryFailureFileName(L"C:\\other\\mesh_registry.bin", "registry_missing");
+    Check(fname != fname3, "fnv distingue rutas");
+    std::vector<std::wstring> searched;
+    searched.push_back(L"C:\\repo\\logs\\mesh_registry.bin");
+    searched.push_back(L"C:\\repo\\build\\warm_sample\\reg\\mesh_registry.bin");
+    const std::string fj = BuildRegistryFailureJson(static_cast<int32_t>(0x80070002u), "registry_missing", searched,
+                                                    L"C:\\repo\\logs\\mesh_registry.bin");
+    Check(fj.find("\"hresult\":\"0x80070002\"") != std::string::npos, "registry fail hresult");
+    Check(fj.find("\"hr\":\"0x80070002\"") != std::string::npos, "registry fail hr");
+    Check(fj.find("\"source\":\"mesh_warmer\"") != std::string::npos, "registry fail source");
+    Check(fj.find("\"stage\":\"registry\"") != std::string::npos, "registry fail stage");
+    Check(fj.find("\"variant\":\"\"") != std::string::npos, "registry fail variant vacio");
+    Check(fj.find("\"layout_hash\":null") != std::string::npos, "registry fail layout_hash null");
+    Check(fj.find("\"root_sig_hash\":null") != std::string::npos, "registry fail root_sig_hash null");
+    Check(fj.find("\"flags\":null") != std::string::npos, "registry fail flags null");
+    Check(fj.find("\"mesh_group_id\":null") != std::string::npos, "registry fail mesh_group_id null");
+    Check(fj.find("\"reason\":\"registry_missing\"") != std::string::npos, "registry fail reason");
+    Check(fj.find("\"searched\":[") != std::string::npos, "registry fail searched array");
+    Check(fj.find("build\\\\warm_sample\\\\reg\\\\mesh_registry.bin") != std::string::npos,
+          "registry fail searched escapado");
+
+    // Reporte: fatal_hresult + registry_candidates[].
+    WarmerReport r;
+    r.timestampUtc = "2026-12-17T00:00:00Z";
+    r.exeName = "mesh_warmer.exe";
+    r.registry = "C:\\repo\\logs\\mesh_registry.bin";
+    r.registryCandidates.push_back("C:\\repo\\logs\\mesh_registry.bin");
+    r.registryCandidates.push_back("C:\\repo\\build\\warm_sample\\reg\\mesh_registry.bin");
+    r.fatalError = "registry_missing";
+    r.fatalHresult = "0x80070002";
+    const std::string rj = BuildReportJson(r);
+    Check(rj.find("\"fatal_error\":\"registry_missing\"") != std::string::npos, "report fatal_error");
+    Check(rj.find("\"fatal_hresult\":\"0x80070002\"") != std::string::npos, "report fatal_hresult");
+    Check(rj.find("\"registry_candidates\":[") != std::string::npos, "report registry_candidates");
+    Check(rj.find("\"fatal_error\"") < rj.find("\"fatal_hresult\"") &&
+              rj.find("\"fatal_hresult\"") < rj.find("\"jobs\""),
+          "report claves fatal ordenadas");
+    Check(rj.find("\"registry\":") < rj.find("\"registry_candidates\"") &&
+              rj.find("\"registry_candidates\"") < rj.find("\"registry_loaded\""),
+          "report claves registry ordenadas");
+
+    fs::remove_all(root, ec);
+}
+
+void TestSidecarDirCandidates() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path root = fs::temp_directory_path(ec) /
+                          ("mesh_hybrid_sidecar_test_" + std::to_string(stamp));
+    if (ec) return;
+    fs::remove_all(root, ec);
+
+    const fs::path exeDir = root / "build" / "bin" / "Release";
+    const fs::path cwd = root;
+    const fs::path logDir = root / "some_logs";
+    const fs::path regPath = root / "build" / "warm_sample" / "reg" / "mesh_registry.bin";
+    const fs::path cacheRoot = root / "cache" / "translated";
+    const fs::path rsExpected = root / "build" / "warm_sample" / "rs";
+    const fs::path shadersExpected = root / "build" / "warm_sample" / "shaders";
+    fs::create_directories(regPath.parent_path(), ec);
+    fs::create_directories(exeDir, ec);
+    fs::create_directories(cacheRoot, ec);
+    fs::create_directories(rsExpected, ec);
+    fs::create_directories(shadersExpected, ec);
+
+    auto normKey = [](const std::wstring& p) {
+        std::wstring s = p;
+        for (wchar_t& c : s) {
+            if (c == L'/') c = L'\\';
+        }
+        try {
+            s = fs::path(s).lexically_normal().wstring();
+        } catch (...) {
+        }
+        return s;
+    };
+    auto countI = [&](const std::vector<std::wstring>& v, const std::wstring& p) {
+        const std::wstring k = normKey(p);
+        int n = 0;
+        for (const std::wstring& e : v) {
+            if (_wcsicmp(normKey(e).c_str(), k.c_str()) == 0) ++n;
+        }
+        return n;
+    };
+    auto containsI = [&](const std::vector<std::wstring>& v, const std::wstring& p) {
+        return countI(v, p) > 0;
+    };
+
+    // RS: registro en ...\reg\mesh_registry.bin => ...\rs (padre de reg) y
+    // ...\reg\rs (dir del registro), ademas de logDir\rs y cacheRoot.
+    {
+        const auto rsCands = BuildSidecarDirCandidates(SidecarDirKind::RootSignature, {}, regPath.wstring(),
+                                                       cacheRoot.wstring(), logDir.wstring(), exeDir.wstring(),
+                                                       cwd.wstring());
+        Check(!rsCands.empty(), "RS candidates no vacio");
+        if (!rsCands.empty()) {
+            Check(_wcsicmp(rsCands.front().c_str(), JoinPathW(logDir.wstring(), L"rs").c_str()) == 0,
+                  "RS sin explicitos: logDir\\rs primero");
+        }
+        Check(containsI(rsCands, rsExpected.wstring()), "RS descubre <padre de reg>\\rs");
+        Check(containsI(rsCands, JoinPathW(regPath.parent_path().wstring(), L"rs")),
+              "RS incluye <dir(registry)>\\rs");
+        Check(containsI(rsCands, (root / "cache" / "rs").wstring()), "RS incluye <parent(cacheRoot)>\\rs");
+        Check(containsI(rsCands, (root / "rs").wstring()), "RS incluye abuelo de cacheRoot");
+        // rsExpected se genera por registro y por cwd\\build\\warm_sample\\rs: dedupe.
+        Check(countI(rsCands, rsExpected.wstring()) == 1, "RS dedupe por ruta normalizada");
+        const auto regIdx = std::find_if(rsCands.begin(), rsCands.end(), [&](const std::wstring& p) {
+            return _wcsicmp(normKey(p).c_str(), normKey(JoinPathW(regPath.parent_path().wstring(), L"rs")).c_str()) == 0;
+        });
+        const auto parentIdx = std::find_if(rsCands.begin(), rsCands.end(), [&](const std::wstring& p) {
+            return _wcsicmp(normKey(p).c_str(), normKey(rsExpected.wstring()).c_str()) == 0;
+        });
+        Check(regIdx != rsCands.end() && parentIdx != rsCands.end() && regIdx < parentIdx,
+              "RS <dir(registry)>\\rs antes que <padre de reg>\\rs");
+    }
+
+    // Shaders: misma cobertura con <padre de reg>\\shaders.
+    {
+        const auto shCands = BuildSidecarDirCandidates(SidecarDirKind::Shaders, {}, regPath.wstring(),
+                                                       cacheRoot.wstring(), logDir.wstring(), exeDir.wstring(),
+                                                       cwd.wstring());
+        Check(!shCands.empty(), "Shaders candidates no vacio");
+        if (!shCands.empty()) {
+            Check(_wcsicmp(shCands.front().c_str(), JoinPathW(logDir.wstring(), L"shaders").c_str()) == 0,
+                  "Shaders sin explicitos: logDir\\shaders primero");
+        }
+        Check(containsI(shCands, shadersExpected.wstring()), "Shaders descubre <padre de reg>\\shaders");
+        Check(containsI(shCands, JoinPathW(regPath.parent_path().wstring(), L"shaders")),
+              "Shaders incluye <dir(registry)>\\shaders");
+        Check(countI(shCands, shadersExpected.wstring()) == 1, "Shaders dedupe");
+        Check(!containsI(shCands, rsExpected.wstring()), "Shaders no mezcla directorios rs");
+    }
+
+    // Explicitos: maxima prioridad y en orden; dedupe case-insensitive/slashes.
+    {
+        const std::wstring explicitRs = L"C:\\custom\\rs";
+        const auto rsExp = BuildSidecarDirCandidates(SidecarDirKind::RootSignature, {explicitRs},
+                                                     regPath.wstring(), cacheRoot.wstring(), logDir.wstring(),
+                                                     exeDir.wstring(), cwd.wstring());
+        Check(!rsExp.empty() && rsExp.front() == explicitRs, "RS explicito primera prioridad");
+
+        std::wstring dup = rsExpected.wstring();
+        for (wchar_t& c : dup) {
+            if (c == L'\\') c = L'/';
+            else if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
+        }
+        const auto rsDup = BuildSidecarDirCandidates(SidecarDirKind::RootSignature, {dup}, regPath.wstring(),
+                                                     cacheRoot.wstring(), logDir.wstring(), exeDir.wstring(),
+                                                     cwd.wstring());
+        Check(!rsDup.empty() && rsDup.front() == dup, "RS explicito conserva prioridad aun duplicado");
+        Check(countI(rsDup, rsExpected.wstring()) == 1, "RS explicito deduplica con generado (case/slash)");
+
+        const std::vector<std::wstring> expPs = {L"D:\\ps", L"D:\\sh"};
+        const auto psCands = BuildSidecarDirCandidates(SidecarDirKind::Shaders, expPs, regPath.wstring(),
+                                                       cacheRoot.wstring(), logDir.wstring(), exeDir.wstring(),
+                                                       cwd.wstring());
+        Check(psCands.size() >= 2 && psCands[0] == L"D:\\ps" && psCands[1] == L"D:\\sh",
+              "PS/shaders explicitos en orden");
+    }
+
+    // Ancestros de cwd/exeDir hasta 4 niveles (cwd = exeDir = build\\bin\\Release).
+    {
+        const auto rsAnc = BuildSidecarDirCandidates(SidecarDirKind::RootSignature, {}, L"", L"", L"",
+                                                     exeDir.wstring(), exeDir.wstring());
+        Check(containsI(rsAnc, (root / "rs").wstring()), "RS ancestro root\\rs");
+        Check(containsI(rsAnc, (root / "warm_sample" / "rs").wstring()), "RS ancestro root\\warm_sample\\rs");
+        Check(containsI(rsAnc, rsExpected.wstring()), "RS ancestro root\\build\\warm_sample\\rs");
+        Check(containsI(rsAnc, JoinPathW(exeDir.wstring(), L"rs")), "RS base exeDir\\rs");
+        const auto shAnc = BuildSidecarDirCandidates(SidecarDirKind::Shaders, {}, L"", L"", L"",
+                                                     exeDir.wstring(), exeDir.wstring());
+        Check(containsI(shAnc, (root / "shaders").wstring()), "Shaders ancestro root\\shaders");
+        Check(containsI(shAnc, (root / "warm_sample" / "shaders").wstring()),
+              "Shaders ancestro root\\warm_sample\\shaders");
+        Check(containsI(shAnc, shadersExpected.wstring()), "Shaders ancestro root\\build\\warm_sample\\shaders");
+    }
+
+    // Sin bases no hay candidatos; con directorios inexistentes no rompe (el
+    // fallback a root signature minima/sin PS se decide al cargar sidecars).
+    Check(BuildSidecarDirCandidates(SidecarDirKind::RootSignature, {}, L"", L"", L"", L"", L"").empty(),
+          "RS sin bases devuelve vacio");
+    Check(BuildSidecarDirCandidates(SidecarDirKind::Shaders, {}, L"", L"", L"", L"", L"").empty(),
+          "Shaders sin bases devuelve vacio");
+    {
+        const fs::path missing = root / "does_not_exist";
+        const auto miss = BuildSidecarDirCandidates(SidecarDirKind::RootSignature, {}, L"", L"", L"",
+                                                    missing.wstring(), missing.wstring());
+        Check(!miss.empty(), "candidatos generados aunque no existan directorios");
+        bool anyExisting = false;
+        for (const std::wstring& p : miss) {
+            std::error_code fec;
+            if (fs::is_directory(fs::path(p), fec) && !fec) anyExisting = true;
+        }
+        (void)anyExisting;
+    }
+
+    // Reporte: campos aditivos rs_dirs/ps_dirs con orden alfabetico.
+    {
+        WarmerReport r;
+        r.timestampUtc = "2026-12-17T00:00:00Z";
+        r.rsDirs.push_back("build\\\\warm_sample\\\\rs");
+        r.psDirs.push_back("build\\\\warm_sample\\\\shaders");
+        const std::string rj = BuildReportJson(r);
+        Check(rj.find("\"rs_dirs\":[") != std::string::npos, "report rs_dirs");
+        Check(rj.find("\"ps_dirs\":[") != std::string::npos, "report ps_dirs");
+        Check(rj.find("\"prepare_failed\"") < rj.find("\"ps_dirs\"") &&
+                  rj.find("\"ps_dirs\"") < rj.find("\"psos_compiled\""),
+              "report ps_dirs ordenado");
+        Check(rj.find("\"registry_loaded\"") < rj.find("\"rs_dirs\"") &&
+                  rj.find("\"rs_dirs\"") < rj.find("\"threads\""),
+              "report rs_dirs ordenado");
+    }
+
+    fs::remove_all(root, ec);
+}
+
+void TestFailureAndReportJson() {
+    FailureRecord fr;
+    fr.layoutHash = 0x0011223344556677ull;
+    fr.rootSigHash = 0x8899aabbccddeeffull;
+    fr.flags = 0x4000;
+    fr.meshGroupId = 1234;
+    fr.msHash = 0x0102030405060708ull;
+    fr.psHash = 0x1112131415161718ull;
+    fr.asHash = 0;
+    fr.reason = "create_failed \"quoted\"\\line\nnext";
+    fr.source = "mesh_warmer";
+    fr.stage = "cs_fast";
+    fr.variant = "fast";
+    fr.psSource = "none";
+    fr.rootSigSource = "sidecar";
+    fr.hresult = static_cast<int32_t>(0x887A0005u);
+    const std::string fj = BuildFailureJson(fr);
+    Check(fj.find("\"hresult\":\"0x887a0005\"") != std::string::npos, "failure JSON hresult hex");
+    Check(fj.find("\"hr\":\"0x887a0005\"") != std::string::npos, "failure JSON hr alias");
+    Check(fj.find("\"layout_hash\":\"0x0011223344556677\"") != std::string::npos, "failure JSON layout_hash");
+    Check(fj.find("\"root_sig_hash\":\"0x8899aabbccddeeff\"") != std::string::npos, "failure JSON root_sig_hash");
+    Check(fj.find("\"mesh_group_id\":1234") != std::string::npos, "failure JSON mesh_group_id");
+    Check(fj.find("\"flags\":16384") != std::string::npos, "failure JSON flags");
+    Check(fj.find("\"stage\":\"cs_fast\"") != std::string::npos, "failure JSON stage");
+    Check(fj.find("\"variant\":\"fast\"") != std::string::npos, "failure JSON variant");
+    Check(fj.find("\"ps_source\":\"none\"") != std::string::npos, "failure JSON ps_source");
+    Check(fj.find("\"root_sig_source\":\"sidecar\"") != std::string::npos, "failure JSON root_sig_source");
+    Check(fj.find("\\\"quoted\\\"\\\\line\\nnext") != std::string::npos, "failure JSON reason escapado");
+    Check(fj.find("\"source\":\"mesh_warmer\"") != std::string::npos, "failure JSON source");
+
+    WarmerReport r;
+    r.timestampUtc = "2026-12-17T00:00:00Z";
+    r.exeName = "Game \"X\"\\y\n.exe";
+    r.registry = "C:\\logs\\mesh_registry.bin";
+    r.cacheRoot = "cache/translated";
+    r.failedDir = "logs/failed";
+    r.priority = "below";
+    r.commitStatus = "ok";
+    r.adapter = "MockGPU\t1";
+    r.dryRun = true;
+    r.registryLoaded = true;
+    r.threads = 4;
+    r.bundlesTotal = 2;
+    r.bundlesValid = 1;
+    r.bundlesInvalid = 1;
+    r.psosTotal = 1;
+    r.psosCompiled = 0;
+    r.psosFailed = 1;
+    r.prepareConverted = 1;
+    r.prepareFailed = 0;
+    r.totalTimeMs = 25;
+    r.warning = "no_bundles";
+    ReportFailedEntry fe;
+    fe.meshGroupId = 99;
+    fe.layoutHash = 0xabc;
+    fe.hresult = static_cast<int32_t>(0x80004005u);
+    fe.stage = "vs_fallback";
+    fe.variant = "fallback";
+    fe.reason = "state \"bad\"";
+    fe.file = "99_0000000000000001.json";
+    r.failed.push_back(fe);
+    ReportJobEntry je;
+    je.layoutHash = 0xabc;
+    je.meshGroupId = 99;
+    je.hresult = static_cast<int32_t>(0x80004005u);
+    je.timeMs = 7;
+    je.stage = "vs_fallback";
+    je.variant = "fallback";
+    je.state = "failed";
+    je.reason = "state \"bad\"";
+    je.psSource = "sidecar";
+    je.rootSigSource = "minimal";
+    je.minimalRetry = true;
+    r.jobs.push_back(je);
+    const std::string rj = BuildReportJson(r);
+    Check(rj.find("\"exe_name\":\"Game \\\"X\\\"\\\\y\\n.exe\"") != std::string::npos, "report JSON exe_name escapado");
+    Check(rj.find("\"adapter\":\"MockGPU\\t1\"") != std::string::npos, "report JSON adapter escapado");
+    Check(rj.find("\"psos_compiled\":0") != std::string::npos &&
+              rj.find("\"psos_failed\":1") != std::string::npos &&
+              rj.find("\"psos_total\":1") != std::string::npos,
+          "report JSON contadores PSO");
+    Check(rj.find("\"bundles_invalid\":1") != std::string::npos &&
+              rj.find("\"bundles_total\":2") != std::string::npos &&
+              rj.find("\"bundles_valid\":1") != std::string::npos,
+          "report JSON contadores bundles");
+    Check(rj.find("\"registry_loaded\":true") != std::string::npos, "report JSON registry_loaded bool");
+    Check(rj.find("\"time_ms\":7") != std::string::npos, "report JSON job time_ms");
+    Check(rj.find("\"minimal_retry\":true") != std::string::npos, "report JSON job minimal_retry");
+    Check(rj.find("\"file\":\"99_0000000000000001.json\"") != std::string::npos, "report JSON failed file");
+    Check(rj.find("\"reason\":\"state \\\"bad\\\"\"") != std::string::npos, "report JSON reason escapado");
+    // Claves ordenadas: primeras claves alfabeticas.
+    Check(rj.rfind("{\"adapter\":", 0) == 0, "report JSON claves ordenadas (adapter primero)");
+    const size_t pCommit = rj.find("\"commit_status\"");
+    const size_t pDry = rj.find("\"dry_run\"");
+    const size_t pExe = rj.find("\"exe_name\"");
+    const size_t pFail = rj.find("\"failed\":");
+    const size_t pJobs = rj.find("\"jobs\":");
+    const size_t pThreads = rj.find("\"threads\"");
+    const size_t pTs = rj.find("\"timestamp_utc\"");
+    Check(pCommit < pDry && pDry < pExe && pExe < pFail && pFail < pJobs && pJobs < pThreads && pThreads < pTs,
+          "report JSON orden de claves top-level");
+}
+
+}  // namespace
+
+int test_warmer_logic_main() {
+    g_failures = 0;
+    TestCli();
+    TestFormatAndFailure();
+    TestDiscoveryAndPlanning();
+    TestRegistryDiscoveryAndFailure();
+    TestSidecarDirCandidates();
+    TestScheduler();
+    TestFailureAndReportJson();
+    if (g_failures) {
+        std::fprintf(stderr, "%d fallo(s) en test_warmer_logic\n", g_failures);
+        return 1;
+    }
+    std::printf("test_warmer_logic: OK\n");
+    return 0;
+}

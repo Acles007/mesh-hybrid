@@ -1,0 +1,524 @@
+#include "ms_meta.h"
+
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <vector>
+
+#ifdef MESH_HYBRID_WITH_DXC
+#include <windows.h>
+#include <unknwn.h>
+#include <objidl.h>
+#include <oaidl.h>
+#include <dxcapi.h>
+#endif
+
+namespace mh::emu {
+namespace {
+
+#ifdef MESH_HYBRID_WITH_DXC
+// RAII minimo para interfaces COM de DXC: libera tambien si una llamada falla
+// devolviendo una interfaz no nula.
+template <typename T>
+class ComRef {
+public:
+    ComRef() = default;
+    ~ComRef() { Reset(); }
+    ComRef(const ComRef&) = delete;
+    ComRef& operator=(const ComRef&) = delete;
+    T* Get() const noexcept { return p_; }
+    T* operator->() const noexcept { return p_; }
+    explicit operator bool() const noexcept { return p_ != nullptr; }
+    T** Put() noexcept {
+        Reset();
+        return &p_;
+    }
+    void Reset() noexcept {
+        if (p_) {
+            p_->Release();
+            p_ = nullptr;
+        }
+    }
+
+private:
+    T* p_ = nullptr;
+};
+#endif
+
+std::string Trim(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+bool StartsWith(const std::string& s, const char* p) {
+    const size_t n = std::strlen(p);
+    return s.size() >= n && s.compare(0, n, p) == 0;
+}
+
+// Devuelve el id "!N" del primer token !N de s (o npos).
+bool FirstMdRef(const std::string& s, uint32_t& out) {
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == '!') {
+            if (i + 1 < s.size() && s[i + 1] == '{') {
+                ++i;
+                continue;
+            }
+            size_t j = i + 1;
+            while (j < s.size() && s[j] >= '0' && s[j] <= '9') ++j;
+            if (j > i + 1) {
+                out = static_cast<uint32_t>(std::strtoul(s.substr(i + 1, j - i - 1).c_str(), nullptr, 10));
+                return true;
+            }
+        }
+        ++i;
+    }
+    return false;
+}
+
+// Extrae lo que hay dentro de !{ ... } (si no, devuelve s tal cual recortado).
+std::string UnwrapList(const std::string& s) {
+    const std::string t = Trim(s);
+    if (t.size() >= 3 && t[0] == '!' && t[1] == '{' && t.back() == '}') return t.substr(2, t.size() - 3);
+    if (t.size() >= 2 && t.front() == '{' && t.back() == '}') return t.substr(1, t.size() - 2);
+    return t;
+}
+
+// Divide por comas de nivel superior (respetando {}, [] y cadenas "...").
+std::vector<std::string> SplitTopLevel(const std::string& s) {
+    std::vector<std::string> out;
+    int depth = 0;
+    bool inStr = false;
+    size_t start = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (inStr) {
+            if (c == '\\' && i + 1 < s.size()) {
+                ++i;
+            } else if (c == '"') {
+                inStr = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            inStr = true;
+        } else if (c == '{' || c == '[' || c == '(') {
+            ++depth;
+        } else if (c == '}' || c == ']' || c == ')') {
+            if (depth > 0) --depth;
+        } else if (c == ',' && depth == 0) {
+            out.push_back(Trim(s.substr(start, i - start)));
+            start = i + 1;
+        }
+    }
+    const std::string last = Trim(s.substr(start));
+    if (!last.empty() || !out.empty()) out.push_back(last);
+    return out;
+}
+
+bool ParseInt(const std::string& elem, long long& out) {
+    const std::string t = Trim(elem);
+    // Acepta "i32 128", "i64 4", "i16 2", o un entero suelto.
+    size_t p = 0;
+    while (p < t.size() && t[p] != ' ' && t[p] != '\t') ++p;
+    std::string num;
+    if (p == 0) {
+        num = t;
+    } else {
+        const std::string ty = t.substr(0, p);
+        if (!(ty == "i32" || ty == "i64" || ty == "i16" || ty == "i1" || ty == "i8")) return false;
+        num = Trim(t.substr(p));
+    }
+    if (num.empty()) return false;
+    char* end = nullptr;
+    const long long v = std::strtoll(num.c_str(), &end, 10);
+    if (!end || *end != '\0') return false;
+    out = v;
+    return true;
+}
+
+struct MdContext {
+    std::map<uint32_t, std::string> nodes;        // "!N = <rhs>"
+    std::map<std::string, std::string> named;     // "!dx.entryPoints = <rhs>"
+};
+
+// Resuelve una referencia "!N" a su rhs o devuelve inline si ya es "!{...}".
+std::string ResolveElem(const MdContext& ctx, const std::string& elem) {
+    const std::string t = Trim(elem);
+    if (t.size() >= 2 && t[0] == '!' && t[1] == '{') return t;
+    uint32_t id = 0;
+    if (FirstMdRef(t, id)) {
+        auto it = ctx.nodes.find(id);
+        if (it != ctx.nodes.end()) return it->second;
+    }
+    return std::string();
+}
+
+bool ListOfElem(const MdContext& ctx, const std::string& elem, std::vector<std::string>& out) {
+    const std::string rhs = ResolveElem(ctx, elem);
+    if (rhs.empty()) return false;
+    out = SplitTopLevel(UnwrapList(rhs));
+    return true;
+}
+
+bool ParseNamedRef(const MdContext& ctx, const char* name, uint32_t& id, std::string& nodeRhs) {
+    auto it = ctx.named.find(name);
+    if (it == ctx.named.end()) return false;
+    if (!FirstMdRef(it->second, id)) return false;
+    auto nit = ctx.nodes.find(id);
+    if (nit == ctx.nodes.end()) return false;
+    nodeRhs = nit->second;
+    return true;
+}
+
+// M9: replica la deteccion del conversor (ir::HasNative16Types): busca tokens
+// reales `half`/`i16` en el LLVM IR ignorando metadatos (incluida debug),
+// datalayout, comentarios, literales de cadena e identificadores SSA/named.
+bool DisassemblyHasNative16Types(const std::string& ll) {
+    auto isIdentPrev = [](char c) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        return std::isalnum(u) || c == '_' || c == '.' || c == '%' || c == '@' || c == '!' || c == '$' ||
+               c == '#' || c == '-';
+    };
+    auto isIdentNext = [](char c) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        return std::isalnum(u) || c == '_' || c == '.';
+    };
+    auto hasToken = [&](const std::string& s, const char* tok, size_t len) {
+        size_t p = 0;
+        while ((p = s.find(tok, p)) != std::string::npos) {
+            const bool prevOk = (p == 0) || !isIdentPrev(s[p - 1]);
+            const bool nextOk = (p + len >= s.size()) || !isIdentNext(s[p + len]);
+            if (prevOk && nextOk) return true;
+            p += len;
+        }
+        return false;
+    };
+    size_t pos = 0;
+    while (pos <= ll.size()) {
+        size_t nl = ll.find('\n', pos);
+        const size_t end = nl == std::string::npos ? ll.size() : nl;
+        const std::string line = ll.substr(pos, end - pos);
+        pos = nl == std::string::npos ? ll.size() + 1 : nl + 1;
+        const std::string t = Trim(line);
+        if (t.empty() || t[0] == ';' || t[0] == '!') continue;
+        if (StartsWith(t, "target datalayout")) continue;
+        if (line.find("@llvm.dbg.") != std::string::npos) continue;
+        std::string cleaned;
+        cleaned.reserve(line.size());
+        bool inStr = false;
+        for (char c : line) {
+            if (c == '"') {
+                inStr = !inStr;
+                cleaned.push_back(' ');
+                continue;
+            }
+            if (!inStr && c == ';') break;
+            if (inStr) {
+                cleaned.push_back(' ');
+                continue;
+            }
+            cleaned.push_back(c);
+        }
+        if (hasToken(cleaned, "half", 4) || hasToken(cleaned, "i16", 3)) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool ParseMsDisassembly(const std::string& text, MsMeta& out) noexcept {
+    try {
+        out = MsMeta{};
+        MdContext ctx;
+        size_t pos = 0;
+        while (pos <= text.size()) {
+            size_t eol = text.find('\n', pos);
+            if (eol == std::string::npos) eol = text.size();
+            std::string line = Trim(text.substr(pos, eol - pos));
+            pos = eol + 1;
+            if (line.empty()) {
+                if (eol == text.size()) break;
+                continue;
+            }
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string lhs = Trim(line.substr(0, eq));
+            const std::string rhs = Trim(line.substr(eq + 1));
+            if (lhs.empty() || lhs[0] != '!') continue;
+            if (lhs[1] == 'd') {
+                ctx.named[lhs] = rhs;
+            } else if (lhs.size() > 1 && lhs[1] >= '0' && lhs[1] <= '9') {
+                const uint32_t id = static_cast<uint32_t>(std::strtoul(lhs.c_str() + 1, nullptr, 10));
+                ctx.nodes[id] = rhs;
+            }
+            if (eol == text.size()) break;
+        }
+
+        // 1) dx.shaderModel debe ser "ms".
+        uint32_t smId = 0;
+        std::string smRhs;
+        if (!ParseNamedRef(ctx, "!dx.shaderModel", smId, smRhs)) return false;
+        std::vector<std::string> sm = SplitTopLevel(UnwrapList(smRhs));
+        if (sm.empty()) return false;
+        const bool isMs = sm[0].find("\"ms\"") != std::string::npos;
+        if (!isMs) return false;
+
+        // 2) dx.entryPoints = !{!X} -> nodo entry -> elemento [4] props.
+        std::string epRhs;
+        {
+            auto it = ctx.named.find("!dx.entryPoints");
+            if (it == ctx.named.end()) return false;
+            epRhs = it->second;
+        }
+        uint32_t epListId = 0;
+        if (!FirstMdRef(epRhs, epListId)) return false;
+        auto epIt = ctx.nodes.find(epListId);
+        if (epIt == ctx.nodes.end()) return false;
+        std::vector<std::string> epList = SplitTopLevel(UnwrapList(epIt->second));
+        if (epList.size() < 5) return false;
+        std::vector<std::string> props;
+        if (!ListOfElem(ctx, epList[4], props)) return false;
+
+        std::string meshStateElem;
+        bool haveMeshState = false;
+        long long shaderFlags = 0;
+        for (size_t i = 0; i + 1 < props.size(); i += 2) {
+            long long tag = 0;
+            if (!ParseInt(props[i], tag)) continue;
+            if (tag == 0) {
+                long long fv = 0;
+                if (ParseInt(props[i + 1], fv)) shaderFlags = fv;
+            }
+            if (tag == 9) {
+                meshStateElem = props[i + 1];
+                haveMeshState = true;
+            }
+        }
+        if (!haveMeshState) return false;
+
+        std::vector<std::string> ms;
+        if (!ListOfElem(ctx, meshStateElem, ms)) return false;
+        if (ms.size() < 4) return false;
+        std::vector<std::string> nt;
+        if (!ListOfElem(ctx, ms[0], nt)) return false;
+        if (nt.size() < 3) return false;
+        long long ntx = 0, nty = 0, ntz = 0, maxV = 0, maxP = 0, topo = 0;
+        if (!ParseInt(nt[0], ntx) || !ParseInt(nt[1], nty) || !ParseInt(nt[2], ntz)) return false;
+        if (!ParseInt(ms[1], maxV) || !ParseInt(ms[2], maxP) || !ParseInt(ms[3], topo)) return false;
+
+        // DXIL MeshOutputTopology: 2 = triangle (convert.py comprueba == 2);
+        // el contrato mesh_registry usa 3 = MregOutputTopology::TRIANGLE.
+        if (topo != 2) return false;
+        if (ntx < 1 || nty < 1 || ntz < 1 || ntx > 1024 || nty > 1024 || ntz > 1024) return false;
+        if (ntx * nty * ntz > 1024) return false;
+        if (maxV < 1 || maxV > 256 || maxP < 1 || maxP > 256) return false;
+
+        out.numthreadsX = static_cast<uint16_t>(ntx);
+        out.numthreadsY = static_cast<uint16_t>(nty);
+        out.numthreadsZ = static_cast<uint16_t>(ntz);
+        out.shaderMaxVerts = static_cast<uint16_t>(maxV);
+        out.shaderMaxPrims = static_cast<uint16_t>(maxP);
+        out.outputTopology = 3;  // MregOutputTopology::TRIANGLE
+        out.needsLower16 = DisassemblyHasNative16Types(text) || (shaderFlags & 0x20LL) != 0;
+        out.parsed = true;
+        return true;
+    } catch (...) {
+        out = MsMeta{};
+        return false;
+    }
+}
+
+bool ShaderNeedsNative16(const void* bytecode, size_t len) noexcept {
+    if (!bytecode || len < 32) return false;
+    const uint8_t* p = static_cast<const uint8_t*>(bytecode);
+    if (std::memcmp(p, "DXBC", 4) != 0) return false;
+    uint32_t parts = 0;
+    std::memcpy(&parts, p + 28, sizeof parts);
+    if (parts > 64) return false;
+    for (uint32_t i = 0; i < parts; ++i) {
+        const size_t offSlot = 32 + static_cast<size_t>(i) * 4;
+        if (offSlot + 4 > len) break;
+        uint32_t off = 0;
+        std::memcpy(&off, p + offSlot, sizeof off);
+        if (static_cast<size_t>(off) + 16 > len) continue;
+        if (std::memcmp(p + off, "SFI0", 4) == 0) {
+            uint64_t flags = 0;
+            std::memcpy(&flags, p + off + 8, sizeof flags);
+            return (flags & 0x40000ull) != 0;  // D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS
+        }
+    }
+    return false;
+}
+
+#ifdef MESH_HYBRID_WITH_DXC
+namespace {
+
+std::mutex g_dxcMu;
+DxcCreateInstanceProc g_dxcCreate = nullptr;
+bool g_dxcTried = false;
+HMODULE g_dxcModule = nullptr;
+
+std::wstring ModuleDirForDxc() {
+    HMODULE mod = nullptr;
+    wchar_t path[32768];
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)&ExtractMsMeta, &mod))
+        return L"";
+    const DWORD n = GetModuleFileNameW(mod, path, static_cast<DWORD>(sizeof(path) / sizeof(path[0])));
+    if (!n || n >= sizeof(path) / sizeof(path[0])) return L"";
+    std::wstring s(path, n);
+    const size_t slash = s.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? L"" : s.substr(0, slash);
+}
+
+DxcCreateInstanceProc GetDxcCreate() {
+    std::lock_guard<std::mutex> lk(g_dxcMu);
+    if (g_dxcTried) return g_dxcCreate;
+    g_dxcTried = true;
+    const std::wstring dir = ModuleDirForDxc();
+    if (!dir.empty()) {
+        // dxil.dll primero si existe (misma convencion que MeshEmu conv/src/dxc.rs).
+        const std::wstring dxilPath = dir + L"\\dxil.dll";
+        if (GetFileAttributesW(dxilPath.c_str()) != INVALID_FILE_ATTRIBUTES) LoadLibraryW(dxilPath.c_str());
+        const std::wstring compPath = dir + L"\\dxcompiler.dll";
+        if (GetFileAttributesW(compPath.c_str()) != INVALID_FILE_ATTRIBUTES) g_dxcModule = LoadLibraryW(compPath.c_str());
+    }
+    if (!g_dxcModule) g_dxcModule = LoadLibraryW(L"dxcompiler.dll");
+    if (!g_dxcModule) return nullptr;
+    g_dxcCreate = reinterpret_cast<DxcCreateInstanceProc>(
+        reinterpret_cast<void*>(GetProcAddress(g_dxcModule, "DxcCreateInstance")));
+    return g_dxcCreate;
+}
+
+}  // namespace
+
+bool ExtractMsMeta(const void* bytecode, size_t len, MsMeta& out, std::string* err) noexcept {
+    try {
+        out = MsMeta{};
+        if (!bytecode || len < 20 || len > (64u << 20)) {
+            if (err) *err = "bytecode vacio o fuera de limite";
+            return false;
+        }
+        DxcCreateInstanceProc create = GetDxcCreate();
+        if (!create) {
+            if (err) *err = "dxcompiler.dll no disponible";
+            return false;
+        }
+        ComRef<IDxcUtils> utils;
+        HRESULT hr = create(CLSID_DxcUtils, __uuidof(IDxcUtils), reinterpret_cast<void**>(utils.Put()));
+        if (FAILED(hr) || !utils) {
+            if (err) *err = "DxcCreateInstance(IDxcUtils) fallo";
+            return false;
+        }
+        ComRef<IDxcCompiler> compiler;
+        hr = create(CLSID_DxcCompiler, __uuidof(IDxcCompiler), reinterpret_cast<void**>(compiler.Put()));
+        if (FAILED(hr) || !compiler) {
+            if (err) *err = "DxcCreateInstance(IDxcCompiler) fallo";
+            return false;
+        }
+        ComRef<IDxcBlobEncoding> src;
+        hr = utils->CreateBlobFromPinned(bytecode, static_cast<UINT32>(len), 0, src.Put());
+        bool ok = false;
+        if (SUCCEEDED(hr) && src) {
+            ComRef<IDxcBlobEncoding> dis;
+            hr = compiler->Disassemble(reinterpret_cast<IDxcBlob*>(src.Get()), dis.Put());
+            if (SUCCEEDED(hr) && dis) {
+                const char* text = static_cast<const char*>(dis->GetBufferPointer());
+                const size_t textLen = dis->GetBufferSize();
+                std::string s;
+                if (text && textLen) s.assign(text, textLen);
+                while (!s.empty() && s.back() == '\0') s.pop_back();
+                ok = ParseMsDisassembly(s, out);
+                if (!ok && err) *err = "metadata MS no reconocida en el desensamblado";
+            } else {
+                if (err) *err = "Disassemble fallo";
+            }
+        } else {
+            if (err) *err = "CreateBlobFromPinned fallo";
+        }
+        return ok;
+    } catch (...) {
+        out = MsMeta{};
+        if (err) *err = "excepcion extrayendo metadata MS";
+        return false;
+    }
+}
+
+std::string DxcInfoString() noexcept {
+    try {
+        static std::mutex infoMu;
+        static std::string cached;
+        static bool done = false;
+        std::lock_guard<std::mutex> lk(infoMu);
+        if (done) return cached;
+        done = true;
+        DxcCreateInstanceProc create = GetDxcCreate();
+        if (!create) {
+            cached = "dxc=unavailable";
+            return cached;
+        }
+        std::string path;
+        if (g_dxcModule) {
+            wchar_t wp[32768];
+            const DWORD n = GetModuleFileNameW(g_dxcModule, wp, static_cast<DWORD>(sizeof(wp) / sizeof(wp[0])));
+            if (n && n < sizeof(wp) / sizeof(wp[0])) {
+                const int need = WideCharToMultiByte(CP_UTF8, 0, wp, static_cast<int>(n), nullptr, 0, nullptr, nullptr);
+                if (need > 0) {
+                    path.resize(static_cast<size_t>(need));
+                    WideCharToMultiByte(CP_UTF8, 0, wp, static_cast<int>(n), path.data(), need, nullptr, nullptr);
+                }
+            }
+        }
+        std::string ver;
+        auto queryVer = [&](IUnknown* obj) {
+            if (!obj || !ver.empty()) return;
+            ComRef<IDxcVersionInfo> vi;
+            if (SUCCEEDED(obj->QueryInterface(__uuidof(IDxcVersionInfo), reinterpret_cast<void**>(vi.Put()))) && vi) {
+                UINT32 maj = 0, min = 0;
+                if (SUCCEEDED(vi->GetVersion(&maj, &min))) {
+                    char b[64];
+                    std::snprintf(b, sizeof b, "%u.%u", static_cast<unsigned>(maj), static_cast<unsigned>(min));
+                    ver = b;
+                }
+            }
+        };
+        ComRef<IDxcUtils> utils;
+        const HRESULT hrUtils = create(CLSID_DxcUtils, __uuidof(IDxcUtils), reinterpret_cast<void**>(utils.Put()));
+        if (SUCCEEDED(hrUtils) && utils) {
+            queryVer(reinterpret_cast<IUnknown*>(utils.Get()));
+        }
+        utils.Reset();
+        if (ver.empty()) {
+            ComRef<IDxcCompiler> compiler;
+            const HRESULT hrComp = create(CLSID_DxcCompiler, __uuidof(IDxcCompiler),
+                                          reinterpret_cast<void**>(compiler.Put()));
+            if (SUCCEEDED(hrComp) && compiler) {
+                queryVer(reinterpret_cast<IUnknown*>(compiler.Get()));
+            }
+        }
+        cached = "dxc=" + (path.empty() ? std::string("?") : path);
+        if (!ver.empty()) cached += " version=" + ver;
+        return cached;
+    } catch (...) {
+        return "dxc=error";
+    }
+}
+#else
+bool ExtractMsMeta(const void* bytecode, size_t len, MsMeta& out, std::string* err) noexcept {
+    (void)bytecode;
+    (void)len;
+    out = MsMeta{};
+    if (err) *err = "compilado sin MESH_HYBRID_WITH_DXC";
+    return false;
+}
+std::string DxcInfoString() noexcept { return "dxc=built-without-dxc"; }
+#endif
+
+}  // namespace mh::emu

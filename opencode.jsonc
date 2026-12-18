@@ -1,0 +1,122 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Agente principal por defecto al abrir OpenCode en la raíz de mesh-hybrid/
+  "default_agent": "orchestrator",
+
+  // Compactación automática para evitar degradación de contexto en sesiones largas
+  "compaction": {
+    "auto": true,
+    "prune": true
+  },
+
+  // Reglas globales (OpenCode V2: lista ordenada, gana la última regla que coincida).
+  // Las reglas de cada agente se añaden DESPUÉS de esta lista.
+  "permissions": [
+    // Pedir confirmación antes de salir de la carpeta del proyecto
+    { "action": "external_directory", "resource": "*", "effect": "ask" },
+
+    // Bloquear lectura de secretos locales
+    { "action": "read", "resource": "*.env", "effect": "deny" },
+    { "action": "read", "resource": "*.env.*", "effect": "deny" },
+
+    // Proteger los repositorios de referencia como SOLO LECTURA
+    { "action": "edit", "resource": "refs/**", "effect": "deny" },
+
+    // Pedir confirmación por defecto para comandos de shell
+    { "action": "shell", "resource": "*", "effect": "ask" },
+
+    // Permitir comandos de inspección, compilación y pruebas seguros
+    { "action": "shell", "resource": "git status *", "effect": "allow" },
+    { "action": "shell", "resource": "git diff *", "effect": "allow" },
+    { "action": "shell", "resource": "git log *", "effect": "allow" },
+    { "action": "shell", "resource": "cmake *", "effect": "allow" },
+    { "action": "shell", "resource": "ctest *", "effect": "allow" },
+    { "action": "shell", "resource": "pytest *", "effect": "allow" },
+    { "action": "shell", "resource": "python *", "effect": "allow" },
+
+    // Bloquear comandos destructivos o remotos accidentales
+    { "action": "shell", "resource": "git push *", "effect": "deny" },
+    { "action": "shell", "resource": "git reset --hard *", "effect": "deny" },
+    { "action": "shell", "resource": "rm -rf *", "effect": "deny" }
+  ],
+
+  // Definición de permisos y roles por agente (los system prompts viven en .opencode/agents/*.md)
+  "agents": {
+    "orchestrator": {
+      "description": "Orquestador principal que coordina hitos y delega en subagentes especializados.",
+      "mode": "primary",
+      "color": "#4f8cff",
+      "permissions": [
+        // El orquestador solo edita documentación y estado; el código lo delega
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "AGENTS.md", "effect": "allow" },
+        { "action": "edit", "resource": "PROGRESS.md", "effect": "allow" },
+        { "action": "edit", "resource": "docs/**", "effect": "allow" },
+
+        // Subagentes permitidos
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "dx12-proxy", "effect": "allow" },
+        { "action": "subagent", "resource": "mesh-analyst", "effect": "allow" },
+        { "action": "subagent", "resource": "dxil-translator", "effect": "allow" },
+        { "action": "subagent", "resource": "verifier", "effect": "allow" }
+      ]
+    },
+
+    "dx12-proxy": {
+      "description": "Especialista C++20 en proxy d3d12.dll, hooks COM y precompilador offline (SCSKiller).",
+      "mode": "subagent",
+      "color": "#ff9f43",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "src/proxy/**", "effect": "allow" },
+        { "action": "edit", "resource": "src/warmer/**", "effect": "allow" },
+        { "action": "edit", "resource": "shared/**", "effect": "allow" },
+        { "action": "edit", "resource": "tests/cpp/**", "effect": "allow" },
+        { "action": "edit", "resource": "scripts/**", "effect": "allow" },
+        { "action": "edit", "resource": "CMakeLists.txt", "effect": "allow" },
+        { "action": "edit", "resource": "docs/ARCHITECTURE_MAP.md", "effect": "allow" }
+      ]
+    },
+
+    "mesh-analyst": {
+      "description": "Especialista Python en análisis offline de mallas, bounding boxes y mesh_registry.bin.",
+      "mode": "subagent",
+      "color": "#2ecc71",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "tools/**", "effect": "allow" },
+        { "action": "edit", "resource": "shared/**", "effect": "allow" },
+        { "action": "edit", "resource": "tests/python/**", "effect": "allow" },
+        { "action": "edit", "resource": "docs/ARCHITECTURE_MAP.md", "effect": "allow" }
+      ]
+    },
+
+    "dxil-translator": {
+      "description": "Especialista en DXIL, HLSL, DXC y traducción Mesh Shader -> Compute+Vertex (MeshEmu).",
+      "mode": "subagent",
+      "color": "#a55eea",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "src/dxil/**", "effect": "allow" },
+        { "action": "edit", "resource": "shaders/**", "effect": "allow" },
+        { "action": "edit", "resource": "tools/dxil/**", "effect": "allow" },
+        { "action": "edit", "resource": "docs/ARCHITECTURE_MAP.md", "effect": "allow" },
+        { "action": "shell", "resource": "dxc *", "effect": "allow" }
+      ]
+    },
+
+    "verifier": {
+      "description": "Auditor de compilación, contratos binarios y seguridad COM/DX12 (solo lectura de código).",
+      "mode": "subagent",
+      "color": "#ff5252",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "deny" }
+      ]
+    }
+  }
+}

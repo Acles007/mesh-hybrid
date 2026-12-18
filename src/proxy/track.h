@@ -1,0 +1,139 @@
+// Registro en runtime (solo captura; Hito 1 no emula nada):
+//  - recursos (VA de buffer + tamano, flags, heap) y estado dirty/writes
+//  - root signatures (hash SHA-256 del blob) y layout de parametros
+//  - PSOs mesh (hashes MS/PS/AS, root sig) y command signatures mesh
+//  - estado por command list (PSO, root signature, root args, IB/VB, topologia)
+//  - heaps de descriptores y vistas buffer (para resolver descriptor tables)
+//  - emision de eventos 'pso', 'command_signature', 'dispatch_mesh',
+//    'execute_indirect_mesh' y 'buffer_write' en logs/capture.jsonl.
+// Todo O(1) por VA/puntero con unordered_map + shared_mutex; sin AddRef/Release
+// sobre objetos del juego (las claves son void* sin conteo de referencias).
+#pragma once
+
+#include <d3d12.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "emu_logic.h"
+
+namespace mh {
+namespace track {
+
+inline constexpr UINT kMaxRootParams = 64;
+inline constexpr UINT kMaxConstDwords = 1024;
+
+// Estado por command list compartido con el modulo de emulacion (Hito 3).
+struct RootArg {
+    enum Kind : uint8_t { None = 0, Table, Consts, Cbv, Srv, Uav } kind = None;
+    uint64_t value = 0;
+    std::vector<UINT> consts;
+};
+
+struct BindState {
+    void* rs = nullptr;
+    std::vector<RootArg> args;
+    void reset(void* r) {
+        rs = r;
+        args.clear();
+        // conserva capacidad acotada por kMaxRootParams (64)
+    }
+    RootArg* at(UINT i) {
+        if (i >= kMaxRootParams) return nullptr;
+        if (args.size() <= i) args.resize((size_t)i + 1);
+        return &args[i];
+    }
+};
+
+struct ClState {
+    void* pso = nullptr;
+    uint32_t topo = 0;
+    bool hasIb = false;
+    D3D12_INDEX_BUFFER_VIEW ib{};
+    std::vector<std::pair<UINT, D3D12_VERTEX_BUFFER_VIEW>> vbs;
+    BindState gfx, cmp;
+    // Hito 3 (M1): clave ID3D12Device* (misma que indexa DevState::map) del
+    // dispositivo emulado, y slots del upload ring reservados por esta
+    // grabacion; el estado fisico del scratch vive por DISPOSITIVO (EmuDevice),
+    // no por command list (C3).
+    void* emuDevice = nullptr;
+    // Hito 4 (residual Medio): cada slot reservado lleva reservaId/ownerGen
+    // monotono para que OnClReset no libere un slot re-reservado por otra CL.
+    std::vector<emu::UploadSlotRef> emuUploadSlots;
+    // R5: estado final del scratch tras la grabacion emulada de esta CL. Se usa
+    // para restaurar/confirmar el estado fisico del dispositivo en Reset/Execute
+    // (fail-safe si una CL con DispatchMesh grabado se resetea sin ejecutar).
+    D3D12_RESOURCE_STATES emuScratchStateAfter = D3D12_RESOURCE_STATE_COMMON;
+    bool emuScratchRecorded = false;
+
+    void fullReset(void* p) {
+        pso = p;
+        topo = 0;
+        hasIb = false;
+        ib = {};
+        vbs.clear();
+        gfx.reset(nullptr);
+        cmp.reset(nullptr);
+        // emuUploadSlots/emuDevice se conservan tras Close para que el hook de
+        // ExecuteCommandLists asigne el fence; Reset/ClearState los limpian via
+        // emu::OnClReset() antes de llamar a este reset.
+    }
+    void emuUploadReset() {
+        emuDevice = nullptr;
+        emuUploadSlots.clear();
+        emuScratchRecorded = false;
+        emuScratchStateAfter = D3D12_RESOURCE_STATE_COMMON;
+    }
+};
+
+// Devuelve (creando si hace falta) el estado O(1) de la command list.
+// Nunca lanza; thread-safe via shared_ptr y mapa protegido por shared_mutex.
+std::shared_ptr<ClState> GetClState(void* cl) noexcept;
+// Lookup sin crear (para hooks de ejecucion/logging).
+std::shared_ptr<ClState> FindClState(void* cl) noexcept;
+
+enum WriteKind : int {
+    kWkNone = 0,
+    kWkCopyBufferRegion = 1,
+    kWkCopyResource = 2,
+    kWkCopyTextureRegion = 3,
+    kWkClearUavUint = 4,
+    kWkClearUavFloat = 5,
+    // 6 no se usa (CopyTiles no se hookea; no emitir nombres para el)
+    kWkResourceBarrier = 7,
+};
+
+// Variantes de root descriptors (vaKind).
+enum RootVa : int { kVaCbv = 0, kVaSrv = 1, kVaUav = 2 };
+
+void OnRootSignatureCreated(void* rs, const void* blob, size_t blobLen);
+void OnSignatureBlobSerialized(const void* blob, size_t blobLen, const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* vdesc);
+void OnPsoCreated(void* pso, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, HRESULT hr);
+void OnCommandSignatureCreated(void* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc, HRESULT hr);
+void OnResourceCreated(ID3D12Resource* res, const D3D12_RESOURCE_DESC* desc, D3D12_HEAP_TYPE heap);
+void OnDescriptorHeapCreated(ID3D12Device* dev, ID3D12DescriptorHeap* heap, const D3D12_DESCRIPTOR_HEAP_DESC* desc);
+void OnSrvCreated(ID3D12Resource* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest, bool hasDesc);
+void OnUavCreated(ID3D12Resource* res, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest, bool hasDesc);
+
+void OnCmdReset(void* cl, void* pso);
+void OnCmdClearState(void* cl, void* pso);
+void OnCmdClose(void* cl);
+void OnCmdSetPso(void* cl, void* pso);
+void OnCmdSetRootSignature(void* cl, bool graphics, void* rs);
+void OnCmdRootTable(void* cl, bool graphics, UINT rootParam, uint64_t gpuHandle);
+void OnCmdRootConst1(void* cl, bool graphics, UINT rootParam, UINT value, UINT offset);
+void OnCmdRootConstN(void* cl, bool graphics, UINT rootParam, UINT num, const void* data, UINT offset);
+void OnCmdRootVa(void* cl, bool graphics, int vaKind, UINT rootParam, uint64_t va);
+void OnCmdTopology(void* cl, D3D12_PRIMITIVE_TOPOLOGY topo);
+void OnCmdIndexBuffer(void* cl, const D3D12_INDEX_BUFFER_VIEW* view);
+void OnCmdVertexBuffers(void* cl, UINT startSlot, UINT num, const D3D12_VERTEX_BUFFER_VIEW* views);
+void OnCmdWrite(void* cl, ID3D12Resource* dst, int writeKind);
+void OnCmdDispatchMesh(void* cl, UINT x, UINT y, UINT z, bool emulated);
+void OnCmdExecuteIndirect(void* cl, void* sig, UINT maxCount, ID3D12Resource* args, UINT64 argsOff,
+                          ID3D12Resource* count, UINT64 countOff);
+
+}  // namespace track
+}  // namespace mh

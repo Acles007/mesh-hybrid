@@ -1,0 +1,902 @@
+#include "warmer_d3d12.h"
+
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+// Carga dinamica del d3d12.dll REAL de System32 (patron refs/SCSKiller): aunque
+// el target enlaza d3d12.lib, no se referencia ningun export importado, de modo
+// que si mesh_warmer.exe convive con el proxy d3d12.dll este no se carga.
+namespace {
+
+using PFN_CreateDeviceDyn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+using PFN_SerializeVrsDyn =
+    HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+using PFN_GetInterfaceDyn = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
+
+struct D3D12RealApi {
+    HMODULE mod = nullptr;
+    PFN_CreateDeviceDyn createDevice = nullptr;
+    PFN_SerializeVrsDyn serializeVrs = nullptr;
+    PFN_GetInterfaceDyn getInterface = nullptr;
+};
+
+const D3D12RealApi& RealD3D12() {
+    static D3D12RealApi api;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        wchar_t sys[MAX_PATH] = {};
+        const DWORD n = GetSystemDirectoryW(sys, MAX_PATH);
+        std::wstring path;
+        if (n > 0 && n + 12 < MAX_PATH) {
+            path.assign(sys, n);
+            path += L"\\d3d12.dll";
+        } else {
+            path = L"d3d12.dll";
+        }
+        HMODULE m = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!m) m = LoadLibraryW(path.c_str());
+        api.mod = m;
+        if (!m) return;
+        api.createDevice = reinterpret_cast<PFN_CreateDeviceDyn>(GetProcAddress(m, "D3D12CreateDevice"));
+        api.serializeVrs = reinterpret_cast<PFN_SerializeVrsDyn>(
+            GetProcAddress(m, "D3D12SerializeVersionedRootSignature"));
+        api.getInterface = reinterpret_cast<PFN_GetInterfaceDyn>(GetProcAddress(m, "D3D12GetInterface"));
+    });
+    return api;
+}
+
+}  // namespace
+
+#include "sha256.h"
+
+namespace mh::warmer {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Utilidades COM / cadenas / ficheros
+// ---------------------------------------------------------------------------
+template <typename T>
+class Com {
+public:
+    Com() = default;
+    ~Com() { Reset(); }
+    Com(const Com&) = delete;
+    Com& operator=(const Com&) = delete;
+    T* Get() const noexcept { return p_; }
+    T* operator->() const noexcept { return p_; }
+    explicit operator bool() const noexcept { return p_ != nullptr; }
+    T** Put() noexcept {
+        Reset();
+        return &p_;
+    }
+    void Reset() noexcept {
+        if (p_) {
+            p_->Release();
+            p_ = nullptr;
+        }
+    }
+    T* Detach() noexcept {
+        T* x = p_;
+        p_ = nullptr;
+        return x;
+    }
+    void Attach(T* x) noexcept {
+        Reset();
+        p_ = x;
+    }
+
+private:
+    T* p_ = nullptr;
+};
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string u;
+    u.resize(static_cast<size_t>(n));
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), u.data(), n, nullptr, nullptr);
+    return u;
+}
+
+bool WriteAllBytes(const std::wstring& path, const void* data, size_t len) {
+    try {
+        std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        if (len) out.write(static_cast<const char*>(data), static_cast<std::streamsize>(len));
+        return out.good();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ReadAllBytes(const std::wstring& path, std::vector<uint8_t>& out) {
+    try {
+        std::ifstream in(std::filesystem::path(path), std::ios::binary);
+        if (!in) return false;
+        in.seekg(0, std::ios::end);
+        const std::streamoff sz = in.tellg();
+        if (sz < 0 || sz > static_cast<std::streamoff>(64ll << 20)) return false;
+        in.seekg(0, std::ios::beg);
+        out.resize(static_cast<size_t>(sz));
+        if (sz > 0 && !in.read(reinterpret_cast<char*>(out.data()), sz)) {
+            out.clear();
+            return false;
+        }
+        return true;
+    } catch (...) {
+        out.clear();
+        return false;
+    }
+}
+
+void EnsureDir(const std::wstring& dir) {
+    if (dir.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(dir), ec);
+}
+
+std::string HrHex(HRESULT hr) {
+    return "0x" + FormatHex32(static_cast<uint32_t>(hr));
+}
+
+// ---------------------------------------------------------------------------
+// Serializacion de root signatures
+// ---------------------------------------------------------------------------
+D3D12_ROOT_PARAMETER1 MakeCbv(UINT reg, UINT space, D3D12_SHADER_VISIBILITY vis) {
+    D3D12_ROOT_PARAMETER1 p{};
+    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    p.Descriptor = {reg, space, D3D12_ROOT_DESCRIPTOR_FLAG_NONE};
+    p.ShaderVisibility = vis;
+    return p;
+}
+
+D3D12_ROOT_PARAMETER1 MakeRootConstants(UINT reg, UINT space, UINT num, D3D12_SHADER_VISIBILITY vis) {
+    D3D12_ROOT_PARAMETER1 p{};
+    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p.Constants = {reg, space, num};
+    p.ShaderVisibility = vis;
+    return p;
+}
+
+D3D12_ROOT_PARAMETER1 MakeSrv(UINT reg, UINT space, D3D12_SHADER_VISIBILITY vis,
+                              D3D12_ROOT_DESCRIPTOR_FLAGS flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE) {
+    D3D12_ROOT_PARAMETER1 p{};
+    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    p.Descriptor = {reg, space, flags};
+    p.ShaderVisibility = vis;
+    return p;
+}
+
+D3D12_ROOT_PARAMETER1 MakeUav(UINT reg, UINT space, D3D12_SHADER_VISIBILITY vis) {
+    D3D12_ROOT_PARAMETER1 p{};
+    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    p.Descriptor = {reg, space, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    p.ShaderVisibility = vis;
+    return p;
+}
+
+void AppendEmuParams(std::vector<D3D12_ROOT_PARAMETER1>& params) {
+    constexpr UINT kEmuSpace = 999;
+    params.push_back(MakeUav(0, kEmuSpace, D3D12_SHADER_VISIBILITY_ALL));
+    params.push_back(MakeSrv(0, kEmuSpace, D3D12_SHADER_VISIBILITY_ALL));
+    params.push_back(MakeSrv(1, kEmuSpace, D3D12_SHADER_VISIBILITY_ALL));
+    params.push_back(MakeRootConstants(0, kEmuSpace, 3, D3D12_SHADER_VISIBILITY_ALL));
+}
+
+std::vector<D3D12_ROOT_PARAMETER1> MakeSampleBaseParams() {
+    std::vector<D3D12_ROOT_PARAMETER1> p;
+    p.reserve(6);
+    p.push_back(MakeCbv(0, 0, D3D12_SHADER_VISIBILITY_ALL));
+    p.push_back(MakeRootConstants(1, 0, 2, D3D12_SHADER_VISIBILITY_ALL));
+    // La root signature original del sample (embebida en MeshletMS.cso por DXC)
+    // usa SRV sin DATA_VOLATILE; debe coincidir byte a byte con lo que el
+    // proxy serializa desde el CSO para que root_sig_hash/layout_hash encajen.
+    p.push_back(MakeSrv(0, 0, D3D12_SHADER_VISIBILITY_ALL, D3D12_ROOT_DESCRIPTOR_FLAG_NONE));
+    p.push_back(MakeSrv(1, 0, D3D12_SHADER_VISIBILITY_ALL, D3D12_ROOT_DESCRIPTOR_FLAG_NONE));
+    p.push_back(MakeSrv(2, 0, D3D12_SHADER_VISIBILITY_ALL, D3D12_ROOT_DESCRIPTOR_FLAG_NONE));
+    p.push_back(MakeSrv(3, 0, D3D12_SHADER_VISIBILITY_ALL, D3D12_ROOT_DESCRIPTOR_FLAG_NONE));
+    return p;
+}
+
+bool SerializeRs(const std::vector<D3D12_ROOT_PARAMETER1>& params, D3D12_ROOT_SIGNATURE_FLAGS flags,
+                 std::vector<uint8_t>& out, std::string& err) {
+    out.clear();
+    D3D12_ROOT_SIGNATURE_DESC1 d{};
+    d.NumParameters = static_cast<UINT>(params.size());
+    d.pParameters = params.empty() ? nullptr : params.data();
+    d.NumStaticSamplers = 0;
+    d.pStaticSamplers = nullptr;
+    d.Flags = flags;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC vd{};
+    vd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    vd.Desc_1_1 = d;
+    Com<ID3DBlob> blob;
+    Com<ID3DBlob> eblob;
+    const D3D12RealApi& api = RealD3D12();
+    if (!api.serializeVrs) {
+        err = "D3D12SerializeVersionedRootSignature unavailable (System32 d3d12.dll)";
+        return false;
+    }
+    const HRESULT hr = api.serializeVrs(&vd, blob.Put(), eblob.Put());
+    if (FAILED(hr) || !blob) {
+        err = "D3D12SerializeVersionedRootSignature failed hr=" + HrHex(hr);
+        if (eblob && eblob->GetBufferPointer())
+            err += " " + std::string(static_cast<const char*>(eblob->GetBufferPointer()));
+        return false;
+    }
+    const uint8_t* p = static_cast<const uint8_t*>(blob->GetBufferPointer());
+    out.assign(p, p + blob->GetBufferSize());
+    return !out.empty();
+}
+
+bool SerializeMinimalRs(std::vector<uint8_t>& out, std::string& err) {
+    std::vector<D3D12_ROOT_PARAMETER1> params;
+    AppendEmuParams(params);
+    return SerializeRs(params, D3D12_ROOT_SIGNATURE_FLAG_NONE, out, err);
+}
+
+// ---------------------------------------------------------------------------
+// Stream de PSO grafico (patron SubObj alineado a 8, igual que proxy)
+// ---------------------------------------------------------------------------
+template <typename T>
+struct SubObj {
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+    T inner;
+};
+
+template <typename T>
+constexpr size_t SubObjSize() {
+    static_assert(alignof(T) <= 8, "SubObj soporta alineacion <= 8");
+    return (sizeof(SubObj<T>) + 7u) & ~size_t(7u);
+}
+
+template <typename T>
+void AppendSubobj(std::vector<char>& buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t, const T& v) {
+    const size_t sz = SubObjSize<T>();
+    const size_t base = buf.size();
+    buf.resize(base + sz, 0);
+    SubObj<T> s{};
+    s.type = t;
+    s.inner = v;
+    const size_t copy = sizeof(s) < sz ? sizeof(s) : sz;
+    std::memcpy(buf.data() + base, &s, copy);
+}
+
+D3D12_RASTERIZER_DESC DefaultRasterizer() {
+    D3D12_RASTERIZER_DESC d{};
+    d.FillMode = D3D12_FILL_MODE_SOLID;
+    d.CullMode = D3D12_CULL_MODE_BACK;
+    d.FrontCounterClockwise = FALSE;
+    d.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
+    d.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
+    d.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
+    d.DepthClipEnable = TRUE;
+    d.MultisampleEnable = FALSE;
+    d.AntialiasedLineEnable = FALSE;
+    d.ForcedSampleCount = 0;
+    d.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    return d;
+}
+
+D3D12_BLEND_DESC DefaultBlend() {
+    D3D12_BLEND_DESC d{};
+    d.AlphaToCoverageEnable = FALSE;
+    d.IndependentBlendEnable = FALSE;
+    for (UINT i = 0; i < 8; ++i) {
+        D3D12_RENDER_TARGET_BLEND_DESC& rt = d.RenderTarget[i];
+        rt.BlendEnable = FALSE;
+        rt.LogicOpEnable = FALSE;
+        rt.SrcBlend = D3D12_BLEND_ONE;
+        rt.DestBlend = D3D12_BLEND_ZERO;
+        rt.BlendOp = D3D12_BLEND_OP_ADD;
+        rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+        rt.DestBlendAlpha = D3D12_BLEND_ZERO;
+        rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+        rt.RenderTargetWriteMask = (i == 0) ? D3D12_COLOR_WRITE_ENABLE_ALL : 0;
+    }
+    return d;
+}
+
+D3D12_DEPTH_STENCIL_DESC DefaultDepthStencil() {
+    D3D12_DEPTH_STENCIL_DESC d{};
+    d.DepthEnable = TRUE;
+    d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    d.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    d.StencilEnable = FALSE;
+    d.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK;
+    d.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
+    d.FrontFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+    d.FrontFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+    d.FrontFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+    d.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    d.BackFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+    d.BackFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+    d.BackFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+    d.BackFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    return d;
+}
+
+D3D12_PIPELINE_STATE_STREAM_DESC MakeStreamDesc(std::vector<char>& buf) {
+    D3D12_PIPELINE_STATE_STREAM_DESC d{};
+    d.SizeInBytes = buf.size();
+    d.pPipelineStateSubobjectStream = buf.empty() ? nullptr : buf.data();
+    return d;
+}
+
+void BuildGfxStream(std::vector<char>& buf, ID3D12RootSignature* rs, const std::vector<uint8_t>& vs,
+                    const std::vector<uint8_t>* ps, bool minimal) {
+    buf.clear();
+    D3D12_SHADER_BYTECODE vsDesc{};
+    vsDesc.pShaderBytecode = vs.empty() ? nullptr : vs.data();
+    vsDesc.BytecodeLength = vs.size();
+    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vsDesc);
+    if (ps && !ps->empty()) {
+        D3D12_SHADER_BYTECODE psDesc{};
+        psDesc.pShaderBytecode = ps->data();
+        psDesc.BytecodeLength = ps->size();
+        AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, psDesc);
+    }
+    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, rs);
+    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    if (minimal) return;
+    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, DefaultRasterizer());
+    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, DefaultBlend());
+    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, DefaultDepthStencil());
+    D3D12_RT_FORMAT_ARRAY rtv{};
+    rtv.NumRenderTargets = 1;
+    rtv.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, rtv);
+    DXGI_SAMPLE_DESC sample{1, 0};
+    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, sample);
+}
+
+// ---------------------------------------------------------------------------
+// Device / adapter
+// ---------------------------------------------------------------------------
+struct DeviceInfo {
+    Com<ID3D12Device> dev;
+    Com<ID3D12Device2> dev2;
+    Com<ID3D12Device6> dev6;
+    std::string adapter = "unknown";
+};
+
+std::string AdapterName(ID3D12Device* dev) {
+    try {
+        if (!dev) return "unknown";
+        Com<IDXGIFactory4> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.Put()))) || !factory) return "unknown";
+        Com<IDXGIAdapter1> adapter;
+        const LUID luid = dev->GetAdapterLuid();
+        if (FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter.Put()))) || !adapter) return "unknown";
+        DXGI_ADAPTER_DESC desc{};
+        if (FAILED(adapter->GetDesc(&desc))) return "unknown";
+        std::string name = WideToUtf8(desc.Description);
+        return name.empty() ? std::string("unknown") : name;
+    } catch (...) {
+        return "unknown";
+    }
+}
+
+bool CreateHiddenDevice(const WarmerOptions& opts, DeviceInfo& out, std::string& err) {
+    const D3D12RealApi& api = RealD3D12();
+    if (!api.createDevice) {
+        err = "D3D12CreateDevice unavailable (System32 d3d12.dll)";
+        return false;
+    }
+    // Opcional Agility SDK (nunca fatal si no esta disponible).
+    if (opts.sdkVersion != 0 || !opts.sdkPath.empty()) {
+        try {
+            Com<ID3D12SDKConfiguration> cfg;
+            if (api.getInterface &&
+                SUCCEEDED(api.getInterface(CLSID_D3D12SDKConfiguration, IID_PPV_ARGS(cfg.Put()))) && cfg) {
+                std::string path = WideToUtf8(opts.sdkPath);
+                if (path.empty()) path = ".\\D3D12\\";
+                (void)cfg->SetSDKVersion(opts.sdkVersion, path.c_str());
+            }
+        } catch (...) {
+        }
+    }
+    // Reintento descendente 12_2 -> 12_1 -> 12_0 (docs/HITO4_CONTRACT.md §3.1).
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0};
+    HRESULT last = E_FAIL;
+    for (const D3D_FEATURE_LEVEL fl : levels) {
+        ID3D12Device* raw = nullptr;
+        const HRESULT hr = api.createDevice(nullptr, fl, IID_PPV_ARGS(&raw));
+        if (SUCCEEDED(hr) && raw) {
+            out.dev.Attach(raw);
+            break;
+        }
+        if (raw) raw->Release();
+        last = hr;
+    }
+    if (!out.dev) {
+        err = "D3D12CreateDevice failed (tried 12_2/12_1/12_0), last hr=" + HrHex(last);
+        return false;
+    }
+    out.dev2.Attach([&]() -> ID3D12Device2* {
+        ID3D12Device2* p = nullptr;
+        if (FAILED(out.dev->QueryInterface(IID_PPV_ARGS(&p)))) return nullptr;
+        return p;
+    }());
+    out.adapter = AdapterName(out.dev.Get());
+    {
+        ID3D12Device6* p = nullptr;
+        if (SUCCEEDED(out.dev->QueryInterface(IID_PPV_ARGS(&p)))) out.dev6.Attach(p);
+    }
+    if (out.dev6) {
+        try {
+            BOOL further = FALSE;
+            (void)out.dev6->SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED,
+                                                        D3D12_MEASUREMENTS_ACTION_KEEP_ALL, nullptr, &further);
+        } catch (...) {
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Sidecars PS / root signatures
+// ---------------------------------------------------------------------------
+std::vector<std::wstring> DedupDirs(const std::vector<std::wstring>& dirs) {
+    std::vector<std::wstring> out;
+    for (const std::wstring& d : dirs) {
+        if (d.empty()) continue;
+        bool dup = false;
+        for (const std::wstring& e : out) {
+            if (_wcsicmp(e.c_str(), d.c_str()) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back(d);
+    }
+    return out;
+}
+
+std::map<uint64_t, std::vector<uint8_t>> IndexPsSidecars(const std::vector<std::wstring>& dirs) {
+    std::map<uint64_t, std::vector<uint8_t>> map;
+    try {
+        for (const std::wstring& dir : DedupDirs(dirs)) {
+            std::error_code ec;
+            std::filesystem::path base(dir);
+            if (!std::filesystem::is_directory(base, ec) || ec) continue;
+            std::vector<std::filesystem::path> files;
+            for (std::filesystem::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
+                std::error_code sec;
+                if (!it->is_regular_file(sec) || sec) continue;
+                const std::wstring name = it->path().filename().wstring();
+                const size_t dot = name.find_last_of(L'.');
+                std::wstring ext = dot == std::wstring::npos ? L"" : name.substr(dot);
+                for (wchar_t& c : ext) c = static_cast<wchar_t>(towlower(c));
+                if (ext != L".dxil" && ext != L".cso") continue;
+                const std::wstring lower = [&] {
+                    std::wstring l = name;
+                    for (wchar_t& c : l) c = static_cast<wchar_t>(towlower(c));
+                    return l;
+                }();
+                if (lower.size() < 8 || lower.substr(lower.size() - 8) != L".ps.dxil" &&
+                                                  lower.substr(lower.size() - 7) != L".ps.cso")
+                    continue;
+                files.push_back(it->path());
+            }
+            std::sort(files.begin(), files.end());
+            for (const auto& f : files) {
+                std::vector<uint8_t> bytes;
+                if (!ReadAllBytes(f.wstring(), bytes) || bytes.empty()) continue;
+                const uint64_t h = mh::Sha256First8Le(bytes.data(), bytes.size());
+                if (h != 0 && !map.count(h)) map.emplace(h, std::move(bytes));
+            }
+        }
+    } catch (...) {
+    }
+    return map;
+}
+
+std::vector<std::wstring> RsSearchDirs(const WarmerOptions& opts, const std::wstring& registryPath,
+                                       const std::wstring& logDir, const std::wstring& cacheRoot,
+                                       const std::wstring& exeDir, const std::wstring& cwd) {
+    std::vector<std::wstring> explicitDirs;
+    if (!opts.rsDir.empty()) explicitDirs.push_back(opts.rsDir);
+    return DedupDirs(BuildSidecarDirCandidates(SidecarDirKind::RootSignature, explicitDirs, registryPath,
+                                               cacheRoot, logDir, exeDir, cwd));
+}
+
+bool LoadRsSidecar(const std::vector<std::wstring>& dirs, const std::string& hash16, const wchar_t* suffix,
+                   std::vector<uint8_t>& out) {
+    const std::wstring name = std::wstring(hash16.begin(), hash16.end()) + L"." + suffix + L".bin";
+    for (const std::wstring& dir : dirs) {
+        if (ReadAllBytes(JoinPathW(dir, name), out) && !out.empty()) return true;
+        // Tolerar que --rs-dir apunte al workspace que contiene rs\.
+        if (ReadAllBytes(JoinPathW(JoinPathW(dir, L"rs"), name), out) && !out.empty()) return true;
+    }
+    out.clear();
+    return false;
+}
+
+struct BundleRs {
+    ID3D12RootSignature* gfx = nullptr;
+    ID3D12RootSignature* compute = nullptr;
+    std::string gfxSource = "minimal";
+    std::string computeSource = "minimal";
+};
+
+// ---------------------------------------------------------------------------
+// Commit de cache del driver (patron warm.cpp)
+// ---------------------------------------------------------------------------
+std::string CommitDriverCache(ID3D12Device6* dev6, int timeoutMs) {
+    if (!dev6) return "unsupported";
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!done) return "event_failed";
+    BOOL further = FALSE;
+    HRESULT hr = E_FAIL;
+    try {
+        hr = dev6->SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED,
+                                               D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS, done, &further);
+    } catch (...) {
+        hr = E_FAIL;
+    }
+    std::string status;
+    if (FAILED(hr)) {
+        status = "failed";
+    } else {
+        const DWORD w = WaitForSingleObject(done, timeoutMs < 0 ? 0u : static_cast<DWORD>(timeoutMs));
+        if (w == WAIT_OBJECT_0) status = "ok";
+        else if (w == WAIT_TIMEOUT) status = "timeout";
+        else status = "wait_failed";
+    }
+    CloseHandle(done);
+    return status;
+}
+
+}  // namespace
+
+// ===========================================================================
+// --emit-sample-rs
+// ===========================================================================
+bool EmitSampleRootSignatures(const std::wstring& dir, std::string& outJson, std::string& err) {
+    try {
+        err.clear();
+        std::vector<D3D12_ROOT_PARAMETER1> origParams = MakeSampleBaseParams();
+        std::vector<uint8_t> origBlob, gfxBlob, computeBlob;
+        if (!SerializeRs(origParams, D3D12_ROOT_SIGNATURE_FLAG_NONE, origBlob, err)) return false;
+        std::vector<D3D12_ROOT_PARAMETER1> variantParams = origParams;
+        AppendEmuParams(variantParams);
+        if (!SerializeRs(variantParams, D3D12_ROOT_SIGNATURE_FLAG_NONE, gfxBlob, err)) return false;
+        if (!SerializeRs(variantParams, D3D12_ROOT_SIGNATURE_FLAG_NONE, computeBlob, err)) return false;
+
+        const uint64_t hash64 = mh::Sha256First8Le(origBlob.data(), origBlob.size());
+        const std::string hash16 = FormatHex16(hash64);
+        const std::string hashFull = mh::Sha256Hex(origBlob.data(), origBlob.size());
+        const std::wstring rsDir = JoinPathW(dir, L"rs");
+        EnsureDir(rsDir);
+        const std::wstring origPath = JoinPathW(rsDir, std::wstring(hash16.begin(), hash16.end()) + L".orig.bin");
+        const std::wstring gfxPath = JoinPathW(rsDir, std::wstring(hash16.begin(), hash16.end()) + L".gfx.bin");
+        const std::wstring compPath = JoinPathW(rsDir, std::wstring(hash16.begin(), hash16.end()) + L".compute.bin");
+        if (!WriteAllBytes(origPath, origBlob.data(), origBlob.size()) ||
+            !WriteAllBytes(gfxPath, gfxBlob.data(), gfxBlob.size()) ||
+            !WriteAllBytes(compPath, computeBlob.data(), computeBlob.size())) {
+            err = "failed to write root signature sidecar files";
+            return false;
+        }
+        outJson.clear();
+        outJson += "{\"event\":\"emit_sample_rs\",\"dir\":";
+        outJson += JsonEscape(WideToUtf8(dir));
+        outJson += ",\"rs_dir\":";
+        outJson += JsonEscape(WideToUtf8(rsDir));
+        outJson += ",\"root_sig_hash\":";
+        outJson += JsonEscape(hashFull);
+        outJson += ",\"root_sig_hash16\":";
+        outJson += JsonEscape(hash16);
+        outJson += ",\"orig\":";
+        outJson += JsonEscape(WideToUtf8(origPath));
+        outJson += ",\"gfx\":";
+        outJson += JsonEscape(WideToUtf8(gfxPath));
+        outJson += ",\"compute\":";
+        outJson += JsonEscape(WideToUtf8(compPath));
+        outJson += ",\"orig_size\":" + std::to_string(origBlob.size());
+        outJson += ",\"gfx_size\":" + std::to_string(gfxBlob.size());
+        outJson += ",\"compute_size\":" + std::to_string(computeBlob.size());
+        outJson += "}\n";
+        return true;
+    } catch (...) {
+        err = "exception in EmitSampleRootSignatures";
+        return false;
+    }
+}
+
+// ===========================================================================
+// Warm D3D12
+// ===========================================================================
+D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& registryPath,
+                           const std::wstring& logDir, const std::wstring& cacheRoot, const std::wstring& exeDir,
+                           const std::wstring& cwd, const std::vector<PlannedJob>& jobs,
+                           const std::vector<BundleArtifacts>& artifacts, int threads) {
+    D3DWarmResult res;
+    res.adapter = "unknown";
+    res.commitStatus = "not_run";
+    // Orden de liberacion seguro: PSOs -> RS -> device. DeviceInfo se declara
+    // fuera del try para que una excepcion no destruya el device antes de que
+    // el catch libere PSOs/RS; cada retencion en los vectores es exception-safe
+    // (si push_back lanza se libera el objeto local).
+    DeviceInfo devInfo;
+    std::vector<ID3D12PipelineState*> createdPsos;
+    std::mutex createdMu;
+    std::vector<ID3D12RootSignature*> createdRs;
+    auto releaseAll = [&]() noexcept {
+        for (ID3D12PipelineState* p : createdPsos) {
+            if (p) p->Release();
+        }
+        createdPsos.clear();
+        for (ID3D12RootSignature* r : createdRs) {
+            if (r) r->Release();
+        }
+        createdRs.clear();
+        devInfo.dev6.Reset();
+        devInfo.dev2.Reset();
+        devInfo.dev.Reset();
+    };
+    try {
+        std::string derr;
+        if (!CreateHiddenDevice(opts, devInfo, derr)) {
+            res.fatal = true;
+            res.fatalError = derr;
+            return res;
+        }
+        res.adapter = devInfo.adapter;
+
+        // Root signatures minimas (4 params emu space999).
+        std::vector<uint8_t> minimalBlob;
+        std::string rerr;
+        if (!SerializeMinimalRs(minimalBlob, rerr)) {
+            res.fatal = true;
+            res.fatalError = "minimal root signature: " + rerr;
+            devInfo.dev6.Reset();
+            devInfo.dev2.Reset();
+            devInfo.dev.Reset();
+            return res;
+        }
+        ID3D12RootSignature* minimalRs = nullptr;
+        HRESULT mhr = devInfo.dev->CreateRootSignature(0, minimalBlob.data(), minimalBlob.size(),
+                                                       IID_PPV_ARGS(&minimalRs));
+        if (FAILED(mhr) || !minimalRs) {
+            if (minimalRs) minimalRs->Release();
+            res.fatal = true;
+            res.fatalError = "CreateRootSignature(minimal) failed hr=" + HrHex(mhr);
+            devInfo.dev6.Reset();
+            devInfo.dev2.Reset();
+            devInfo.dev.Reset();
+            return res;
+        }
+        try {
+            createdRs.push_back(minimalRs);
+        } catch (...) {
+            minimalRs->Release();
+            res.fatal = true;
+            res.fatalError = "out of memory retaining minimal root signature";
+            devInfo.dev6.Reset();
+            devInfo.dev2.Reset();
+            devInfo.dev.Reset();
+            return res;
+        }
+
+        const std::vector<std::wstring> rsDirs = RsSearchDirs(opts, registryPath, logDir, cacheRoot, exeDir, cwd);
+        std::vector<BundleRs> bundleRs(artifacts.size());
+        for (size_t i = 0; i < artifacts.size(); ++i) {
+            const uint64_t rh = artifacts[i].meta.root_sig_hash;
+            if (rh != 0) {
+                const std::string hash16 = FormatHex16(rh);
+                std::vector<uint8_t> blob;
+                if (LoadRsSidecar(rsDirs, hash16, L"compute", blob)) {
+                    ID3D12RootSignature* rs = nullptr;
+                    const HRESULT hr = devInfo.dev->CreateRootSignature(0, blob.data(), blob.size(),
+                                                                       IID_PPV_ARGS(&rs));
+                    if (SUCCEEDED(hr) && rs) {
+                        try {
+                            createdRs.push_back(rs);
+                            bundleRs[i].compute = rs;
+                            bundleRs[i].computeSource = "sidecar";
+                        } catch (...) {
+                            rs->Release();
+                        }
+                    } else if (rs) {
+                        rs->Release();
+                    }
+                }
+                blob.clear();
+                if (LoadRsSidecar(rsDirs, hash16, L"gfx", blob)) {
+                    ID3D12RootSignature* rs = nullptr;
+                    const HRESULT hr =
+                        devInfo.dev->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&rs));
+                    if (SUCCEEDED(hr) && rs) {
+                        try {
+                            createdRs.push_back(rs);
+                            bundleRs[i].gfx = rs;
+                            bundleRs[i].gfxSource = "sidecar";
+                        } catch (...) {
+                            rs->Release();
+                        }
+                    } else if (rs) {
+                        rs->Release();
+                    }
+                }
+            }
+            if (!bundleRs[i].compute) bundleRs[i].compute = minimalRs;
+            if (!bundleRs[i].gfx) bundleRs[i].gfx = minimalRs;
+        }
+
+        // Indice de PS sidecars (matching por SHA-256[:8] LE = dxil_ps_hash).
+        std::vector<std::wstring> explicitPsDirs;
+        if (!opts.psDir.empty()) explicitPsDirs.push_back(opts.psDir);
+        if (!opts.shadersDir.empty()) explicitPsDirs.push_back(opts.shadersDir);
+        const std::vector<std::wstring> psDirs = BuildSidecarDirCandidates(
+            SidecarDirKind::Shaders, explicitPsDirs, registryPath, cacheRoot, logDir, exeDir, cwd);
+        const auto psMap = IndexPsSidecars(psDirs);
+
+        res.outcomes = RunJobsParallel(
+            jobs, threads,
+            [&](const PlannedJob& job) -> JobOutcome {
+                JobOutcome o;
+                o.psSource = "none";
+                o.rootSigSource = "minimal";
+                if (job.bundleIndex >= artifacts.size()) {
+                    o.ok = false;
+                    o.hresult = static_cast<int32_t>(E_INVALIDARG);
+                    o.reason = "bad_bundle_index";
+                    return o;
+                }
+                const BundleArtifacts& a = artifacts[job.bundleIndex];
+                const BundleRs& brs = bundleRs[job.bundleIndex];
+                const std::vector<uint8_t>* bytecode = nullptr;
+                switch (job.stage) {
+                    case JobStage::CsFast: bytecode = &a.fastCs; break;
+                    case JobStage::CsFallback: bytecode = &a.fallbackCs; break;
+                    case JobStage::VsFast: bytecode = &a.fastVs; break;
+                    case JobStage::VsFallback: bytecode = &a.fallbackVs; break;
+                }
+                if (!bytecode || bytecode->empty()) {
+                    o.ok = false;
+                    o.hresult = static_cast<int32_t>(E_INVALIDARG);
+                    o.reason = "missing_artifact";
+                    return o;
+                }
+                if (IsGraphicsStage(job.stage)) {
+                    o.rootSigSource = brs.gfxSource;
+                    ID3D12RootSignature* rs = brs.gfx;
+                    const std::vector<uint8_t>* ps = nullptr;
+                    if (a.meta.dxil_ps_hash != 0) {
+                        auto it = psMap.find(a.meta.dxil_ps_hash);
+                        if (it != psMap.end() && !it->second.empty()) {
+                            ps = &it->second;
+                            o.psSource = "sidecar";
+                        }
+                    }
+                    if (!devInfo.dev2) {
+                        o.ok = false;
+                        o.hresult = static_cast<int32_t>(E_NOINTERFACE);
+                        o.reason = "no_id3d12device2";
+                        return o;
+                    }
+                    ID3D12PipelineState* pso = nullptr;
+                    std::vector<char> stream;
+                    BuildGfxStream(stream, rs, *bytecode, ps, /*minimal=*/false);
+                    D3D12_PIPELINE_STATE_STREAM_DESC sd = MakeStreamDesc(stream);
+                    HRESULT hr = devInfo.dev2->CreatePipelineState(&sd, IID_PPV_ARGS(&pso));
+                    if (SUCCEEDED(hr) && pso) {
+                        o.ok = true;
+                        o.hresult = 0;
+                        o.reason = "ok";
+                    } else {
+                        if (pso) {
+                            pso->Release();
+                            pso = nullptr;
+                        }
+                        HRESULT hrRetry = E_FAIL;
+                        if (hr == E_INVALIDARG) {
+                            std::vector<char> minimalStream;
+                            // El stream minimo es VS + ROOT_SIGNATURE + PRIMITIVE_TOPOLOGY
+                            // SIN PS: el reporte/fallo debe reflejar ps_source="none".
+                            BuildGfxStream(minimalStream, rs, *bytecode, nullptr, /*minimal=*/true);
+                            D3D12_PIPELINE_STATE_STREAM_DESC msd = MakeStreamDesc(minimalStream);
+                            hrRetry = devInfo.dev2->CreatePipelineState(&msd, IID_PPV_ARGS(&pso));
+                            o.minimalRetry = true;
+                            o.psSource = "none";
+                            if (SUCCEEDED(hrRetry) && pso) {
+                                o.ok = true;
+                                o.hresult = 0;
+                                o.reason = "ok_minimal_stream";
+                            } else {
+                                if (pso) {
+                                    pso->Release();
+                                    pso = nullptr;
+                                }
+                                o.ok = false;
+                                o.hresult = static_cast<int32_t>(hrRetry);
+                                o.reason = "create_gfx_pso_failed_minimal_retry";
+                            }
+                        } else {
+                            o.ok = false;
+                            o.hresult = static_cast<int32_t>(hr);
+                            o.reason = "create_gfx_pso_failed";
+                        }
+                    }
+                    if (o.ok && pso) {
+                        try {
+                            std::lock_guard<std::mutex> lk(createdMu);
+                            createdPsos.push_back(pso);
+                        } catch (...) {
+                            pso->Release();
+                            pso = nullptr;
+                            o.ok = false;
+                            o.hresult = static_cast<int32_t>(E_OUTOFMEMORY);
+                            o.reason = "retain_pso_failed";
+                        }
+                    }
+                    return o;
+                }
+                // Compute PSO.
+                o.rootSigSource = brs.computeSource;
+                ID3D12PipelineState* pso = nullptr;
+                D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+                cd.pRootSignature = brs.compute;
+                cd.CS.pShaderBytecode = bytecode->data();
+                cd.CS.BytecodeLength = bytecode->size();
+                const HRESULT hr = devInfo.dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pso));
+                if (SUCCEEDED(hr) && pso) {
+                    o.ok = true;
+                    o.hresult = 0;
+                    o.reason = "ok";
+                    try {
+                        std::lock_guard<std::mutex> lk(createdMu);
+                        createdPsos.push_back(pso);
+                    } catch (...) {
+                        pso->Release();
+                        pso = nullptr;
+                        o.ok = false;
+                        o.hresult = static_cast<int32_t>(E_OUTOFMEMORY);
+                        o.reason = "retain_pso_failed";
+                    }
+                } else {
+                    if (pso) pso->Release();
+                    o.ok = false;
+                    o.hresult = static_cast<int32_t>(hr);
+                    o.reason = "create_compute_pso_failed";
+                }
+                return o;
+            },
+            &res.schedulerTimeMs);
+
+        res.commitStatus = CommitDriverCache(devInfo.dev6.Get(), opts.commitTimeoutMs);
+        releaseAll();
+        return res;
+    } catch (...) {
+        res.fatal = true;
+        res.fatalError = "exception in RunD3D12Warm";
+        try {
+            releaseAll();
+        } catch (...) {
+        }
+        return res;
+    }
+}
+
+}  // namespace mh::warmer

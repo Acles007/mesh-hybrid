@@ -1,0 +1,1792 @@
+// Proxy d3d12.dll de mesh-hybrid -- Hito 1 (captura passthrough).
+//
+// - Reenvia TODO al System32\d3d12.dll real (cargado dinamicamente; sin enlazar
+//   d3d12.lib). Los exports no implementados aqui son thunks MASM (stubs.asm)
+//   que saltan a traves de real_<name>; si el runtime no tiene el export,
+//   real_<name> apunta a not_here (E_NOTIMPL).
+// - Solo se interceptan 4 exports en C++: D3D12CreateDevice, D3D12GetInterface,
+//   D3D12SerializeRootSignature y D3D12SerializeVersionedRootSignature.
+// - Los objetos COM NO se envuelven: se parchean slots de vtable (SlotTab)
+//   una sola vez por vtable, guardando el original por vtable. Toda llamada
+//   devuelve el resultado exacto del original y no modifica descs/PSO/RS.
+// - Los eventos de captura van a logs/capture.jsonl via mh::Emit (logger
+//   asincrono; el render thread nunca hace I/O).
+#define INITGUID
+#include <windows.h>
+#include <d3d12.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <cwchar>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "crash.h"
+#include "emu.h"
+#include "log.h"
+#include "registry_loader.h"
+#include "stream.h"
+#include "track.h"
+
+// ---------------------------------------------------------------------------
+// Punteros a los exports reales. Cualquier stub cuyo export no exista en el
+// runtime llama a not_here (E_NOTIMPL en rax: no lo toma por exito ningun
+// caller, sea cual sea la firma en x64).
+// ---------------------------------------------------------------------------
+static HRESULT WINAPI not_here() { return E_NOTIMPL; }
+
+#include "real_exports.inc"
+
+namespace {
+
+using PFN_CreateDevice = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+using PFN_GetInterface = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
+using PFN_SerializeRS =
+    HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+using PFN_SerializeVRS = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+
+HMODULE g_self = nullptr;
+HMODULE g_real = nullptr;
+std::mutex g_realMu;
+std::atomic<int> g_realState{0};  // 0 = no cargado / fallo previo, 2 = listo
+std::mutex g_initMu;
+std::atomic<bool> g_initDone{false};
+bool g_deferredRealLoad = false;  // fijado en DllMain (solo lectura despues)
+std::atomic<bool> g_realEventEmitted{false};
+
+PFN_CreateDevice g_createDevice = nullptr;
+PFN_GetInterface g_getInterface = nullptr;
+PFN_SerializeRS g_serializeRS = nullptr;
+PFN_SerializeVRS g_serializeVRS = nullptr;
+PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER g_createRsDeser = nullptr;
+
+void pin_self();
+void InitLogging(HMODULE self);
+bool EnsureProxyInit();
+
+bool IsExecutableAddress(const void* p) {
+    if (!p) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(p, &mbi, sizeof mbi) != sizeof mbi) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    const DWORD prot = mbi.Protect & 0xFFu;
+    return prot == PAGE_EXECUTE || prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE ||
+           prot == PAGE_EXECUTE_WRITECOPY;
+}
+
+void ResolveRealExports() {
+    if (!g_real) return;
+#define MH_REAL_EXPORT(n)                                                                                  \
+    do {                                                                                                   \
+        void* p_ = (void*)GetProcAddress(g_real, #n);                                                      \
+        real_##n = p_ ? p_ : (void*)&not_here;                                                             \
+    } while (0)
+#define MH_REAL_EXPORT_ORDINAL(n, o)                                                                       \
+    do {                                                                                                   \
+        void* p_ = (void*)GetProcAddress(g_real, MAKEINTRESOURCEA(o));                                     \
+        real_##n = p_ ? p_ : (void*)&not_here;                                                             \
+    } while (0)
+#include "real_exports_list.inc"
+#undef MH_REAL_EXPORT
+#undef MH_REAL_EXPORT_ORDINAL
+
+    g_createDevice = (PFN_CreateDevice)GetProcAddress(g_real, "D3D12CreateDevice");
+    g_getInterface = (PFN_GetInterface)GetProcAddress(g_real, "D3D12GetInterface");
+    g_serializeRS = (PFN_SerializeRS)GetProcAddress(g_real, "D3D12SerializeRootSignature");
+    g_serializeVRS = (PFN_SerializeVRS)GetProcAddress(g_real, "D3D12SerializeVersionedRootSignature");
+    g_createRsDeser =
+        (PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER)GetProcAddress(
+            g_real, "D3D12CreateVersionedRootSignatureDeserializer");
+    mh::emu::SetRootSigApi(g_serializeVRS, g_createRsDeser);
+
+    // En Windows 10 19041 D3D12DeviceRemovedExtendedData es un export DATA (no
+    // ejecutable). Si no es codigo, el thunk devuelve E_NOTIMPL en vez de saltar
+    // a datos; si en el runtime es funcion, se reenvia normal.
+    void* dred = (void*)real_D3D12DeviceRemovedExtendedData;
+    if (dred == (void*)&not_here || !IsExecutableAddress(dred)) {
+        void* p = (void*)GetProcAddress(g_real, "D3D12DeviceRemovedExtendedData");
+        real_D3D12DeviceRemovedExtendedData = (p && IsExecutableAddress(p)) ? p : (void*)&not_here;
+    }
+}
+
+// Carga del d3d12.dll real SIN std::wstring (seguro bajo loader lock). Si
+// falla devuelve nullptr sin consumir ningun estado: EnsureRealLoaded reintenta
+// en la siguiente llamada (M4).
+HMODULE LoadRealModuleRaw() {
+    wchar_t sys[MAX_PATH] = {};
+    const DWORD n = GetSystemDirectoryW(sys, MAX_PATH);
+    if (!n || n + 11 > MAX_PATH) return nullptr;
+    if (FAILED(wcscat_s(sys, MAX_PATH, L"\\d3d12.dll"))) return nullptr;
+    HMODULE h = LoadLibraryExW(sys, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!h) h = LoadLibraryW(sys);
+    if (!h) return nullptr;
+    if (h == g_self || h == GetModuleHandleW(L"d3d12.dll")) {
+        // defensa contra recursion: el "real" tiene que ser otro modulo
+        FreeLibrary(h);
+        return nullptr;
+    }
+    return h;
+}
+
+bool EnsureRealLoaded(bool initLogging = true) {
+    if (initLogging) {
+        // Fuera del loader lock: inicializa logging y pin del modulo una vez.
+        EnsureProxyInit();
+    }
+    bool loadedNow = false;
+    if (g_realState.load(std::memory_order_acquire) != 2) {
+        std::lock_guard<std::mutex> lk(g_realMu);
+        if (g_realState.load(std::memory_order_relaxed) != 2) {
+            HMODULE h = LoadRealModuleRaw();
+            if (!h) return false;  // permite reintento posterior (no call_once)
+            g_real = h;
+            ResolveRealExports();  // resuelve TODOS los thunks antes de publicar ready
+            g_realState.store(2, std::memory_order_release);
+            loadedNow = true;
+        }
+    }
+    if (initLogging && g_realState.load(std::memory_order_acquire) == 2) {
+        bool expected = false;
+        if (g_realEventEmitted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            try {
+                std::string f;
+                mh::JsonAdd(f, "deferred", mh::JsonBool(g_deferredRealLoad));
+                mh::JsonAdd(f, "loaded_now", mh::JsonBool(loadedNow));
+                mh::Emit("real_loaded", f);
+            } catch (...) {
+            }
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Logging: directorio y flags de entorno
+// ---------------------------------------------------------------------------
+std::wstring ModuleDir(HMODULE m) {
+    wchar_t p[32768];
+    const DWORD n = GetModuleFileNameW(m, p, (DWORD)(sizeof(p) / sizeof(p[0])));
+    if (!n || n >= sizeof(p) / sizeof(p[0])) return L"";
+    std::wstring s(p, n);
+    const size_t pos = s.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? L"" : s.substr(0, pos);
+}
+
+bool EnvFlag(const wchar_t* name) {
+    wchar_t v[32];
+    const DWORD n = GetEnvironmentVariableW(name, v, (DWORD)(sizeof(v) / sizeof(v[0])));
+    if (!n || n >= sizeof(v) / sizeof(v[0])) return false;
+    v[n] = 0;
+    return _wtoi(v) != 0;
+}
+
+void InitLogging(HMODULE self) {
+    try {
+        const bool dump = EnvFlag(L"MESH_HYBRID_DUMP");
+        std::vector<std::wstring> cands;
+        wchar_t buf[32768];
+        const DWORD n = GetEnvironmentVariableW(L"MESH_HYBRID_LOG_DIR", buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
+        if (n > 0 && n < sizeof(buf) / sizeof(buf[0])) cands.emplace_back(buf, n);
+        const std::wstring proxyDir = ModuleDir(self);
+        if (!proxyDir.empty()) cands.push_back(proxyDir + L"\\logs");
+        const std::wstring exeDir = ModuleDir(GetModuleHandleW(nullptr));
+        if (!exeDir.empty()) {
+            bool dup = false;
+            for (const std::wstring& c : cands)
+                if (_wcsicmp(c.c_str(), (exeDir + L"\\logs").c_str()) == 0) dup = true;
+            if (!dup) cands.push_back(exeDir + L"\\logs");
+        }
+        for (const std::wstring& c : cands) {
+            const std::wstring regPath = mh::registry::ResolveRegistryPath(c, proxyDir);
+            if (mh::LogInit(c, dump, g_deferredRealLoad, regPath)) {
+                try {
+                    mh::crash::SetLogDir(c.c_str());
+                } catch (...) {
+                }
+                return;
+            }
+        }
+        mh::LogInit(L"", dump, g_deferredRealLoad);  // logging desactivado, sin romper la app
+    } catch (...) {
+        try {
+            mh::LogInit(L"", false);
+        } catch (...) {
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Marcador temprano en DllMain (Hito 4.1): SOLO Win32 + buffers de pila. Sin
+// std::wstring/string, sin CRT pesado, sin hilos, seguro bajo loader lock.
+// ---------------------------------------------------------------------------
+bool EarlyCreateDirTree(const wchar_t* path) {
+    if (!path || !*path) return false;
+    wchar_t tmp[2048];
+    const size_t len = wcsnlen(path, 2047);
+    if (len == 0 || len >= 2048) return false;
+    memcpy(tmp, path, (len + 1) * sizeof(wchar_t));
+    for (size_t i = 0; i < len; ++i) {
+        const wchar_t c = tmp[i];
+        if (c != L'\\' && c != L'/') continue;
+        if (i == 0) continue;
+        if (i == 2 && tmp[1] == L':') continue;
+        tmp[i] = L'\0';
+        CreateDirectoryW(tmp, nullptr);
+        tmp[i] = c;
+    }
+    CreateDirectoryW(tmp, nullptr);
+    const DWORD attrs = GetFileAttributesW(tmp);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+void EarlyModuleDir(HMODULE m, wchar_t* out, size_t cap) {
+    out[0] = L'\0';
+    wchar_t full[2048];
+    const DWORD n = GetModuleFileNameW(m, full, 2048);
+    if (n == 0 || n >= 2048) return;
+    size_t slash = 0;
+    bool found = false;
+    for (size_t i = n; i > 0; --i) {
+        if (full[i - 1] == L'\\' || full[i - 1] == L'/') {
+            slash = i - 1;
+            found = true;
+            break;
+        }
+    }
+    if (!found || slash + 1 >= cap) return;
+    memcpy(out, full, slash * sizeof(wchar_t));
+    out[slash] = L'\0';
+}
+
+bool EarlyJoinAndTryDir(const wchar_t* base, const wchar_t* suffix, wchar_t* out, size_t cap) {
+    if (!base || !*base) return false;
+    const size_t b = wcsnlen(base, 2047);
+    const size_t s = wcsnlen(suffix, 256);
+    if (b == 0 || b + s + 2 >= cap) return false;
+    memcpy(out, base, b * sizeof(wchar_t));
+    out[b] = L'\0';
+    if (s > 0) {
+        size_t pos = b;
+        if (out[pos - 1] != L'\\' && out[pos - 1] != L'/') out[pos++] = L'\\';
+        memcpy(out + pos, suffix, (s + 1) * sizeof(wchar_t));
+    }
+    return EarlyCreateDirTree(out);
+}
+
+bool EarlyResolveLogDir(HMODULE self, wchar_t* out, size_t cap) {
+    out[0] = L'\0';
+    wchar_t env[2048];
+    const DWORD en = GetEnvironmentVariableW(L"MESH_HYBRID_LOG_DIR", env, 2048);
+    if (en > 0 && en < 2048) {
+        env[en] = L'\0';
+        if (EarlyCreateDirTree(env)) {
+            const size_t n = wcsnlen(env, cap - 1);
+            if (n < cap) {
+                memcpy(out, env, (n + 1) * sizeof(wchar_t));
+                return true;
+            }
+        }
+    }
+    wchar_t dir[2048];
+    EarlyModuleDir(self, dir, 2048);
+    if (dir[0] && EarlyJoinAndTryDir(dir, L"logs", out, cap)) return true;
+    EarlyModuleDir(GetModuleHandleW(nullptr), dir, 2048);
+    if (dir[0] && EarlyJoinAndTryDir(dir, L"logs", out, cap)) return true;
+    out[0] = L'\0';
+    return false;
+}
+
+size_t EarlyAppend(char* buf, size_t cap, size_t len, const char* s, size_t n) {
+    if (!s || !n || len >= cap) return len;
+    size_t room = cap - len - 1;
+    if (n > room) n = room;
+    memcpy(buf + len, s, n);
+    return len + n;
+}
+
+size_t EarlyAppendStr(char* buf, size_t cap, size_t len, const char* s) {
+    return s ? EarlyAppend(buf, cap, len, s, strlen(s)) : len;
+}
+
+size_t EarlyAppendU64(char* buf, size_t cap, size_t len, uint64_t v) {
+    char tmp[32];
+    size_t n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (v && n < sizeof(tmp)) {
+            tmp[n++] = static_cast<char>('0' + (v % 10));
+            v /= 10;
+        }
+    }
+    for (size_t i = 0; i < n / 2; ++i) {
+        const char t = tmp[i];
+        tmp[i] = tmp[n - 1 - i];
+        tmp[n - 1 - i] = t;
+    }
+    return EarlyAppend(buf, cap, len, tmp, n);
+}
+
+void EarlyWriteAttachMarker(const wchar_t* logDir, const wchar_t* modulePath, bool deferred) {
+    if (!logDir || !*logDir) return;
+    wchar_t capture[2048];
+    const size_t l = wcsnlen(logDir, 2047);
+    if (l + 16 >= 2048) return;
+    memcpy(capture, logDir, l * sizeof(wchar_t));
+    if (l > 0 && capture[l - 1] != L'\\' && capture[l - 1] != L'/') capture[l] = L'\\', capture[l + 1] = L'\0';
+    else capture[l] = L'\0';
+    wcsncat_s(capture, 2048, L"capture.jsonl", _TRUNCATE);
+
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    const uint64_t qv = static_cast<uint64_t>(qpc.QuadPart);
+    const DWORD pid = GetCurrentProcessId();
+
+    char u8[4096];
+    int u8n = 0;
+    if (modulePath && *modulePath) {
+        u8n = WideCharToMultiByte(CP_UTF8, 0, modulePath, -1, u8, static_cast<int>(sizeof(u8)) - 1, nullptr,
+                                  nullptr);
+        if (u8n > 0) --u8n;
+        else u8n = 0;
+    }
+    char line[12288];
+    size_t len = 0;
+    len = EarlyAppendStr(line, sizeof(line), len, "{\"time_us\":0,\"qpc\":");
+    len = EarlyAppendU64(line, sizeof(line), len, qv);
+    len = EarlyAppendStr(line, sizeof(line), len, ",\"type\":\"proxy_attach\",\"pid\":");
+    len = EarlyAppendU64(line, sizeof(line), len, pid);
+    len = EarlyAppendStr(line, sizeof(line), len, ",\"deferred\":");
+    len = EarlyAppendStr(line, sizeof(line), len, deferred ? "true" : "false");
+    len = EarlyAppendStr(line, sizeof(line), len, ",\"module\":\"");
+    static const char* kHex = "0123456789abcdef";
+    for (int i = 0; i < u8n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(u8[i]);
+        if (c == '"') len = EarlyAppendStr(line, sizeof(line), len, "\\\"");
+        else if (c == '\\') len = EarlyAppendStr(line, sizeof(line), len, "\\\\");
+        else if (c < 0x20) {
+            char esc[7] = {'\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 15], 0};
+            len = EarlyAppend(line, sizeof(line), len, esc, 6);
+        } else {
+            len = EarlyAppend(line, sizeof(line), len, reinterpret_cast<const char*>(&c), 1);
+        }
+    }
+    len = EarlyAppendStr(line, sizeof(line), len, "\"}\n");
+    line[len] = '\0';
+
+    HANDLE h = CreateFileW(capture, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(h, line, static_cast<DWORD>(len), &written, nullptr);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+}
+
+// M3: inicializacion perezosa (logging + pin) fuera de DllMain/loader lock.
+bool EnsureProxyInit() {
+    if (g_initDone.load(std::memory_order_acquire)) return true;
+    try {
+        std::lock_guard<std::mutex> lk(g_initMu);
+        if (g_initDone.load(std::memory_order_relaxed)) return true;
+        try {
+            pin_self();
+        } catch (...) {
+        }
+        try {
+            InitLogging(g_self ? g_self : GetModuleHandleW(nullptr));
+        } catch (...) {
+            try {
+                mh::LogInit(L"", false);
+            } catch (...) {
+            }
+        }
+        // Hito 2/3: rutas de cache/fallos + carga perezosa del registro O(1)
+        // (fail-safe: ausente/invalido => tabla vacia, nunca bloquea el
+        // passthrough). Fuera de DllMain.
+        try {
+            const std::wstring logDir = mh::LogDir();
+            const HMODULE selfMod = g_self ? g_self : GetModuleHandleW(nullptr);
+            const std::wstring proxyDir = ModuleDir(selfMod);
+            const std::wstring exeDir = ModuleDir(GetModuleHandleW(nullptr));
+            mh::emu::Init(proxyDir, exeDir, logDir);
+            const mh::registry::RegistryTable* reg =
+                mh::registry::LoadRegistryAtStartup(logDir, proxyDir);
+            if (reg && reg->Loaded()) {
+                std::string msg = "registry cargado: entries=" + std::to_string(reg->EntryCount());
+                if (reg->InvalidEntryCount() != 0) {
+                    msg += " invalidas=" + std::to_string(reg->InvalidEntryCount());
+                    msg += " bad_crc=" + std::to_string(reg->BadCrcEntryCount());
+                }
+                mh::DiagLog("info", msg);
+            } else {
+                std::string msg = "registry no cargado (fallback total)";
+                const std::string& err = mh::registry::GlobalRegistryError();
+                if (!err.empty()) msg += ": " + err;
+                mh::DiagLog("info", msg);
+            }
+        } catch (...) {
+        }
+        g_initDone.store(true, std::memory_order_release);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// SCSKiller (proxy.cpp:7165-7173): si el exe declara D3D12SDKPath (Agility SDK)
+// aun sin inicializar y el System32\d3d12.dll no estaba cargado, cargar el real
+// en DllMain puede fallar. Hito 4.1: en vez de rechazar la carga del proxy
+// (FALSE), se mantiene cargado y se difiere SOLO la carga del real al primer
+// export local (EnsureRealLoaded).
+bool ShouldDeferRealLoad() {
+    const HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return false;
+    const auto sdkPath = (const char* const*)GetProcAddress(exe, "D3D12SDKPath");
+    const bool hasVersion = GetProcAddress(exe, "D3D12SDKVersion") != nullptr;
+    wchar_t sys[MAX_PATH] = {};
+    const DWORD n = GetSystemDirectoryW(sys, MAX_PATH);
+    if (!n || n + 11 > MAX_PATH) return false;
+    if (FAILED(wcscat_s(sys, MAX_PATH, L"\\d3d12.dll"))) return false;
+    return sdkPath && !*sdkPath && hasVersion && !GetModuleHandleW(sys);
+}
+
+// ---------------------------------------------------------------------------
+// Vtable patching (patron de refs/MeshEmu/proxy/proxy.cpp:122-152):
+// un slot puede estar parcheado en varias vtables distintas (p.ej. wrappers de
+// capa de debug); el original se busca por la vtable del objeto.
+// ---------------------------------------------------------------------------
+constexpr int kMaxVtables = 16;
+struct SlotTab {
+    void** vt[kMaxVtables] = {};
+    void* fn[kMaxVtables] = {};
+    std::atomic<int> slot{-1};
+    std::atomic<void*> hook{nullptr};
+    std::atomic<int> n{0};
+    std::atomic<bool> warnedUnknown{false};
+};
+
+std::mutex g_hookMu;
+std::atomic<bool> g_slotOverflowWarned{false};
+
+void* OrigFor(SlotTab& t, void* self) {
+    if (!self) return nullptr;
+    void** vt = *(void***)self;
+    if (!vt) return nullptr;
+    const int n = t.n.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i)
+        if (t.vt[i] == vt) return t.fn[i];
+    // B4: vtable desconocida (>kMaxVtables o copia/wrapper). NO asumir fn[0]:
+    // si el slot de ESA vtable no es nuestro hook, ese es su original real.
+    const int slot = t.slot.load(std::memory_order_acquire);
+    void* hook = t.hook.load(std::memory_order_acquire);
+    if (slot >= 0 && slot < 512) {
+        void* cand = vt[slot];
+        if (cand && cand != hook) {
+            bool expect = false;
+            if (t.warnedUnknown.compare_exchange_strong(expect, true))
+                mh::DiagLog("warn", "SlotTab: vtable desconocida; se usa el original de su propio slot");
+            return cand;
+        }
+    }
+    // Ultimo recurso: solo si hay una unica vtable registrada.
+    if (n == 1) return t.fn[0];
+    bool expect = false;
+    if (t.warnedUnknown.compare_exchange_strong(expect, true))
+        mh::DiagLog("warn", "SlotTab: vtable desconocida sin original resoluble; se devuelve nullptr");
+    return nullptr;
+}
+
+void HookSlot(SlotTab& t, void* obj, int slot, void* hook) {
+    if (!obj || slot < 0 || slot >= 512 || !hook) return;
+    void** vt = *(void***)obj;
+    if (!vt) return;
+    bool overflow = false;
+    {
+        std::lock_guard<std::mutex> lk(g_hookMu);
+        const int cur = t.slot.load(std::memory_order_relaxed);
+        if (cur < 0) {
+            t.slot.store(slot, std::memory_order_release);
+            t.hook.store(hook, std::memory_order_release);
+        } else if (cur != slot) {
+            return;  // configuracion inconsistente: no parchear
+        }
+        const int n = t.n.load(std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i)
+            if (t.vt[i] == vt) return;
+        if (n >= kMaxVtables) {
+            overflow = true;
+        } else if (vt[slot] == hook) {
+            return;
+        } else {
+            DWORD old = 0;
+            if (!VirtualProtect(&vt[slot], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return;
+            t.vt[n] = vt;
+            t.fn[n] = vt[slot];
+            vt[slot] = hook;
+            DWORD tmp = 0;
+            VirtualProtect(&vt[slot], sizeof(void*), old, &tmp);
+            t.n.store(n + 1, std::memory_order_release);
+        }
+    }
+    if (overflow) {
+        bool expect = false;
+        if (g_slotOverflowWarned.compare_exchange_strong(expect, true))
+            mh::DiagLog("warn", "SlotTab: mas de 16 vtables; vtables extra no se hookean");
+    }
+}
+
+#define ORIG(tab, self, Type) ((Type)OrigFor(tab, self))
+
+// Antes de cualquier patch: el codigo de los hooks queda en el runtime/otros
+// modulos para toda la vida del proceso; el modulo no debe descargarse.
+void pin_self() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)&pin_self,
+                       &self);
+}
+
+// ---------------------------------------------------------------------------
+// Slots (verificados con offsetof contra d3d12.h 10.0.26100.0)
+// ---------------------------------------------------------------------------
+enum DevSlot {
+    kDevCreateCommandQueue = 8,  // ID3D12Device::CreateCommandQueue (M1)
+    kDevCreateGraphicsPipelineState = 10,
+    kDevCreateComputePipelineState = 11,
+    kDevCreateCommandList = 12,
+    kDevCheckFeatureSupport = 13,
+    kDevCreateDescriptorHeap = 14,
+    kDevCreateRootSignature = 16,
+    kDevCreateShaderResourceView = 18,
+    kDevCreateUnorderedAccessView = 19,
+    kDevCreateCommittedResource = 27,
+    kDevCreatePlacedResource = 29,
+    kDevCreateReservedResource = 30,
+    kDevCreateCommandSignature = 41,
+    kDevCreatePipelineState = 47,
+    kDevCreateCommandList1 = 51,
+    kDevCreateCommittedResource1 = 53,  // ID3D12Device4
+    kDevCreateCommittedResource2 = 69,  // ID3D12Device8
+    kDevCreatePlacedResource1 = 70,     // ID3D12Device8
+    kDevCreateCommandQueue1 = 75,       // ID3D12Device9 (M1)
+};
+enum ClSlot {
+    kClClose = 9,
+    kClReset = 10,
+    kClClearState = 11,
+    kClCopyBufferRegion = 15,
+    kClCopyTextureRegion = 16,
+    kClCopyResource = 17,
+    kClIASetPrimitiveTopology = 20,
+    kClSetPipelineState = 25,
+    kClResourceBarrier = 26,
+    kClSetComputeRootSignature = 29,
+    kClSetGraphicsRootSignature = 30,
+    kClSetComputeRootDescriptorTable = 31,
+    kClSetGraphicsRootDescriptorTable = 32,
+    kClSetComputeRoot32BitConstant = 33,
+    kClSetGraphicsRoot32BitConstant = 34,
+    kClSetComputeRoot32BitConstants = 35,
+    kClSetGraphicsRoot32BitConstants = 36,
+    kClSetComputeRootConstantBufferView = 37,
+    kClSetGraphicsRootConstantBufferView = 38,
+    kClSetComputeRootShaderResourceView = 39,
+    kClSetGraphicsRootShaderResourceView = 40,
+    kClSetComputeRootUnorderedAccessView = 41,
+    kClSetGraphicsRootUnorderedAccessView = 42,
+    kClIASetIndexBuffer = 43,
+    kClIASetVertexBuffers = 44,
+    kClClearUnorderedAccessViewUint = 49,
+    kClClearUnorderedAccessViewFloat = 50,
+    kClExecuteIndirect = 59,
+    kClDispatchMesh = 79,
+};
+enum { kQueueExecuteCommandLists = 10 };
+enum { kFactoryCreateDevice = 9, kSdkCreateDeviceFactory = 4 };
+
+SlotTab t_devCreateCommandQueue, t_devCreateGraphicsPipelineState, t_devCreateComputePipelineState,
+    t_devCreateCommandList, t_devCheckFeatureSupport, t_devCreateDescriptorHeap, t_devCreateRootSignature,
+    t_devCreateShaderResourceView, t_devCreateUnorderedAccessView, t_devCreateCommittedResource, t_devCreatePlacedResource,
+    t_devCreateReservedResource, t_devCreateCommandSignature, t_devCreatePipelineState, t_devCreateCommandList1,
+    t_devCreateCommittedResource1, t_devCreateCommittedResource2, t_devCreatePlacedResource1, t_devCreateCommandQueue1,
+    t_qExecuteCommandLists;
+
+SlotTab t_clClose, t_clReset, t_clClearState, t_clCopyBufferRegion, t_clCopyTextureRegion, t_clCopyResource,
+    t_clIASetPrimitiveTopology, t_clSetPipelineState, t_clResourceBarrier, t_clSetComputeRootSignature,
+    t_clSetGraphicsRootSignature, t_clSetRoot[12], t_clIASetIndexBuffer, t_clIASetVertexBuffers,
+    t_clClearUavUint, t_clClearUavFloat, t_clExecuteIndirect, t_clDispatchMesh;
+
+SlotTab t_facCreateDevice, t_sdkCreateDeviceFactory;
+
+void HookDevice(void* obj);
+void HookFactory(void* obj);
+void HookSdkConfig(void* obj);
+void HookCommandList(void* obj);
+
+// ---------------------------------------------------------------------------
+// Hooks de device
+// ---------------------------------------------------------------------------
+// Obs. 5: logging minimo de fallo en los hooks legacy (solo si FAILED(hr), sin
+// alterar el comportamiento ni tocar el PSO). No son PSOs mesh pero comparten
+// el volcado en logs/failed/ via unknown_<hr>_<fnv(source)>.json.
+void LogLegacyPsoFailure(HRESULT hr, const char* source) {
+    if (SUCCEEDED(hr)) return;
+    try {
+        char hrb[16];
+        snprintf(hrb, sizeof hrb, "0x%08x", (unsigned)hr);
+        mh::DiagLog("warn", std::string(source) + " fallo hr=" + hrb);
+        mh::PsoFailureContext ctx;
+        ctx.reason = source ? source : "legacy_pso";
+        mh::QueuePsoFailure(std::string(), std::string(), std::string(), (int32_t)hr,
+                            source ? source : "legacy_pso", &ctx);
+    } catch (...) {
+    }
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateComputePipelineState(ID3D12Device* self,
+                                                           const D3D12_COMPUTE_PIPELINE_STATE_DESC* pDesc,
+                                                           REFIID riid, void** ppPipelineState);
+HRESULT STDMETHODCALLTYPE Hk_DevCreatePipelineState(ID3D12Device2* self, const D3D12_PIPELINE_STATE_STREAM_DESC* pDesc,
+                                                    REFIID riid, void** ppPipelineState);
+HRESULT STDMETHODCALLTYPE Hk_DevCreateCommittedResource(ID3D12Device* self, const D3D12_HEAP_PROPERTIES* pHeapProperties,
+                                                        D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC* pDesc,
+                                                        D3D12_RESOURCE_STATES InitialResourceState,
+                                                        const D3D12_CLEAR_VALUE* pOptimizedClearValue,
+                                                        REFIID riidResource, void** ppvResource);
+HRESULT STDMETHODCALLTYPE Hk_DevCreateRootSignature(ID3D12Device* self, UINT nodeMask,
+                                                    const void* pBlobWithRootSignature, SIZE_T blobLengthInBytes,
+                                                    REFIID riid, void** ppvRootSignature);
+
+// El SDK 10.0.26100 no define D3D12_FEATURE_MESH_SHADER_TIER (el tier se
+// consulta por D3D12_FEATURE_D3D12_OPTIONS7); se soporta tambien el valor
+// historico/sentinela si un runtime lo usa.
+#ifndef D3D12_FEATURE_MESH_SHADER_TIER
+constexpr D3D12_FEATURE kFeatureMeshShaderTier = static_cast<D3D12_FEATURE>(0x4D534854u);
+#else
+constexpr D3D12_FEATURE kFeatureMeshShaderTier = D3D12_FEATURE_MESH_SHADER_TIER;
+#endif
+
+// ---------------------------------------------------------------------------
+// Feature support (Hito 3): spoof de mesh shaders/feature level + deteccion
+// de native 16-bit ops por dispositivo.
+// ---------------------------------------------------------------------------
+HRESULT STDMETHODCALLTYPE Hk_DevCheckFeatureSupport(ID3D12Device* self, D3D12_FEATURE f, void* data, UINT size) {
+    auto o = ORIG(t_devCheckFeatureSupport, self, decltype(&Hk_DevCheckFeatureSupport));
+    if (!o) return E_FAIL;
+    HRESULT hr = o(self, f, data, size);
+    try {
+        if (f == kFeatureMeshShaderTier) {
+            if (data && size >= sizeof(D3D12_MESH_SHADER_TIER)) {
+                auto* tier = static_cast<D3D12_MESH_SHADER_TIER*>(data);
+                const int before = SUCCEEDED(hr) ? static_cast<int>(*tier) : -1;
+                if (FAILED(hr) || *tier < D3D12_MESH_SHADER_TIER_1) {
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "CheckFeatureSupport(MESH_SHADER_TIER): %d -> TIER_1 (emulado)",
+                             before);
+                    mh::DiagLog("info", msg);
+                    *tier = D3D12_MESH_SHADER_TIER_1;
+                    hr = S_OK;
+                }
+            }
+            return hr;
+        }
+        switch (f) {
+        case D3D12_FEATURE_D3D12_OPTIONS7:
+            if (data && size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7)) {
+                auto* o7 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS7*>(data);
+                if (FAILED(hr)) {
+                    memset(data, 0, size);
+                    o7->MeshShaderTier = D3D12_MESH_SHADER_TIER_1;
+                    hr = S_OK;
+                    mh::DiagLog("info", "CheckFeatureSupport(OPTIONS7): fallo real; zero-init MeshShaderTier=TIER_1");
+                } else if (o7->MeshShaderTier != D3D12_MESH_SHADER_TIER_1) {
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "CheckFeatureSupport(OPTIONS7): MeshShaderTier %d -> TIER_1 (emulado)",
+                             static_cast<int>(o7->MeshShaderTier));
+                    mh::DiagLog("info", msg);
+                    o7->MeshShaderTier = D3D12_MESH_SHADER_TIER_1;
+                }
+            }
+            break;
+        case D3D12_FEATURE_SHADER_MODEL:
+            if (data && size >= sizeof(D3D12_FEATURE_DATA_SHADER_MODEL)) {
+                auto* sm = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL*>(data);
+                if (FAILED(hr) || sm->HighestShaderModel < D3D_SHADER_MODEL_6_5) {
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "CheckFeatureSupport(SHADER_MODEL): %x -> 6_5",
+                             static_cast<unsigned>(sm->HighestShaderModel));
+                    mh::DiagLog("info", msg);
+                    sm->HighestShaderModel = D3D_SHADER_MODEL_6_5;
+                    hr = S_OK;
+                }
+            }
+            break;
+        case D3D12_FEATURE_D3D12_OPTIONS4:
+            if (data && size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS4)) {
+                auto* o4 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4*>(data);
+                if (SUCCEEDED(hr)) {
+                    const bool supp = o4->Native16BitShaderOpsSupported != FALSE;
+                    mh::emu::SetDeviceNative16(self, supp);
+                    mh::DiagLog("info", std::string("CheckFeatureSupport(OPTIONS4): Native16BitShaderOpsSupported=") +
+                                           (supp ? "1" : "0"));
+                }
+            }
+            break;
+        case D3D12_FEATURE_FEATURE_LEVELS:
+            if (data && size >= sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS)) {
+                auto* fl = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(data);
+                bool asks122 = false;
+                if (fl->pFeatureLevelsRequested && fl->NumFeatureLevels) {
+                    for (UINT i = 0; i < fl->NumFeatureLevels; ++i) {
+                        if (fl->pFeatureLevelsRequested[i] == D3D_FEATURE_LEVEL_12_2) {
+                            asks122 = true;
+                            break;
+                        }
+                    }
+                }
+                const D3D_FEATURE_LEVEL best =
+                    SUCCEEDED(hr) ? fl->MaxSupportedFeatureLevel : static_cast<D3D_FEATURE_LEVEL>(0);
+                if (asks122 && best < D3D_FEATURE_LEVEL_12_2) {
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "CheckFeatureSupport(FEATURE_LEVELS): %x -> 12_2 (emulado)",
+                             static_cast<unsigned>(best));
+                    mh::DiagLog("info", msg);
+                    fl->MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_12_2;
+                    hr = S_OK;
+                }
+            }
+            break;
+        default: break;
+        }
+    } catch (...) {
+    }
+    return hr;
+}
+
+// Callbacks originales para el modulo de emulacion (evitan hooks recursivos).
+HRESULT OrigEmuCreateComputePso(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, REFIID riid,
+                                void** out) {
+    auto o = ORIG(t_devCreateComputePipelineState, dev, decltype(&Hk_DevCreateComputePipelineState));
+    return o ? o(dev, d, riid, out) : E_FAIL;
+}
+HRESULT OrigEmuCreateGfxPso(ID3D12Device2* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* d, REFIID riid, void** out) {
+    auto o = ORIG(t_devCreatePipelineState, dev, decltype(&Hk_DevCreatePipelineState));
+    return o ? o(dev, d, riid, out) : E_FAIL;
+}
+HRESULT OrigEmuCreateRootSignature(ID3D12Device* dev, UINT nodeMask, const void* blob, SIZE_T len, REFIID riid,
+                                   void** out) {
+    auto o = ORIG(t_devCreateRootSignature, dev, decltype(&Hk_DevCreateRootSignature));
+    return o ? o(dev, nodeMask, blob, len, riid, out) : E_FAIL;
+}
+HRESULT OrigEmuCreateBuffer(ID3D12Device* dev, D3D12_HEAP_TYPE heap, UINT64 size, D3D12_RESOURCE_FLAGS flags,
+                            D3D12_RESOURCE_STATES state, ID3D12Resource** out) {
+    auto o = ORIG(t_devCreateCommittedResource, dev, decltype(&Hk_DevCreateCommittedResource));
+    if (!o) return E_FAIL;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = heap;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = size;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc = {1, 0};
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    rd.Flags = flags;
+    return o(dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(out));
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateGraphicsPipelineState(ID3D12Device* self,
+                                                            const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc,
+                                                            REFIID riid, void** ppPipelineState) {
+    auto o = ORIG(t_devCreateGraphicsPipelineState, self, decltype(&Hk_DevCreateGraphicsPipelineState));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pDesc, riid, ppPipelineState);
+    LogLegacyPsoFailure(hr, "CreateGraphicsPipelineState");
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateComputePipelineState(ID3D12Device* self,
+                                                           const D3D12_COMPUTE_PIPELINE_STATE_DESC* pDesc,
+                                                           REFIID riid, void** ppPipelineState) {
+    auto o = ORIG(t_devCreateComputePipelineState, self, decltype(&Hk_DevCreateComputePipelineState));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pDesc, riid, ppPipelineState);
+    LogLegacyPsoFailure(hr, "CreateComputePipelineState");
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreatePipelineState(ID3D12Device2* self, const D3D12_PIPELINE_STATE_STREAM_DESC* pDesc,
+                                                    REFIID riid, void** ppPipelineState) {
+    auto o = ORIG(t_devCreatePipelineState, self, decltype(&Hk_DevCreatePipelineState));
+    if (!o) return E_FAIL;
+    try {
+        mh::StreamView sv(pDesc);
+        if (sv.ok && sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) != nullptr) {
+            mh::emu::EmuDeviceOps eops;
+            eops.createComputePso = &OrigEmuCreateComputePso;
+            eops.createGfxPso = &OrigEmuCreateGfxPso;
+            eops.createBuffer = &OrigEmuCreateBuffer;
+            eops.createRootSignature = &OrigEmuCreateRootSignature;
+            return mh::emu::HandleCreateMeshPipelineState(self, sv, pDesc, riid, ppPipelineState, eops);
+        }
+    } catch (...) {
+    }
+    const HRESULT hr = o(self, pDesc, riid, ppPipelineState);
+    // M1: no leer *ppPipelineState si FAILED(hr); en fallo se pasa nullptr y
+    // los datos validos del desc para diagnosticar.
+    void* pso = (SUCCEEDED(hr) && ppPipelineState) ? *ppPipelineState : nullptr;
+    mh::track::OnPsoCreated(pso, pDesc, hr);
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateRootSignature(ID3D12Device* self, UINT nodeMask,
+                                                    const void* pBlobWithRootSignature, SIZE_T blobLengthInBytes,
+                                                    REFIID riid, void** ppvRootSignature) {
+    auto o = ORIG(t_devCreateRootSignature, self, decltype(&Hk_DevCreateRootSignature));
+    if (!o) return E_FAIL;
+    mh::emu::RootSigRewrite rw;
+    bool rewrite = false;
+    try {
+        if (pBlobWithRootSignature && blobLengthInBytes)
+            rewrite = mh::emu::BuildRootSignatureVariants(pBlobWithRootSignature, blobLengthInBytes, rw);
+    } catch (...) {
+        rewrite = false;
+    }
+    HRESULT hr = E_FAIL;
+    if (rewrite && !rw.gfxBlob.empty()) {
+        hr = o(self, nodeMask, rw.gfxBlob.data(), rw.gfxBlob.size(), riid, ppvRootSignature);
+        if (FAILED(hr)) {
+            // fail-safe: reintentar con el blob original sin reescribir.
+            char msg[128];
+            snprintf(msg, sizeof msg, "CreateRootSignature: blob reescrito fallo 0x%08x; reintento original",
+                     (unsigned)hr);
+            mh::DiagLog("warn", msg);
+            if (ppvRootSignature) *ppvRootSignature = nullptr;
+            rw = mh::emu::RootSigRewrite{};
+            rewrite = false;
+            hr = o(self, nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature);
+        }
+    } else {
+        hr = o(self, nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature);
+    }
+    ID3D12RootSignature* computeRs = nullptr;
+    if (SUCCEEDED(hr) && ppvRootSignature && *ppvRootSignature) {
+        void* rs = *ppvRootSignature;
+        if (rewrite && !rw.computeBlob.empty()) {
+            HRESULT chr = o(self, nodeMask, rw.computeBlob.data(), rw.computeBlob.size(), IID_PPV_ARGS(&computeRs));
+            if (FAILED(chr) || !computeRs) {
+                char msg[96];
+                snprintf(msg, sizeof msg, "CreateRootSignature: compute variant fallo 0x%08x", (unsigned)chr);
+                mh::DiagLog("warn", msg);
+                if (computeRs) {
+                    computeRs->Release();
+                    computeRs = nullptr;
+                }
+            }
+        }
+        try {
+            mh::emu::RegisterRootSignature(rs, nodeMask, pBlobWithRootSignature, blobLengthInBytes, rw, computeRs);
+        } catch (...) {
+        }
+        try {
+            // Identidad canonica: si el juego paso un CSO con root signature
+            // embebida, el hash de captura debe coincidir con el que usa emu y
+            // mesh_warmer (blob serializado de root signature, no el CSO entero).
+            std::vector<uint8_t> canonical;
+            if (mh::emu::CanonicalizeRootSignature(pBlobWithRootSignature, blobLengthInBytes, canonical) &&
+                !canonical.empty()) {
+                mh::track::OnRootSignatureCreated(rs, canonical.data(), canonical.size());
+            } else {
+                mh::track::OnRootSignatureCreated(rs, pBlobWithRootSignature, blobLengthInBytes);
+            }
+        } catch (...) {
+            mh::track::OnRootSignatureCreated(rs, pBlobWithRootSignature, blobLengthInBytes);
+        }
+    } else if (computeRs) {
+        computeRs->Release();
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandSignature(ID3D12Device* self,
+                                                       const D3D12_COMMAND_SIGNATURE_DESC* pDesc,
+                                                       ID3D12RootSignature* pRootSignature, REFIID riid,
+                                                       void** ppvCommandSignature) {
+    auto o = ORIG(t_devCreateCommandSignature, self, decltype(&Hk_DevCreateCommandSignature));
+    if (!o) return E_FAIL;
+    bool mesh = false;
+    if (pDesc && pDesc->pArgumentDescs) {
+        for (UINT i = 0; i < pDesc->NumArgumentDescs; ++i) {
+            if (pDesc->pArgumentDescs[i].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) {
+                mesh = true;
+                break;
+            }
+        }
+    }
+    HRESULT hr = o(self, pDesc, pRootSignature, riid, ppvCommandSignature);
+    if (mesh && FAILED(hr) && pDesc && pDesc->pArgumentDescs && pDesc->NumArgumentDescs <= 16) {
+        // El runtime puede rechazar DISPATCH_MESH en GPUs sin mesh shaders; la
+        // firma solo se usa como clave (ExecuteIndirect mesh se salta), asi que
+        // se crea una stand-in DISPATCH con el mismo layout (patron MeshEmu).
+        try {
+            std::vector<D3D12_INDIRECT_ARGUMENT_DESC> args(pDesc->pArgumentDescs,
+                                                           pDesc->pArgumentDescs + pDesc->NumArgumentDescs);
+            for (auto& a : args)
+                if (a.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)
+                    a.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+            D3D12_COMMAND_SIGNATURE_DESC d2 = *pDesc;
+            d2.pArgumentDescs = args.data();
+            const HRESULT hr2 = o(self, &d2, pRootSignature, riid, ppvCommandSignature);
+            char msg[160];
+            snprintf(msg, sizeof msg,
+                     "CreateCommandSignature(DISPATCH_MESH) rechazado 0x%08x; stand-in DISPATCH -> 0x%08x",
+                     (unsigned)hr, (unsigned)hr2);
+            mh::DiagLog("warn", msg);
+            if (SUCCEEDED(hr2)) hr = hr2;
+        } catch (...) {
+        }
+    }
+    // M1: no leer *ppvCommandSignature si FAILED(hr).
+    void* sig = (SUCCEEDED(hr) && ppvCommandSignature) ? *ppvCommandSignature : nullptr;
+    try {
+        mh::emu::RegisterCommandSignature(sig, mesh && SUCCEEDED(hr));
+    } catch (...) {
+    }
+    mh::track::OnCommandSignatureCreated(sig, pDesc, hr);
+    return hr;
+}
+
+bool IsGraphicsListType(D3D12_COMMAND_LIST_TYPE t) {
+    return t == D3D12_COMMAND_LIST_TYPE_DIRECT || t == D3D12_COMMAND_LIST_TYPE_BUNDLE ||
+           t == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandList(ID3D12Device* self, UINT nodeMask, D3D12_COMMAND_LIST_TYPE type,
+                                                  ID3D12CommandAllocator* pCommandAllocator,
+                                                  ID3D12PipelineState* pInitialState, REFIID riid,
+                                                  void** ppCommandList) {
+    auto o = ORIG(t_devCreateCommandList, self, decltype(&Hk_DevCreateCommandList));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, nodeMask, type, pCommandAllocator, pInitialState, riid, ppCommandList);
+    if (SUCCEEDED(hr) && ppCommandList && *ppCommandList && IsGraphicsListType(type)) {
+        HookCommandList(*ppCommandList);
+        mh::track::OnCmdReset(*ppCommandList, pInitialState);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandList1(ID3D12Device4* self, UINT nodeMask, D3D12_COMMAND_LIST_TYPE type,
+                                                   D3D12_COMMAND_LIST_FLAGS flags, REFIID riid,
+                                                   void** ppCommandList) {
+    auto o = ORIG(t_devCreateCommandList1, self, decltype(&Hk_DevCreateCommandList1));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, nodeMask, type, flags, riid, ppCommandList);
+    if (SUCCEEDED(hr) && ppCommandList && *ppCommandList && IsGraphicsListType(type)) {
+        HookCommandList(*ppCommandList);
+        mh::track::OnCmdReset(*ppCommandList, nullptr);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateCommittedResource(ID3D12Device* self, const D3D12_HEAP_PROPERTIES* pHeapProperties,
+                                                        D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC* pDesc,
+                                                        D3D12_RESOURCE_STATES InitialResourceState,
+                                                        const D3D12_CLEAR_VALUE* pOptimizedClearValue,
+                                                        REFIID riidResource, void** ppvResource) {
+    auto o = ORIG(t_devCreateCommittedResource, self, decltype(&Hk_DevCreateCommittedResource));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue,
+                         riidResource, ppvResource);
+    if (SUCCEEDED(hr) && ppvResource && *ppvResource) {
+        ID3D12Resource* res = nullptr;
+        if (SUCCEEDED(((IUnknown*)*ppvResource)->QueryInterface(IID_PPV_ARGS(&res))) && res) {
+            mh::track::OnResourceCreated(res, pDesc, pHeapProperties ? pHeapProperties->Type : D3D12_HEAP_TYPE_DEFAULT);
+            res->Release();
+        }
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreatePlacedResource(ID3D12Device* self, ID3D12Heap* pHeap, UINT64 HeapOffset,
+                                                     const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialState,
+                                                     const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riid,
+                                                     void** ppvResource) {
+    auto o = ORIG(t_devCreatePlacedResource, self, decltype(&Hk_DevCreatePlacedResource));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
+    if (SUCCEEDED(hr) && ppvResource && *ppvResource) {
+        ID3D12Resource* res = nullptr;
+        if (SUCCEEDED(((IUnknown*)*ppvResource)->QueryInterface(IID_PPV_ARGS(&res))) && res) {
+            D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT;
+            if (pHeap) {
+                const D3D12_HEAP_DESC hd = pHeap->GetDesc();
+                heapType = hd.Properties.Type;
+            }
+            mh::track::OnResourceCreated(res, pDesc, heapType);
+            res->Release();
+        }
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateReservedResource(ID3D12Device* self, const D3D12_RESOURCE_DESC* pDesc,
+                                                       D3D12_RESOURCE_STATES InitialState,
+                                                       const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riid,
+                                                       void** ppvResource) {
+    auto o = ORIG(t_devCreateReservedResource, self, decltype(&Hk_DevCreateReservedResource));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
+    if (SUCCEEDED(hr) && ppvResource && *ppvResource) {
+        ID3D12Resource* res = nullptr;
+        if (SUCCEEDED(((IUnknown*)*ppvResource)->QueryInterface(IID_PPV_ARGS(&res))) && res) {
+            mh::track::OnResourceCreated(res, pDesc, D3D12_HEAP_TYPE_DEFAULT);
+            res->Release();
+        }
+    }
+    return hr;
+}
+
+// Helper de tracking para las variantes *1/*2 (B9). Nunca propaga excepciones.
+void TrackResourceOut(void** ppvResource, const D3D12_RESOURCE_DESC* desc, D3D12_HEAP_TYPE heap) {
+    try {
+        if (!ppvResource || !*ppvResource) return;
+        ID3D12Resource* res = nullptr;
+        if (SUCCEEDED(((IUnknown*)*ppvResource)->QueryInterface(IID_PPV_ARGS(&res))) && res) {
+            mh::track::OnResourceCreated(res, desc, heap);
+            res->Release();
+        }
+    } catch (...) {
+    }
+}
+
+D3D12_RESOURCE_DESC DescFromDesc1(const D3D12_RESOURCE_DESC1& d1) {
+    static_assert(sizeof(D3D12_RESOURCE_DESC) <= sizeof(D3D12_RESOURCE_DESC1),
+                  "D3D12_RESOURCE_DESC debe ser prefijo de D3D12_RESOURCE_DESC1");
+    D3D12_RESOURCE_DESC d{};
+    std::memcpy(&d, &d1, sizeof d);
+    return d;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateCommittedResource1(ID3D12Device4* self,
+                                                         const D3D12_HEAP_PROPERTIES* pHeapProperties,
+                                                         D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC* pDesc,
+                                                         D3D12_RESOURCE_STATES InitialResourceState,
+                                                         const D3D12_CLEAR_VALUE* pOptimizedClearValue,
+                                                         ID3D12ProtectedResourceSession* pProtectedSession,
+                                                         REFIID riidResource, void** ppvResource) {
+    auto o = ORIG(t_devCreateCommittedResource1, self, decltype(&Hk_DevCreateCommittedResource1));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue,
+                         pProtectedSession, riidResource, ppvResource);
+    if (SUCCEEDED(hr)) {
+        TrackResourceOut(ppvResource, pDesc,
+                         pHeapProperties ? pHeapProperties->Type : D3D12_HEAP_TYPE_DEFAULT);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateCommittedResource2(ID3D12Device8* self,
+                                                         const D3D12_HEAP_PROPERTIES* pHeapProperties,
+                                                         D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC1* pDesc,
+                                                         D3D12_RESOURCE_STATES InitialResourceState,
+                                                         const D3D12_CLEAR_VALUE* pOptimizedClearValue,
+                                                         ID3D12ProtectedResourceSession* pProtectedSession,
+                                                         REFIID riidResource, void** ppvResource) {
+    auto o = ORIG(t_devCreateCommittedResource2, self, decltype(&Hk_DevCreateCommittedResource2));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue,
+                         pProtectedSession, riidResource, ppvResource);
+    if (SUCCEEDED(hr) && pDesc) {
+        const D3D12_RESOURCE_DESC d = DescFromDesc1(*pDesc);
+        TrackResourceOut(ppvResource, &d, pHeapProperties ? pHeapProperties->Type : D3D12_HEAP_TYPE_DEFAULT);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreatePlacedResource1(ID3D12Device8* self, ID3D12Heap* pHeap, UINT64 HeapOffset,
+                                                      const D3D12_RESOURCE_DESC1* pDesc,
+                                                      D3D12_RESOURCE_STATES InitialState,
+                                                      const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riid,
+                                                      void** ppvResource) {
+    auto o = ORIG(t_devCreatePlacedResource1, self, decltype(&Hk_DevCreatePlacedResource1));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
+    if (SUCCEEDED(hr) && pDesc) {
+        D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT;
+        if (pHeap) {
+            try {
+                const D3D12_HEAP_DESC hd = pHeap->GetDesc();
+                heapType = hd.Properties.Type;
+            } catch (...) {
+            }
+        }
+        const D3D12_RESOURCE_DESC d = DescFromDesc1(*pDesc);
+        TrackResourceOut(ppvResource, &d, heapType);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateDescriptorHeap(ID3D12Device* self, const D3D12_DESCRIPTOR_HEAP_DESC* pDesc,
+                                                     REFIID riid, void** ppvHeap) {
+    auto o = ORIG(t_devCreateDescriptorHeap, self, decltype(&Hk_DevCreateDescriptorHeap));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pDesc, riid, ppvHeap);
+    if (SUCCEEDED(hr) && ppvHeap && *ppvHeap) {
+        ID3D12DescriptorHeap* heap = nullptr;
+        if (SUCCEEDED(((IUnknown*)*ppvHeap)->QueryInterface(IID_PPV_ARGS(&heap))) && heap) {
+            mh::track::OnDescriptorHeapCreated(self, heap, pDesc);
+            heap->Release();
+        }
+    }
+    return hr;
+}
+
+void STDMETHODCALLTYPE Hk_DevCreateShaderResourceView(ID3D12Device* self, ID3D12Resource* pResource,
+                                                      const D3D12_SHADER_RESOURCE_VIEW_DESC* pDesc,
+                                                      D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    auto o = ORIG(t_devCreateShaderResourceView, self, decltype(&Hk_DevCreateShaderResourceView));
+    if (!o) return;
+    o(self, pResource, pDesc, DestDescriptor);
+    mh::track::OnSrvCreated(pResource, pDesc, DestDescriptor, pDesc != nullptr);
+}
+
+void STDMETHODCALLTYPE Hk_DevCreateUnorderedAccessView(ID3D12Device* self, ID3D12Resource* pResource,
+                                                       ID3D12Resource* pCounterResource,
+                                                       const D3D12_UNORDERED_ACCESS_VIEW_DESC* pDesc,
+                                                       D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    auto o = ORIG(t_devCreateUnorderedAccessView, self, decltype(&Hk_DevCreateUnorderedAccessView));
+    if (!o) return;
+    o(self, pResource, pCounterResource, pDesc, DestDescriptor);
+    mh::track::OnUavCreated(pResource, pDesc, DestDescriptor, pDesc != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Hooks de command list (passthrough + captura de estado)
+// ---------------------------------------------------------------------------
+HRESULT STDMETHODCALLTYPE Hk_ClClose(ID3D12GraphicsCommandList* self) {
+    auto o = ORIG(t_clClose, self, decltype(&Hk_ClClose));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self);
+    if (SUCCEEDED(hr)) mh::track::OnCmdClose(self);
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_ClReset(ID3D12GraphicsCommandList* self, ID3D12CommandAllocator* pAllocator,
+                                     ID3D12PipelineState* pInitialState) {
+    auto o = ORIG(t_clReset, self, decltype(&Hk_ClReset));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pAllocator, pInitialState);
+    if (SUCCEEDED(hr)) {
+        try {
+            mh::emu::OnClReset(self);
+        } catch (...) {
+        }
+        mh::track::OnCmdReset(self, pInitialState);
+    }
+    return hr;
+}
+
+void STDMETHODCALLTYPE Hk_ClClearState(ID3D12GraphicsCommandList* self, ID3D12PipelineState* pInitialState) {
+    auto o = ORIG(t_clClearState, self, decltype(&Hk_ClClearState));
+    if (!o) return;
+    o(self, pInitialState);
+    mh::track::OnCmdClearState(self, pInitialState);
+}
+
+void STDMETHODCALLTYPE Hk_ClSetPipelineState(ID3D12GraphicsCommandList* self, ID3D12PipelineState* pPipelineState) {
+    auto o = ORIG(t_clSetPipelineState, self, decltype(&Hk_ClSetPipelineState));
+    if (!o) return;
+    o(self, pPipelineState);
+    mh::track::OnCmdSetPso(self, pPipelineState);
+}
+
+void STDMETHODCALLTYPE Hk_ClCopyBufferRegion(ID3D12GraphicsCommandList* self, ID3D12Resource* pDstBuffer,
+                                             UINT64 DstOffset, ID3D12Resource* pSrcBuffer, UINT64 SrcOffset,
+                                             UINT64 NumBytes) {
+    auto o = ORIG(t_clCopyBufferRegion, self, decltype(&Hk_ClCopyBufferRegion));
+    if (!o) return;
+    o(self, pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes);
+    mh::track::OnCmdWrite(self, pDstBuffer, mh::track::kWkCopyBufferRegion);
+}
+
+void STDMETHODCALLTYPE Hk_ClCopyTextureRegion(ID3D12GraphicsCommandList* self,
+                                              const D3D12_TEXTURE_COPY_LOCATION* pDst, UINT DstX, UINT DstY, UINT DstZ,
+                                              const D3D12_TEXTURE_COPY_LOCATION* pSrc, const D3D12_BOX* pSrcBox) {
+    auto o = ORIG(t_clCopyTextureRegion, self, decltype(&Hk_ClCopyTextureRegion));
+    if (!o) return;
+    o(self, pDst, DstX, DstY, DstZ, pSrc, pSrcBox);
+    if (pDst && pDst->pResource) mh::track::OnCmdWrite(self, pDst->pResource, mh::track::kWkCopyTextureRegion);
+}
+
+void STDMETHODCALLTYPE Hk_ClCopyResource(ID3D12GraphicsCommandList* self, ID3D12Resource* pDstResource,
+                                         ID3D12Resource* pSrcResource) {
+    auto o = ORIG(t_clCopyResource, self, decltype(&Hk_ClCopyResource));
+    if (!o) return;
+    o(self, pDstResource, pSrcResource);
+    mh::track::OnCmdWrite(self, pDstResource, mh::track::kWkCopyResource);
+}
+
+void STDMETHODCALLTYPE Hk_ClIASetPrimitiveTopology(ID3D12GraphicsCommandList* self,
+                                                   D3D12_PRIMITIVE_TOPOLOGY Topology) {
+    auto o = ORIG(t_clIASetPrimitiveTopology, self, decltype(&Hk_ClIASetPrimitiveTopology));
+    if (!o) return;
+    o(self, Topology);
+    mh::track::OnCmdTopology(self, Topology);
+}
+
+void STDMETHODCALLTYPE Hk_ClResourceBarrier(ID3D12GraphicsCommandList* self, UINT NumBarriers,
+                                            const D3D12_RESOURCE_BARRIER* pBarriers) {
+    auto o = ORIG(t_clResourceBarrier, self, decltype(&Hk_ClResourceBarrier));
+    if (!o) return;
+    o(self, NumBarriers, pBarriers);
+    if (!pBarriers || !NumBarriers) return;
+    for (UINT i = 0; i < NumBarriers; ++i) {
+        if (pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && pBarriers[i].UAV.pResource)
+            mh::track::OnCmdWrite(self, pBarriers[i].UAV.pResource, mh::track::kWkResourceBarrier);
+    }
+}
+
+void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(ID3D12GraphicsCommandList* self,
+                                                     ID3D12RootSignature* pRootSignature) {
+    auto o = ORIG(t_clSetGraphicsRootSignature, self, decltype(&Hk_ClSetGraphicsRootSignature));
+    if (!o) return;
+    o(self, pRootSignature);
+    mh::track::OnCmdSetRootSignature(self, true, pRootSignature);
+}
+
+void STDMETHODCALLTYPE Hk_ClSetComputeRootSignature(ID3D12GraphicsCommandList* self,
+                                                    ID3D12RootSignature* pRootSignature) {
+    auto o = ORIG(t_clSetComputeRootSignature, self, decltype(&Hk_ClSetComputeRootSignature));
+    if (!o) return;
+    o(self, pRootSignature);
+    mh::track::OnCmdSetRootSignature(self, false, pRootSignature);
+}
+
+void STDMETHODCALLTYPE Hk_CSetTable(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
+                                    D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+    auto o = ORIG(t_clSetRoot[0], self, decltype(&Hk_CSetTable));
+    if (!o) return;
+    o(self, RootParameterIndex, BaseDescriptor);
+    mh::track::OnCmdRootTable(self, false, RootParameterIndex, (uint64_t)BaseDescriptor.ptr);
+}
+void STDMETHODCALLTYPE Hk_GSetTable(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
+                                    D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+    auto o = ORIG(t_clSetRoot[1], self, decltype(&Hk_GSetTable));
+    if (!o) return;
+    o(self, RootParameterIndex, BaseDescriptor);
+    mh::track::OnCmdRootTable(self, true, RootParameterIndex, (uint64_t)BaseDescriptor.ptr);
+}
+void STDMETHODCALLTYPE Hk_CSetC1(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT SrcData,
+                                 UINT DestOffsetIn32BitValues) {
+    auto o = ORIG(t_clSetRoot[2], self, decltype(&Hk_CSetC1));
+    if (!o) return;
+    o(self, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+    mh::track::OnCmdRootConst1(self, false, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+}
+void STDMETHODCALLTYPE Hk_GSetC1(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT SrcData,
+                                 UINT DestOffsetIn32BitValues) {
+    auto o = ORIG(t_clSetRoot[3], self, decltype(&Hk_GSetC1));
+    if (!o) return;
+    o(self, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+    mh::track::OnCmdRootConst1(self, true, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+}
+void STDMETHODCALLTYPE Hk_CSetCN(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT Num32BitValuesToSet,
+                                 const void* pSrcData, UINT DestOffsetIn32BitValues) {
+    auto o = ORIG(t_clSetRoot[4], self, decltype(&Hk_CSetCN));
+    if (!o) return;
+    o(self, RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
+    mh::track::OnCmdRootConstN(self, false, RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
+}
+void STDMETHODCALLTYPE Hk_GSetCN(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT Num32BitValuesToSet,
+                                 const void* pSrcData, UINT DestOffsetIn32BitValues) {
+    auto o = ORIG(t_clSetRoot[5], self, decltype(&Hk_GSetCN));
+    if (!o) return;
+    o(self, RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
+    mh::track::OnCmdRootConstN(self, true, RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
+}
+void STDMETHODCALLTYPE Hk_CSetCbv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
+                                  D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    auto o = ORIG(t_clSetRoot[6], self, decltype(&Hk_CSetCbv));
+    if (!o) return;
+    o(self, RootParameterIndex, BufferLocation);
+    mh::track::OnCmdRootVa(self, false, mh::track::kVaCbv, RootParameterIndex, (uint64_t)BufferLocation);
+}
+void STDMETHODCALLTYPE Hk_GSetCbv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
+                                  D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    auto o = ORIG(t_clSetRoot[7], self, decltype(&Hk_GSetCbv));
+    if (!o) return;
+    o(self, RootParameterIndex, BufferLocation);
+    mh::track::OnCmdRootVa(self, true, mh::track::kVaCbv, RootParameterIndex, (uint64_t)BufferLocation);
+}
+void STDMETHODCALLTYPE Hk_CSetSrv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
+                                  D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    auto o = ORIG(t_clSetRoot[8], self, decltype(&Hk_CSetSrv));
+    if (!o) return;
+    o(self, RootParameterIndex, BufferLocation);
+    mh::track::OnCmdRootVa(self, false, mh::track::kVaSrv, RootParameterIndex, (uint64_t)BufferLocation);
+}
+void STDMETHODCALLTYPE Hk_GSetSrv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
+                                  D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    auto o = ORIG(t_clSetRoot[9], self, decltype(&Hk_GSetSrv));
+    if (!o) return;
+    o(self, RootParameterIndex, BufferLocation);
+    mh::track::OnCmdRootVa(self, true, mh::track::kVaSrv, RootParameterIndex, (uint64_t)BufferLocation);
+}
+void STDMETHODCALLTYPE Hk_CSetUav(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
+                                  D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    auto o = ORIG(t_clSetRoot[10], self, decltype(&Hk_CSetUav));
+    if (!o) return;
+    o(self, RootParameterIndex, BufferLocation);
+    mh::track::OnCmdRootVa(self, false, mh::track::kVaUav, RootParameterIndex, (uint64_t)BufferLocation);
+}
+void STDMETHODCALLTYPE Hk_GSetUav(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
+                                  D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    auto o = ORIG(t_clSetRoot[11], self, decltype(&Hk_GSetUav));
+    if (!o) return;
+    o(self, RootParameterIndex, BufferLocation);
+    mh::track::OnCmdRootVa(self, true, mh::track::kVaUav, RootParameterIndex, (uint64_t)BufferLocation);
+}
+
+void STDMETHODCALLTYPE Hk_ClIASetIndexBuffer(ID3D12GraphicsCommandList* self, const D3D12_INDEX_BUFFER_VIEW* pView) {
+    auto o = ORIG(t_clIASetIndexBuffer, self, decltype(&Hk_ClIASetIndexBuffer));
+    if (!o) return;
+    o(self, pView);
+    mh::track::OnCmdIndexBuffer(self, pView);
+}
+
+void STDMETHODCALLTYPE Hk_ClIASetVertexBuffers(ID3D12GraphicsCommandList* self, UINT StartSlot, UINT NumViews,
+                                               const D3D12_VERTEX_BUFFER_VIEW* pViews) {
+    auto o = ORIG(t_clIASetVertexBuffers, self, decltype(&Hk_ClIASetVertexBuffers));
+    if (!o) return;
+    o(self, StartSlot, NumViews, pViews);
+    mh::track::OnCmdVertexBuffers(self, StartSlot, NumViews, pViews);
+}
+
+void STDMETHODCALLTYPE Hk_ClClearUavUint(ID3D12GraphicsCommandList* self,
+                                         D3D12_GPU_DESCRIPTOR_HANDLE ViewGPUHandleInCurrentHeap,
+                                         D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource* pResource,
+                                         const UINT Values[4], UINT NumRects, const D3D12_RECT* pRects) {
+    auto o = ORIG(t_clClearUavUint, self, decltype(&Hk_ClClearUavUint));
+    if (!o) return;
+    o(self, ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, Values, NumRects, pRects);
+    mh::track::OnCmdWrite(self, pResource, mh::track::kWkClearUavUint);
+}
+
+void STDMETHODCALLTYPE Hk_ClClearUavFloat(ID3D12GraphicsCommandList* self,
+                                          D3D12_GPU_DESCRIPTOR_HANDLE ViewGPUHandleInCurrentHeap,
+                                          D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource* pResource,
+                                          const FLOAT Values[4], UINT NumRects, const D3D12_RECT* pRects) {
+    auto o = ORIG(t_clClearUavFloat, self, decltype(&Hk_ClClearUavFloat));
+    if (!o) return;
+    o(self, ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, Values, NumRects, pRects);
+    mh::track::OnCmdWrite(self, pResource, mh::track::kWkClearUavFloat);
+}
+
+mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList6* self) {
+    mh::emu::EmuClOps o;
+    void* s = self;
+    o.resourceBarrier = ORIG(t_clResourceBarrier, s, decltype(o.resourceBarrier));
+    o.setPipelineState = ORIG(t_clSetPipelineState, s, decltype(o.setPipelineState));
+    o.setComputeRootSignature = ORIG(t_clSetComputeRootSignature, s, decltype(o.setComputeRootSignature));
+    o.setGraphicsRootSignature = ORIG(t_clSetGraphicsRootSignature, s, decltype(o.setGraphicsRootSignature));
+    o.setComputeRootDescriptorTable = ORIG(t_clSetRoot[0], s, decltype(o.setComputeRootDescriptorTable));
+    o.setGraphicsRootDescriptorTable = ORIG(t_clSetRoot[1], s, decltype(o.setGraphicsRootDescriptorTable));
+    o.setComputeRoot32BitConstants = ORIG(t_clSetRoot[4], s, decltype(o.setComputeRoot32BitConstants));
+    o.setGraphicsRoot32BitConstants = ORIG(t_clSetRoot[5], s, decltype(o.setGraphicsRoot32BitConstants));
+    o.setComputeRootConstantBufferView = ORIG(t_clSetRoot[6], s, decltype(o.setComputeRootConstantBufferView));
+    o.setGraphicsRootConstantBufferView = ORIG(t_clSetRoot[7], s, decltype(o.setGraphicsRootConstantBufferView));
+    o.setComputeRootShaderResourceView = ORIG(t_clSetRoot[8], s, decltype(o.setComputeRootShaderResourceView));
+    o.setGraphicsRootShaderResourceView = ORIG(t_clSetRoot[9], s, decltype(o.setGraphicsRootShaderResourceView));
+    o.setComputeRootUnorderedAccessView = ORIG(t_clSetRoot[10], s, decltype(o.setComputeRootUnorderedAccessView));
+    o.setGraphicsRootUnorderedAccessView = ORIG(t_clSetRoot[11], s, decltype(o.setGraphicsRootUnorderedAccessView));
+    o.iasetIndexBuffer = ORIG(t_clIASetIndexBuffer, s, decltype(o.iasetIndexBuffer));
+    o.iasetPrimitiveTopology = ORIG(t_clIASetPrimitiveTopology, s, decltype(o.iasetPrimitiveTopology));
+    if (self) {
+        o.dispatch = (decltype(o.dispatch))((*(void***)self)[14]);
+        o.drawIndexedInstanced = (decltype(o.drawIndexedInstanced))((*(void***)self)[13]);
+    }
+    o.createBuffer = &OrigEmuCreateBuffer;
+    return o;
+}
+
+void STDMETHODCALLTYPE Hk_ClExecuteIndirect(ID3D12GraphicsCommandList* self, ID3D12CommandSignature* pCommandSignature,
+                                            UINT MaxCommandCount, ID3D12Resource* pArgumentBuffer,
+                                            UINT64 ArgumentBufferOffset, ID3D12Resource* pCountBuffer,
+                                            UINT64 CountBufferOffset) {
+    if (mh::emu::IsMeshCommandSignature(pCommandSignature)) {
+        // Seguridad: nunca ejecutar un DISPATCH_MESH real en GPU sin mesh shaders.
+        try {
+            static std::atomic<uint64_t> skipped{0};
+            const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8 || (n % 1024ull) == 0) {
+                mh::DiagLog("warn", "ExecuteIndirect(DISPATCH_MESH) saltado (sin emulacion indirect), total=" +
+                                        std::to_string(n));
+            }
+        } catch (...) {
+        }
+        mh::track::OnCmdExecuteIndirect(self, pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset,
+                                        pCountBuffer, CountBufferOffset);
+        return;
+    }
+    auto o = ORIG(t_clExecuteIndirect, self, decltype(&Hk_ClExecuteIndirect));
+    if (!o) return;
+    o(self, pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer,
+      CountBufferOffset);
+    mh::track::OnCmdExecuteIndirect(self, pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset,
+                                pCountBuffer, CountBufferOffset);
+}
+
+void STDMETHODCALLTYPE Hk_ClDispatchMesh(ID3D12GraphicsCommandList6* self, UINT ThreadGroupCountX,
+                                         UINT ThreadGroupCountY, UINT ThreadGroupCountZ) {
+    // Nunca llamar al DispatchMesh original con MS real: se emula en compute+draw
+    // o se salta el draw (fail-safe) si la emulacion no esta lista.
+    bool emulated = false;
+    try {
+        const mh::emu::EmuClOps ops = MakeClOps(self);
+        emulated = mh::emu::HandleDispatchMesh(self, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ, ops);
+    } catch (...) {
+    }
+    mh::track::OnCmdDispatchMesh(self, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ, emulated);
+}
+
+// ---------------------------------------------------------------------------
+// M1: hooks de command queue (ExecuteCommandLists) para senalar la fence que
+// libera slots del upload ring al completarse la GPU.
+// ---------------------------------------------------------------------------
+void STDMETHODCALLTYPE Hk_QExecuteCommandLists(ID3D12CommandQueue* self, UINT NumCommandLists,
+                                               ID3D12CommandList* const* ppCommandLists);
+HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandQueue(ID3D12Device* self, const D3D12_COMMAND_QUEUE_DESC* pDesc,
+                                                   REFIID riid, void** ppCommandQueue);
+
+void HookQueue(void* dev, void* obj, D3D12_COMMAND_LIST_TYPE type) {
+    if (!obj) return;
+    try {
+        ID3D12CommandQueue* q = nullptr;
+        if (FAILED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&q))) || !q) return;
+        pin_self();
+        mh::emu::OnCommandQueueCreated(static_cast<ID3D12Device*>(dev), q, type);
+        HookSlot(t_qExecuteCommandLists, q, kQueueExecuteCommandLists, (void*)&Hk_QExecuteCommandLists);
+        q->Release();
+    } catch (...) {
+    }
+}
+
+void STDMETHODCALLTYPE Hk_QExecuteCommandLists(ID3D12CommandQueue* self, UINT NumCommandLists,
+                                               ID3D12CommandList* const* ppCommandLists) {
+    auto o = ORIG(t_qExecuteCommandLists, self, decltype(&Hk_QExecuteCommandLists));
+    if (!o) return;
+    try {
+        mh::emu::HandleExecuteCommandLists(self, NumCommandLists, ppCommandLists, o);
+        return;
+    } catch (...) {
+        try {
+            o(self, NumCommandLists, ppCommandLists);
+        } catch (...) {
+        }
+    }
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandQueue(ID3D12Device* self, const D3D12_COMMAND_QUEUE_DESC* pDesc,
+                                                   REFIID riid, void** ppCommandQueue) {
+    auto o = ORIG(t_devCreateCommandQueue, self, decltype(&Hk_DevCreateCommandQueue));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pDesc, riid, ppCommandQueue);
+    if (SUCCEEDED(hr) && ppCommandQueue && *ppCommandQueue)
+        HookQueue(self, *ppCommandQueue, pDesc ? pDesc->Type : D3D12_COMMAND_LIST_TYPE_DIRECT);
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandQueue1(ID3D12Device9* self, const D3D12_COMMAND_QUEUE_DESC* pDesc,
+                                                    REFIID creatorID, REFIID riid, void** ppCommandQueue) {
+    auto o = ORIG(t_devCreateCommandQueue1, self, decltype(&Hk_DevCreateCommandQueue1));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pDesc, creatorID, riid, ppCommandQueue);
+    if (SUCCEEDED(hr) && ppCommandQueue && *ppCommandQueue)
+        HookQueue(self, *ppCommandQueue, pDesc ? pDesc->Type : D3D12_COMMAND_LIST_TYPE_DIRECT);
+    return hr;
+}
+
+void HookBaseClSlots(void* obj) {
+    HookSlot(t_clClose, obj, kClClose, (void*)&Hk_ClClose);
+    HookSlot(t_clReset, obj, kClReset, (void*)&Hk_ClReset);
+    HookSlot(t_clClearState, obj, kClClearState, (void*)&Hk_ClClearState);
+    HookSlot(t_clCopyBufferRegion, obj, kClCopyBufferRegion, (void*)&Hk_ClCopyBufferRegion);
+    HookSlot(t_clCopyTextureRegion, obj, kClCopyTextureRegion, (void*)&Hk_ClCopyTextureRegion);
+    HookSlot(t_clCopyResource, obj, kClCopyResource, (void*)&Hk_ClCopyResource);
+    HookSlot(t_clIASetPrimitiveTopology, obj, kClIASetPrimitiveTopology, (void*)&Hk_ClIASetPrimitiveTopology);
+    HookSlot(t_clSetPipelineState, obj, kClSetPipelineState, (void*)&Hk_ClSetPipelineState);
+    HookSlot(t_clResourceBarrier, obj, kClResourceBarrier, (void*)&Hk_ClResourceBarrier);
+    HookSlot(t_clSetComputeRootSignature, obj, kClSetComputeRootSignature, (void*)&Hk_ClSetComputeRootSignature);
+    HookSlot(t_clSetGraphicsRootSignature, obj, kClSetGraphicsRootSignature, (void*)&Hk_ClSetGraphicsRootSignature);
+    void* setters[12] = {(void*)&Hk_CSetTable, (void*)&Hk_GSetTable, (void*)&Hk_CSetC1,  (void*)&Hk_GSetC1,
+                         (void*)&Hk_CSetCN,    (void*)&Hk_GSetCN,    (void*)&Hk_CSetCbv, (void*)&Hk_GSetCbv,
+                         (void*)&Hk_CSetSrv,   (void*)&Hk_GSetSrv,   (void*)&Hk_CSetUav, (void*)&Hk_GSetUav};
+    for (int i = 0; i < 12; ++i) HookSlot(t_clSetRoot[i], obj, 31 + i, setters[i]);
+    HookSlot(t_clIASetIndexBuffer, obj, kClIASetIndexBuffer, (void*)&Hk_ClIASetIndexBuffer);
+    HookSlot(t_clIASetVertexBuffers, obj, kClIASetVertexBuffers, (void*)&Hk_ClIASetVertexBuffers);
+    HookSlot(t_clClearUavUint, obj, kClClearUnorderedAccessViewUint, (void*)&Hk_ClClearUavUint);
+    HookSlot(t_clClearUavFloat, obj, kClClearUnorderedAccessViewFloat, (void*)&Hk_ClClearUavFloat);
+    HookSlot(t_clExecuteIndirect, obj, kClExecuteIndirect, (void*)&Hk_ClExecuteIndirect);
+}
+
+void HookCommandList(void* obj) {
+    if (!obj) return;
+    try {
+        pin_self();
+        ID3D12GraphicsCommandList6* l6 = nullptr;
+        if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l6))) && l6) {
+            HookBaseClSlots(l6);
+            HookSlot(t_clDispatchMesh, l6, kClDispatchMesh, (void*)&Hk_ClDispatchMesh);
+            l6->Release();
+            return;
+        }
+        ID3D12GraphicsCommandList* l = nullptr;
+        if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l))) && l) {
+            HookBaseClSlots(l);
+            l->Release();
+        }
+    } catch (...) {
+    }
+}
+
+void HookDevice(void* obj) {
+    if (!obj) return;
+    try {
+    ID3D12Device* dev = nullptr;
+    if (FAILED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&dev))) || !dev) return;
+    pin_self();
+    HookSlot(t_devCreateCommandQueue, dev, kDevCreateCommandQueue, (void*)&Hk_DevCreateCommandQueue);
+    HookSlot(t_devCreateGraphicsPipelineState, dev, kDevCreateGraphicsPipelineState,
+             (void*)&Hk_DevCreateGraphicsPipelineState);
+    HookSlot(t_devCreateComputePipelineState, dev, kDevCreateComputePipelineState,
+             (void*)&Hk_DevCreateComputePipelineState);
+    HookSlot(t_devCreateCommandList, dev, kDevCreateCommandList, (void*)&Hk_DevCreateCommandList);
+    HookSlot(t_devCheckFeatureSupport, dev, kDevCheckFeatureSupport, (void*)&Hk_DevCheckFeatureSupport);
+    HookSlot(t_devCreateDescriptorHeap, dev, kDevCreateDescriptorHeap, (void*)&Hk_DevCreateDescriptorHeap);
+    HookSlot(t_devCreateRootSignature, dev, kDevCreateRootSignature, (void*)&Hk_DevCreateRootSignature);
+    HookSlot(t_devCreateShaderResourceView, dev, kDevCreateShaderResourceView, (void*)&Hk_DevCreateShaderResourceView);
+    HookSlot(t_devCreateUnorderedAccessView, dev, kDevCreateUnorderedAccessView, (void*)&Hk_DevCreateUnorderedAccessView);
+    HookSlot(t_devCreateCommittedResource, dev, kDevCreateCommittedResource, (void*)&Hk_DevCreateCommittedResource);
+    HookSlot(t_devCreatePlacedResource, dev, kDevCreatePlacedResource, (void*)&Hk_DevCreatePlacedResource);
+    HookSlot(t_devCreateReservedResource, dev, kDevCreateReservedResource, (void*)&Hk_DevCreateReservedResource);
+    HookSlot(t_devCreateCommandSignature, dev, kDevCreateCommandSignature, (void*)&Hk_DevCreateCommandSignature);
+
+    ID3D12Device2* dev2 = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2) {
+        HookSlot(t_devCreatePipelineState, dev2, kDevCreatePipelineState, (void*)&Hk_DevCreatePipelineState);
+        dev2->Release();
+    }
+    ID3D12Device4* dev4 = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev4))) && dev4) {
+        HookSlot(t_devCreateCommandList1, dev4, kDevCreateCommandList1, (void*)&Hk_DevCreateCommandList1);
+        HookSlot(t_devCreateCommittedResource1, dev4, kDevCreateCommittedResource1,
+                 (void*)&Hk_DevCreateCommittedResource1);
+        dev4->Release();
+    }
+    ID3D12Device8* dev8 = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev8))) && dev8) {
+        HookSlot(t_devCreateCommittedResource2, dev8, kDevCreateCommittedResource2,
+                 (void*)&Hk_DevCreateCommittedResource2);
+        HookSlot(t_devCreatePlacedResource1, dev8, kDevCreatePlacedResource1, (void*)&Hk_DevCreatePlacedResource1);
+        dev8->Release();
+    }
+    ID3D12Device9* dev9 = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev9))) && dev9) {
+        HookSlot(t_devCreateCommandQueue1, dev9, kDevCreateCommandQueue1, (void*)&Hk_DevCreateCommandQueue1);
+        dev9->Release();
+    }
+    // Deteccion de capacidades reales del dispositivo (para Lower16Bytecode del PS).
+    try {
+        auto cf = ORIG(t_devCheckFeatureSupport, dev, decltype(&Hk_DevCheckFeatureSupport));
+        if (cf) {
+            D3D12_FEATURE_DATA_SHADER_MODEL sm{};
+            sm.HighestShaderModel = D3D_SHADER_MODEL_6_5;
+            const HRESULT qsm = cf(dev, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm));
+            const unsigned smv = SUCCEEDED(qsm) ? static_cast<unsigned>(sm.HighestShaderModel) : 0u;
+            char smMsg[160];
+            snprintf(smMsg, sizeof smMsg, "GPU: shader model detectado=0x%x (consulta 6.5, hr=0x%08x)", smv,
+                     static_cast<unsigned>(qsm));
+            mh::DiagLog("info", smMsg);
+            D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4{};
+            const HRESULT qhr = cf(dev, D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4));
+            const bool supp = SUCCEEDED(qhr) && o4.Native16BitShaderOpsSupported != FALSE;
+            mh::emu::SetDeviceNative16(dev, supp);
+            mh::DiagLog("info", std::string("GPU: Native16BitShaderOpsSupported=") + (supp ? "1" : "0"));
+        }
+    } catch (...) {
+    }
+    dev->Release();
+    } catch (...) {
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12DeviceFactory / ID3D12SDKConfiguration1 (rutas de creacion sin pasar
+// por D3D12CreateDevice; patron refs/SCSKiller/proxy/proxy.cpp:6507-6599).
+// ---------------------------------------------------------------------------
+void HookSdkConfig(void* obj);
+
+HRESULT STDMETHODCALLTYPE Hk_FactoryCreateDevice(ID3D12DeviceFactory* self, IUnknown* adapter,
+                                                 D3D_FEATURE_LEVEL FeatureLevel, REFIID riid, void** ppvDevice) {
+    auto o = ORIG(t_facCreateDevice, self, decltype(&Hk_FactoryCreateDevice));
+    if (!o) return E_FAIL;
+    HRESULT hr = o(self, adapter, FeatureLevel, riid, ppvDevice);
+    if (FAILED(hr) && FeatureLevel == D3D_FEATURE_LEVEL_12_2) {
+        const HRESULT hr121 = o(self, adapter, D3D_FEATURE_LEVEL_12_1, riid, ppvDevice);
+        char msg[160];
+        snprintf(msg, sizeof msg, "DeviceFactory::CreateDevice(12_2) fallo 0x%08x, reintento 12_1 -> 0x%08x",
+                 (unsigned)hr, (unsigned)hr121);
+        mh::DiagLog("warn", msg);
+        if (SUCCEEDED(hr121)) {
+            hr = hr121;
+            mh::emu::SetSpoof122(true);
+        }
+    }
+    if (SUCCEEDED(hr) && ppvDevice && *ppvDevice) HookDevice(*ppvDevice);
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_SdkCreateDeviceFactory(ID3D12SDKConfiguration1* self, UINT SDKVersion, LPCSTR SDKPath,
+                                                    REFIID riid, void** ppvFactory) {
+    auto o = ORIG(t_sdkCreateDeviceFactory, self, decltype(&Hk_SdkCreateDeviceFactory));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, SDKVersion, SDKPath, riid, ppvFactory);
+    if (SUCCEEDED(hr) && ppvFactory && *ppvFactory) HookFactory(*ppvFactory);
+    return hr;
+}
+
+void HookFactory(void* obj) {
+    if (!obj) return;
+    try {
+        ID3D12DeviceFactory* f = nullptr;
+        if (FAILED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&f))) || !f) return;
+        pin_self();
+        HookSlot(t_facCreateDevice, f, kFactoryCreateDevice, (void*)&Hk_FactoryCreateDevice);
+        f->Release();
+    } catch (...) {
+    }
+}
+
+void HookSdkConfig(void* obj) {
+    if (!obj) return;
+    try {
+        ID3D12SDKConfiguration1* c = nullptr;
+        if (FAILED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&c))) || !c) return;
+        pin_self();
+        HookSlot(t_sdkCreateDeviceFactory, c, kSdkCreateDeviceFactory, (void*)&Hk_SdkCreateDeviceFactory);
+        c->Release();
+    } catch (...) {
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Exports implementados localmente (el resto son thunks MASM)
+// ---------------------------------------------------------------------------
+extern "C" HRESULT WINAPI Proxy_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel,
+                                                  REFIID riid, void** ppDevice) {
+    if (!EnsureRealLoaded() || !g_createDevice) return E_NOTIMPL;
+    HRESULT hr = g_createDevice(pAdapter, MinimumFeatureLevel, riid, ppDevice);
+    if (FAILED(hr) && MinimumFeatureLevel == D3D_FEATURE_LEVEL_12_2) {
+        const HRESULT hr121 = g_createDevice(pAdapter, D3D_FEATURE_LEVEL_12_1, riid, ppDevice);
+        char msg[200];
+        snprintf(msg, sizeof msg, "D3D12CreateDevice(12_2) fallo 0x%08x, reintento 12_1 -> 0x%08x", (unsigned)hr,
+                 (unsigned)hr121);
+        mh::DiagLog("warn", msg);
+        if (hr == E_INVALIDARG) {
+            mh::DiagLog("warn",
+                        "D3D12 runtime no conoce feature level 12_2 (Windows antiguo o Agility SDK no cargado)");
+        }
+        if (SUCCEEDED(hr121)) {
+            hr = hr121;
+            mh::emu::SetSpoof122(true);
+        }
+    }
+    if (SUCCEEDED(hr) && ppDevice && *ppDevice) HookDevice(*ppDevice);
+    return hr;
+}
+
+extern "C" HRESULT WINAPI Proxy_D3D12GetInterface(REFCLSID rclsid, REFIID riid, void** ppvDebug) {
+    if (!EnsureRealLoaded() || !g_getInterface) return E_NOINTERFACE;
+    const HRESULT hr = g_getInterface(rclsid, riid, ppvDebug);
+    if (FAILED(hr) || !ppvDebug || !*ppvDebug) return hr;
+    if (IsEqualCLSID(rclsid, CLSID_D3D12DeviceFactory)) {
+        HookFactory(*ppvDebug);
+    } else if (IsEqualCLSID(rclsid, CLSID_D3D12SDKConfiguration)) {
+        HookSdkConfig(*ppvDebug);
+    }
+    return hr;
+}
+
+extern "C" HRESULT WINAPI Proxy_D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC* pRootSignature,
+                                                            D3D_ROOT_SIGNATURE_VERSION Version, ID3DBlob** ppBlob,
+                                                            ID3DBlob** ppErrorBlob) {
+    if (!EnsureRealLoaded() || !g_serializeRS) return E_NOTIMPL;
+    const HRESULT hr = g_serializeRS(pRootSignature, Version, ppBlob, ppErrorBlob);
+    if (SUCCEEDED(hr) && pRootSignature && ppBlob && *ppBlob) {
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC v{};
+        v.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+        v.Desc_1_0 = *pRootSignature;
+        mh::track::OnSignatureBlobSerialized((*ppBlob)->GetBufferPointer(), (*ppBlob)->GetBufferSize(), &v);
+    }
+    return hr;
+}
+
+extern "C" HRESULT WINAPI Proxy_D3D12SerializeVersionedRootSignature(
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* pRootSignature, ID3DBlob** ppBlob, ID3DBlob** ppErrorBlob) {
+    if (!EnsureRealLoaded() || !g_serializeVRS) return E_NOTIMPL;
+    const HRESULT hr = g_serializeVRS(pRootSignature, ppBlob, ppErrorBlob);
+    if (SUCCEEDED(hr) && pRootSignature && ppBlob && *ppBlob)
+        mh::track::OnSignatureBlobSerialized((*ppBlob)->GetBufferPointer(), (*ppBlob)->GetBufferSize(), pRootSignature);
+    return hr;
+}
+
+// ---------------------------------------------------------------------------
+// DllMain
+// ---------------------------------------------------------------------------
+BOOL WINAPI DllMain(HMODULE mod, DWORD reason, LPVOID reserved) {
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(mod);
+        g_self = mod;
+        // Hito 4.1: ShouldDeferRealLoad ya NO rechaza la carga del proxy (FALSE);
+        // solo difiere la carga del System32\d3d12.dll al primer export.
+        g_deferredRealLoad = ShouldDeferRealLoad();
+
+        // Marcador temprano sincrono (solo Win32 + stack): deja evidencia en
+        // capture.jsonl aunque el proceso muera antes de cualquier export.
+        wchar_t logDir[2048];
+        wchar_t modulePath[2048];
+        const bool haveLogDir = EarlyResolveLogDir(mod, logDir, 2048);
+        modulePath[0] = L'\0';
+        GetModuleFileNameW(mod, modulePath, 2048);
+        if (haveLogDir) {
+            mh::crash::SetLogDir(logDir);
+            EarlyWriteAttachMarker(logDir, modulePath, g_deferredRealLoad);
+        } else {
+            mh::crash::SetLogDir(L"");
+        }
+        // Crash handler en DLL_PROCESS_ATTACH (MESH_HYBRID_NO_CRASH_HANDLER=1 lo desactiva).
+        mh::crash::InstallCrashHandler();
+
+        if (!g_deferredRealLoad) {
+            // Carga real + resolucion de TODOS los exports sin inicializar
+            // logging (evita std::wstring/file I/O bajo loader lock).
+            EnsureRealLoaded(false);
+        }
+        return TRUE;
+    }
+    if (reason == DLL_PROCESS_DETACH) {
+        // M3: flush best-effort y stop sin join ni locks bajo loader lock.
+        mh::LogShutdownNoJoin();
+    }
+    return TRUE;
+}
