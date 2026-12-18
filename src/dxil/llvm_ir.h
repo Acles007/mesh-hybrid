@@ -71,9 +71,12 @@ bool HasNative16Types(const std::string& ll);
 
 std::string LowerNative16(const std::string& ll);
 std::optional<std::string> VsModeBlocker(const std::string& ms_ll);
-VsConvertResult ConvertMsToVs(const std::string& ms_ll);
+// sanitize_nan=false omite las comprobaciones/selects de finitud en los
+// storeVertexOutput (solo usado por la variante FAST NanFreeFast verificada).
+VsConvertResult ConvertMsToVs(const std::string& ms_ll, bool sanitize_nan = true);
 MsConvertResult ConvertMs(const std::string& ms_ll, const std::vector<SigElem>* ps_inputs,
-                          bool index_only, long long max_prims_override = 0);
+                          bool index_only, long long max_prims_override = 0,
+                          bool sanitize_nan = true);
 std::string GenVs(const Meta& meta, const std::vector<SigElem>& ms_outputs,
                   const std::vector<SigElem>* ps_inputs);
 std::vector<std::string> CheckLinkage(const std::string& vs_ll, const std::string& ps_ll);

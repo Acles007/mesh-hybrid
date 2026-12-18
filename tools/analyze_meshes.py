@@ -1377,6 +1377,13 @@ VARIANT_FLAG_NAN_SANITIZED = 1 << 2
 VARIANT_FLAG_NEEDS_LOWER16 = 1 << 3
 VARIANT_FLAG_AMPLIFICATION = 1 << 4
 VARIANT_FLAG_REJECTED = 1 << 5
+# Hito 5A Fase 2: variante FAST compilada sin clamping NaN/Inf por vértice.
+# Solo se permite en la variante FAST de un asset verificado finito offline
+# (STATIC_FAST_PATH|ASSET_VERIFIED) y nunca en la variante fallback. No cambia
+# el esquema binario del registro (MregFlags no incorpora ningún bit nuevo).
+VARIANT_FLAG_NAN_FREE_FAST = 1 << 6
+# Bits 0..6 definidos; 7..31 reservados y rechazados al parsear meta.bin.
+VARIANT_FLAGS_KNOWN = (1 << 7) - 1  # 0x7F
 
 BUNDLE_ARTIFACT_NAMES = (
     "fast_cs.dxil",
@@ -1469,6 +1476,40 @@ def _unpack_variant(data: bytes, offset: int) -> MetaVariant:
     )
 
 
+def validate_variant_flags(name: str, variant: MetaVariant, is_fast: bool) -> None:
+    """Valida VariantMeta.flags replicando la política C++ ValidateVariantBasic.
+
+    * Bits 0..6 definidos (VARIANT_FLAGS_KNOWN); 7..31 reservados => rechazo.
+    * NAN_FREE_FAST solo en FAST, nunca junto a NAN_SANITIZED y exige
+      AVAILABLE|INDEX_ONLY.
+    * flags == 0 (variante no disponible) y el resto de combinaciones válidas
+      existentes se aceptan sin cambios.
+    """
+    flags = variant.flags
+    if (flags & ~VARIANT_FLAGS_KNOWN) != 0:
+        raise BundleError(
+            f"meta.{name}.flags 0x{flags:x}: bits desconocidos/reservados "
+            f"(máscara conocida 0x{VARIANT_FLAGS_KNOWN:x})"
+        )
+    if not (flags & VARIANT_FLAG_NAN_FREE_FAST):
+        return
+    if not is_fast:
+        raise BundleError(
+            f"meta.{name}.flags: NAN_FREE_FAST no está permitido en la "
+            "variante fallback"
+        )
+    if flags & VARIANT_FLAG_NAN_SANITIZED:
+        raise BundleError(
+            f"meta.{name}.flags: NAN_FREE_FAST entra en conflicto con "
+            "NAN_SANITIZED"
+        )
+    need = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_INDEX_ONLY
+    if (flags & need) != need:
+        raise BundleError(
+            f"meta.{name}.flags: NAN_FREE_FAST requiere AVAILABLE|INDEX_ONLY"
+        )
+
+
 def parse_meta_file(data: bytes) -> MetaFile:
     """Parsea y valida estructuralmente un meta.bin (208 B LE)."""
     if len(data) != META_HEADER_SIZE:
@@ -1510,6 +1551,8 @@ def parse_meta_file(data: bytes) -> MetaFile:
         raise BundleError("meta.bin: reserved != 0")
     if meta.fast.reserved != (0, 0) or meta.fallback.reserved != (0, 0):
         raise BundleError("meta.bin: VariantMeta.reserved != 0")
+    validate_variant_flags("fast", meta.fast, True)
+    validate_variant_flags("fallback", meta.fallback, False)
     return meta
 
 

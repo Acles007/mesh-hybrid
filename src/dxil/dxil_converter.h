@@ -28,6 +28,12 @@ inline constexpr uint32_t kVariantFlagNanSanitized = 1u << 2;
 inline constexpr uint32_t kVariantFlagNeedsLower16 = 1u << 3;
 inline constexpr uint32_t kVariantFlagAmplification = 1u << 4;
 inline constexpr uint32_t kVariantFlagRejected     = 1u << 5;
+// Hito 5A Fase 2: variante FAST compilada SIN clamping NaN/Inf por vertice.
+// Solo permitida en FAST cuando el asset esta verificado finito offline
+// (registry STATIC_FAST_PATH|ASSET_VERIFIED) y MESH_HYBRID_STRICT_NAN no este
+// definido como flag activo (misma semantica que EnvFlag: no vacio y != "0").
+// Bits 0..6 definidos; 7..31 reservados.
+inline constexpr uint32_t kVariantFlagNanFreeFast  = 1u << 6;
 
 // HRESULTs compartidos por las rutas de rechazo del contrato §3.6.
 inline constexpr std::int32_t kHrFail = static_cast<std::int32_t>(0x80004005L);        // E_FAIL
@@ -161,6 +167,12 @@ struct ConvertRequest {
     bool needs_lower16 = true;
     bool allow_fast = true;
     bool force_fallback = false;
+    // Solo el caller que ha resuelto una entrada de registro
+    // STATIC_FAST_PATH|ASSET_VERIFIED (sin deformacion/fallback obligatorio)
+    // debe ponerlo a true. Aun asi el conversor aplica ademas el override de
+    // entorno MESH_HYBRID_STRICT_NAN (definido, no vacio y != "0"; EnvFlag)
+    // que fuerza saneamiento siempre.
+    bool trust_asset_finite = false;
     uint32_t flags_hint = 0;
     std::wstring cache_root;
     std::wstring failed_dir;
@@ -197,5 +209,15 @@ uint32_t ConvertDumpDirectory(const std::wstring& log_dir,
                               const std::wstring& cache_root,
                               const std::wstring& registry_path,
                               uint32_t* out_failed = nullptr);
+
+// Helpers puros de test (Hito 5A Fase 2): exponen sin cambios la misma
+// validacion/logica interna usada por LoadBundle/ConvertMeshShader. No
+// modifican contrato ni layout de MetaFile.
+bool ValidateVariantMetaForTest(const VariantMeta& v, bool is_fast,
+                                std::string* err = nullptr);
+bool CacheMetaMatchesRequestForTest(const MetaFile& meta,
+                                    const ConvertRequest& req,
+                                    uint64_t eff_ms, uint64_t eff_ps,
+                                    uint64_t eff_as);
 
 }  // namespace mh::dxil

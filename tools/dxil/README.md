@@ -43,6 +43,11 @@ python tools\dxil\smoke.py --selftest %TEMP%\selftest.exe
 bundles de prueba en `cache*/` y fallos en `failed/` del directorio actual.
 Modos adicionales:
 
+- `selftest.exe flags`: test puro sin GPU/DXC de Hito 5A Fase 2:
+  validacion `NAN_FREE_FAST` en variantes FAST/FALLBACK (conflictos, bits
+  `AVAILABLE|INDEX_ONLY` exigidos, bit reservado `1<<7`) y compatibilidad de
+  cache NanFree vs sanitizado (`trust_asset_finite`, `force_fallback`).
+- `selftest.exe topo`: contrato de topologia sin DXC (registro vs metadata).
 - `selftest.exe trysingle <shader.cso>`: convierte un MS suelto (p.ej.
   `-enable-16bit-types` para probar `lower16` real).
 - `selftest.exe dump <log_dir> <cache_root> [registry.bin]`: ejecuta

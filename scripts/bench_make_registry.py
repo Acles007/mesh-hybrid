@@ -189,6 +189,8 @@ def main(argv: list[str] | None = None) -> int:
         "total_size": len(data),
         "fast_flags": f"0x{meta.fast.flags:x}",
         "fallback_flags": f"0x{meta.fallback.flags:x}",
+        "fast_nan_free": bool(meta.fast.flags & am.VARIANT_FLAG_NAN_FREE_FAST),
+        "fast_nan_sanitized": bool(meta.fast.flags & am.VARIANT_FLAG_NAN_SANITIZED),
         "shader_max_verts": got.geometry.shader_max_verts,
         "shader_max_prims": got.geometry.shader_max_prims,
         "numthreads": [

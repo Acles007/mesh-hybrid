@@ -12,6 +12,7 @@
 
 #include <d3d12.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -68,6 +69,19 @@ struct ClState {
     // (fail-safe si una CL con DispatchMesh grabado se resetea sin ejecutar).
     D3D12_RESOURCE_STATES emuScratchStateAfter = D3D12_RESOURCE_STATE_COMMON;
     bool emuScratchRecorded = false;
+    // Hito 5A: version monotona del estado de grabacion (PSO, root signature,
+    // root args, IB/VB, topologia y resets). Las caches por ClState del hot
+    // path de DispatchMesh se invalidan comparando esta version.
+    uint64_t stateVer = 0;
+    // Identidad unica del ClState (evita falsos aciertos por reutilizacion de
+    // direccion en caches thread-local que guardan solo punteros).
+    uint64_t id = NextId();
+    static uint64_t NextId() {
+        static std::atomic<uint64_t> n{0};
+        return n.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    void bump() { ++stateVer; }
 
     void fullReset(void* p) {
         pso = p;
@@ -77,6 +91,7 @@ struct ClState {
         vbs.clear();
         gfx.reset(nullptr);
         cmp.reset(nullptr);
+        bump();
         // emuUploadSlots/emuDevice se conservan tras Close para que el hook de
         // ExecuteCommandLists asigne el fence; Reset/ClearState los limpian via
         // emu::OnClReset() antes de llamar a este reset.

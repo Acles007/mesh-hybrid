@@ -38,6 +38,53 @@ function Invoke-Native {
     }
 }
 
+function Invoke-SampleProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$RunExe,
+        [Parameter(Mandatory = $true)][string]$WorkingDir,
+        [Parameter(Mandatory = $true)][string]$LogDir,
+        [int]$TimeoutSec = 8,
+        [string]$CacheDir = ''
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $RunExe
+    $psi.WorkingDirectory = $WorkingDir
+    $psi.UseShellExecute = $false
+    $psi.EnvironmentVariables['MESH_HYBRID_LOG_DIR'] = $LogDir
+    foreach ($k in @('MESH_HYBRID_CACHE_DIR', 'MESH_HYBRID_REGISTRY', 'MESH_HYBRID_NO_CRASH_HANDLER', 'MESH_HYBRID_CAPTURE')) {
+        if ($psi.EnvironmentVariables.ContainsKey($k)) { $psi.EnvironmentVariables.Remove($k) }
+    }
+    if ($CacheDir) { $psi.EnvironmentVariables['MESH_HYBRID_CACHE_DIR'] = $CacheDir }
+    # Hito 5A: captura opt-in; el sample/analisis offline necesitan pso/dispatch_mesh.
+    $psi.EnvironmentVariables['MESH_HYBRID_CAPTURE'] = '1'
+    $sampleProc = [System.Diagnostics.Process]::Start($psi)
+    if (-not $sampleProc) { throw "no se pudo lanzar $RunExe" }
+    $samplePid = $sampleProc.Id
+    $timeoutMs = [Math]::Max(1, $TimeoutSec) * 1000
+    $exited = $sampleProc.WaitForExit($timeoutMs)
+    $closedByScript = $false
+    $killedByScript = $false
+    if (-not $exited) {
+        $closedByScript = $true
+        try { [void]$sampleProc.CloseMainWindow() } catch { }
+        $exited = $sampleProc.WaitForExit(5000)
+        if (-not $exited) {
+            $killedByScript = $true
+            try { $sampleProc.Kill() } catch { }
+            [void]$sampleProc.WaitForExit(5000)
+        }
+    }
+    $sampleExit = $null
+    if ($sampleProc.HasExited) { $sampleExit = $sampleProc.ExitCode }
+    try { $sampleProc.Dispose() } catch { }
+    return [pscustomobject]@{
+        Pid = $samplePid
+        ExitCode = $sampleExit
+        ClosedByScript = $closedByScript
+        KilledByScript = $killedByScript
+    }
+}
+
 function Find-DxcBin {
     $cands = New-Object System.Collections.Generic.List[string]
     $cands.Add((Join-Path $RepoRoot 'third_party\dxc\bin\x64'))
@@ -366,6 +413,62 @@ try {
     $cacheRootAbs = Join-Path $RepoRoot $cacheRootRel
     if (-not (Test-Path $cacheRootAbs)) { throw "no existe cache root $cacheRootAbs" }
 
+    # ------------------------------------------------------------------
+    # 5b) Hito 5A NanFree 2-pass: prewarm con registro 1 (bundle sanitizado)
+    #     reconvierte atomicamente a NanFreeFast; despues se regenera el
+    #     registro desde la cache y el sample final usa from_cache=1 nan_free=1.
+    # ------------------------------------------------------------------
+    Write-Host "[5b/6] prewarm NanFree con proxy (registro 1 -> reconversion)..."
+    $prewarmRun = Join-Path $warmSample 'prewarm_run'
+    if (Test-Path $prewarmRun) { Remove-Item $prewarmRun -Recurse -Force }
+    $prewarmAssets = Join-Path $prewarmRun 'Assets'
+    $prewarmD3D12 = Join-Path $prewarmRun 'D3D12'
+    $prewarmLogs = Join-Path $prewarmRun 'logs'
+    $prewarmCwd = Join-Path $prewarmRun 'run'
+    foreach ($d in @($prewarmRun, $prewarmAssets, $prewarmD3D12, $prewarmLogs, $prewarmCwd)) {
+        New-Item -ItemType Directory -Force -Path $d | Out-Null
+    }
+    $prewarmExe = Join-Path $prewarmRun 'D3D12MeshletRender.exe'
+    Copy-Item $sampleExe $prewarmExe -Force
+    Copy-Item $msCso (Join-Path $prewarmRun 'MeshletMS.cso') -Force
+    Copy-Item $psCso (Join-Path $prewarmRun 'MeshletPS.cso') -Force
+    Copy-Item $sampleCoreDll (Join-Path $prewarmD3D12 'D3D12Core.dll') -Force
+    Copy-Item (Join-Path $assetsCopy '*') $prewarmAssets -Recurse -Force
+    Copy-Item $proxy (Join-Path $prewarmRun 'd3d12.dll') -Force
+    Copy-Item (Join-Path $dxcBin 'dxcompiler.dll') (Join-Path $prewarmRun 'dxcompiler.dll') -Force
+    Copy-Item (Join-Path $dxcBin 'dxil.dll') (Join-Path $prewarmRun 'dxil.dll') -Force
+    Copy-Item $registry (Join-Path $prewarmLogs 'mesh_registry.bin') -Force
+    $prewarmProc = Invoke-SampleProcess -RunExe $prewarmExe -WorkingDir $prewarmCwd -LogDir $prewarmLogs `
+        -TimeoutSec $SampleTimeoutSec -CacheDir $cacheRootAbs
+    Write-Host ("[5b/6] prewarm exe={0} pid={1} exit={2} closedByScript={3} killed={4}" -f `
+        $prewarmExe, $prewarmProc.Pid, $prewarmProc.ExitCode, $prewarmProc.ClosedByScript, $prewarmProc.KilledByScript)
+
+    $prewarmCapture = Join-Path $prewarmLogs 'capture.jsonl'
+    if (-not (Test-Path $prewarmCapture)) { throw "prewarm NanFree no genero $prewarmCapture" }
+    $prewarmConvertMsgs = New-Object System.Collections.Generic.List[string]
+    foreach ($ln in @(Get-Content -Path $prewarmCapture)) {
+        if (-not $ln -or $ln.Trim().Length -eq 0) { continue }
+        try { $ev = $ln | ConvertFrom-Json } catch { continue }
+        if ($ev.type -eq 'log' -and $ev.msg -match 'ConvertMeshShader') {
+            $prewarmConvertMsgs.Add([string]$ev.msg)
+        }
+    }
+    if ($prewarmConvertMsgs.Count -lt 1) { throw 'prewarm NanFree no registro ConvertMeshShader' }
+    $prewarmConv = $prewarmConvertMsgs[0]
+    if ($prewarmConv -notmatch 'ok=1') { throw ("prewarm NanFree: ConvertMeshShader no ok=1: {0}" -f $prewarmConv) }
+    if ($prewarmConv -notmatch 'nan_free=1') { throw ("prewarm NanFree no reconvirtio a NanFreeFast (nan_free=0): {0}" -f $prewarmConv) }
+    if ($prewarmConv -notmatch 'from_cache=0') { throw ("prewarm NanFree no reconvirtio el bundle cacheado sanitizado (from_cache=1): {0}" -f $prewarmConv) }
+
+    Write-Host "  analyze_meshes.py --cache-root $cacheRootRel (registro NanFree)..."
+    Invoke-Native -FilePath 'python' -Arguments @($analyzePy, '--assets-root', $assetsCopy, '--logs',
+        $capturePath, '--cache-root', $cacheRootRel, '--out-dir', $regDir)
+    $meshReportPath = Join-Path $regDir 'mesh_report.json'
+    if (-not (Test-Path $meshReportPath)) { throw "no existe $meshReportPath tras regenerar registro NanFree" }
+    $meshRep = Get-Content -Raw -Path $meshReportPath | ConvertFrom-Json
+    $expectFastVariant = ([int]$meshRep.summary.fast_path_entries -ge 1)
+    if (-not $expectFastVariant) { throw 'el registro NanFree regenerado no tiene entradas STATIC_FAST_PATH' }
+    if (-not (Test-Path $registry)) { throw "no se regenero $registry (NanFree)" }
+
     Write-Host "[6/6] Ejecutando sample real con proxy en build/warm_sample/sample_run ..."
     $sampleRun = Join-Path $warmSample 'sample_run'
     if (Test-Path $sampleRun) { Remove-Item $sampleRun -Recurse -Force }
@@ -389,34 +492,12 @@ try {
     Copy-Item $registry (Join-Path $sampleRunLogs 'mesh_registry.bin') -Force
     Copy-Item $cacheRootAbs (Join-Path $sampleRunCache 'translated') -Recurse -Force
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $runExe
-    $psi.WorkingDirectory = $sampleRunCwd
-    $psi.UseShellExecute = $false
-    $psi.EnvironmentVariables['MESH_HYBRID_LOG_DIR'] = $sampleRunLogs
-    foreach ($k in @('MESH_HYBRID_CACHE_DIR', 'MESH_HYBRID_REGISTRY', 'MESH_HYBRID_NO_CRASH_HANDLER')) {
-        if ($psi.EnvironmentVariables.ContainsKey($k)) { $psi.EnvironmentVariables.Remove($k) }
-    }
-    $sampleProc = [System.Diagnostics.Process]::Start($psi)
-    if (-not $sampleProc) { throw "no se pudo lanzar $runExe" }
-    $samplePid = $sampleProc.Id
-    $timeoutMs = [Math]::Max(1, $SampleTimeoutSec) * 1000
-    $exited = $sampleProc.WaitForExit($timeoutMs)
-    $closedByScript = $false
-    $killedByScript = $false
-    if (-not $exited) {
-        $closedByScript = $true
-        try { [void]$sampleProc.CloseMainWindow() } catch { }
-        $exited = $sampleProc.WaitForExit(5000)
-        if (-not $exited) {
-            $killedByScript = $true
-            try { $sampleProc.Kill() } catch { }
-            [void]$sampleProc.WaitForExit(5000)
-        }
-    }
-    $sampleExit = $null
-    if ($sampleProc.HasExited) { $sampleExit = $sampleProc.ExitCode }
-    try { $sampleProc.Dispose() } catch { }
+    $sampleProc = Invoke-SampleProcess -RunExe $runExe -WorkingDir $sampleRunCwd -LogDir $sampleRunLogs `
+        -TimeoutSec $SampleTimeoutSec
+    $samplePid = $sampleProc.Pid
+    $sampleExit = $sampleProc.ExitCode
+    $closedByScript = $sampleProc.ClosedByScript
+    $killedByScript = $sampleProc.KilledByScript
 
     $captureFile = Join-Path $sampleRunLogs 'capture.jsonl'
     $attachCount = 0
@@ -428,6 +509,10 @@ try {
     $emulatedDispatches = 0
     $skippedDispatches = 0
     $legacyDispatches = 0
+    $convertCount = 0
+    $convertFromCacheNanFree = 0
+    $variantFastCount = 0
+    $variantFallbackCount = 0
     if (Test-Path $captureFile) {
         foreach ($ln in @(Get-Content -Path $captureFile)) {
             if (-not $ln -or $ln.Trim().Length -eq 0) { continue }
@@ -438,8 +523,7 @@ try {
                 'pso' { ++$psoCount }
                 'dispatch_mesh' {
                     ++$dispatchCount
-                    # El proxy emite emulated=true|false en dispatch_mesh. Capturas
-                    # antiguas sin el campo no rompen: se toleran sin contarlas.
+                    # El proxy emite emulated=true|false en dispatch_mesh.
                     if ($ev.PSObject.Properties.Name -contains 'emulated') {
                         if ($ev.emulated -eq $true) { ++$emulatedDispatches }
                         else { ++$skippedDispatches }
@@ -447,7 +531,15 @@ try {
                         ++$legacyDispatches
                     }
                 }
-                'log' { if ($ev.level -eq 'error' -or $ev.level -eq 'warn') { ++$logErrorCount } }
+                'log' {
+                    if ($ev.level -eq 'error' -or $ev.level -eq 'warn') { ++$logErrorCount }
+                    if ($ev.msg -match 'ConvertMeshShader') {
+                        ++$convertCount
+                        if ($ev.msg -match 'from_cache=1' -and $ev.msg -match 'nan_free=1') { ++$convertFromCacheNanFree }
+                    }
+                    if ($ev.msg -match 'DispatchMesh emulado variant=FAST') { ++$variantFastCount }
+                    elseif ($ev.msg -match 'DispatchMesh emulado variant=FALLBACK') { ++$variantFallbackCount }
+                }
             }
         }
     }
@@ -490,15 +582,35 @@ try {
         }
         throw "el sample termino con exit code $sampleExit"
     }
+    if ($failJsons.Count -gt 0) {
+        Write-Host ("ERROR: sample final genero {0} fichero(s) en {1}:" -f $failJsons.Count, $failedDirRun)
+        foreach ($f in $failJsons) {
+            Write-Host ("  failed json: {0}" -f $f.FullName)
+            try { Get-Content -Raw -Path $f.FullName | Write-Host } catch { }
+        }
+        throw "el sample con proxy ha dejado ficheros en logs/failed ($failedDirRun)"
+    }
     if ($attachCount -lt 1) { throw "capture.jsonl sin evento proxy_attach" }
     if ($sessionCount -lt 1) { throw "capture.jsonl sin evento session_start" }
     if ($psoCount -lt 1) { throw "capture.jsonl sin eventos pso del sample" }
     if ($dispatchCount -lt 1) {
         Write-Warning "capture.jsonl sin dispatch_mesh (solo pso/emulacion; el frame no llego a DispatchMesh)"
     }
-    if ($dispatchCount -gt 0 -and $emulatedDispatches -le 0 -and $legacyDispatches -eq 0) {
+    if ($dispatchCount -lt 1 -or $emulatedDispatches -le 0) {
         throw ("capture.jsonl con {0} dispatch_mesh pero 0 emulados (skipped={1}): regresion, todos los DispatchMesh se saltaron" -f `
             $dispatchCount, $skippedDispatches)
+    }
+    if ($skippedDispatches -gt 0) {
+        throw ("capture.jsonl con {0} dispatch_mesh saltados (emulated={1}, skipped={2}): regresion de emulacion" -f `
+            $dispatchCount, $emulatedDispatches, $skippedDispatches)
+    }
+    if ($convertCount -lt 1 -or $convertFromCacheNanFree -ne $convertCount) {
+        throw ("sample final: ConvertMeshShader no fue from_cache=1 nan_free=1 (eventos={0}, ok={1})" -f `
+            $convertCount, $convertFromCacheNanFree)
+    }
+    if ($expectFastVariant) {
+        if ($variantFastCount -lt 1) { throw "sample final no registro DispatchMesh emulado variant=FAST" }
+        if ($variantFallbackCount -ne 0) { throw "sample final registro DispatchMesh emulado variant=FALLBACK inesperado" }
     }
     Write-Host ("[6/6] SAMPLE OK: exe={0} pid={1} exit={2} pso={3} dispatch_mesh={4}" -f `
         $runExe, $samplePid, $sampleExit, $psoCount, $dispatchCount)

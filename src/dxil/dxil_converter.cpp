@@ -176,6 +176,16 @@ void RemoveAllQuiet(const std::wstring& dir) {
     std::error_code ec;
     std::filesystem::remove_all(std::filesystem::path(dir), ec);
 }
+// MESH_HYBRID_STRICT_NAN=1 (o cualquier valor definido, no vacio y distinto
+// de "0", misma semantica que EnvFlag/MESH_HYBRID_DUMP) fuerza SIEMPRE el
+// saneamiento NaN/Inf, ignorando trust_asset_finite.
+bool StrictNanEnv() { return EnvFlag(L"MESH_HYBRID_STRICT_NAN"); }
+// Solo la variante FAST puede omitir el clamping NaN/Inf, y unicamente si el
+// caller verifico el asset finito offline y no se fuerza FALLBACK ni strict.
+bool AllowNanFreeFast(const ConvertRequest& req) {
+    return req.trust_asset_finite && req.allow_fast && !req.force_fallback && !StrictNanEnv();
+}
+
 bool ReadFileAll(const std::wstring& path, std::vector<uint8_t>* out, std::string* err) {
     if (out) out->clear();
     try {
@@ -356,9 +366,22 @@ bool CacheMetaMatchesRequest(const MetaFile& meta, const ConvertRequest& req, ui
     if (req.root_sig_hash != 0 && meta.root_sig_hash != req.root_sig_hash) return false;
     if (meta.dxil_as_hash != eff_as) return false;
     const bool wantsFast = req.allow_fast && !req.force_fallback;
+    const bool wantNanFree = AllowNanFreeFast(req);
+    const bool cachedNanFree = (meta.fast.flags & kVariantFlagNanFreeFast) != 0u;
     if (wantsFast) {
         constexpr uint32_t need = kVariantFlagAvailable | kVariantFlagIndexOnly;
         if ((meta.fast.flags & need) != need) return false;
+        // Hito 5A Fase 2: el bundle cacheado solo es reutilizable si su
+        // politica NaN coincide con la peticion actual. Un bundle sanitizado
+        // no sirve para FAST verificado (se reconvierte a NanFreeFast) y un
+        // bundle NanFreeFast nunca se reutiliza sin asset verificado o con
+        // MESH_HYBRID_STRICT_NAN=1 (se reconvierte y reemplaza por sanitizado).
+        if (wantNanFree != cachedNanFree) return false;
+    } else if (cachedNanFree) {
+        // Sin FAST permitido (force_fallback / allow_fast=false) tampoco se
+        // acepta un bundle cacheado con la variante NanFreeFast: se fuerza la
+        // reconversion y el reemplazo atomico por un bundle saneado.
+        return false;
     }
     return true;
 }
@@ -391,9 +414,29 @@ bool ValidateVariantBasic(const VariantMeta& v, bool isFast, std::string* err) {
         if (err) *err = "variant reserved field non-zero";
         return false;
     }
-    if ((v.flags & ~0x3Fu) != 0u) {
+    // Hito 5A Fase 2: bits 0..6 definidos (kVariantFlagNanFreeFast = bit 6);
+    // 7..31 reservados y rechazados.
+    constexpr uint32_t kKnownVariantFlags = 0x7Fu;
+    if ((v.flags & ~kKnownVariantFlags) != 0u) {
         if (err) *err = "variant flags have unknown bits";
         return false;
+    }
+    const bool nanFree = (v.flags & kVariantFlagNanFreeFast) != 0u;
+    const bool nanSanitized = (v.flags & kVariantFlagNanSanitized) != 0u;
+    if (nanFree) {
+        if (!isFast) {
+            if (err) *err = "NAN_FREE_FAST flag invalid on fallback variant";
+            return false;
+        }
+        if (nanSanitized) {
+            if (err) *err = "NAN_FREE_FAST conflicts with NAN_SANITIZED";
+            return false;
+        }
+        constexpr uint32_t needFast = kVariantFlagAvailable | kVariantFlagIndexOnly;
+        if ((v.flags & needFast) != needFast) {
+            if (err) *err = "NAN_FREE_FAST requires AVAILABLE|INDEX_ONLY";
+            return false;
+        }
     }
     const bool avail = (v.flags & kVariantFlagAvailable) != 0u;
     if (isFast) {
@@ -908,6 +951,10 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
         std::vector<uint8_t> fast_cs, fast_vs;
         bool fastOk = false;
         std::string fastWhy;
+        // Hito 5A Fase 2: FAST verificado (asset finito offline, sin strict)
+        // omite el clamping NaN/Inf por vertice; en cualquier otro caso se
+        // mantiene el saneamiento. FALLBACK se sanea SIEMPRE.
+        const bool allowNanFree = AllowNanFreeFast(req);
         if (!req.allow_fast) {
             fastWhy = "allow_fast=false";
         } else if (req.force_fallback) {
@@ -933,7 +980,7 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
                         if (ir::CountsCanExceedPrims(ms_ll, bound, maxPrims)) {
                             fastWhy = "SetMeshOutputCounts can exceed bounded max_prims";
                         } else {
-                            auto vsres = ir::ConvertMsToVs(ms_ll);
+                            auto vsres = ir::ConvertMsToVs(ms_ll, !allowNanFree);
                             std::vector<uint8_t> vsBlob;
                             std::string aerr;
                             bool vsOk = true;
@@ -961,7 +1008,7 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
                             }
                             if (vsOk) {
                                 // VS OK: generar CS index-only acotado.
-                                auto csres = ir::ConvertMs(ms_ll, psiPtr, true, bound);
+                                auto csres = ir::ConvertMs(ms_ll, psiPtr, true, bound, !allowNanFree);
                                 std::vector<uint8_t> csBlob;
                                 std::string cerr;
                                 int32_t chr = dxc::Assemble(csres.ll, &csBlob, &cerr);
@@ -983,9 +1030,12 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
                                     fastMeta.numthreads_y = static_cast<uint16_t>(msInfo.nty);
                                     fastMeta.numthreads_z = static_cast<uint16_t>(msInfo.ntz);
                                     fastMeta.index_size = 4;
-                                    fastMeta.flags = kVariantFlagAvailable | kVariantFlagIndexOnly |
-                                                     commonFlags |
-                                                     (vsres.nan_sanitized ? kVariantFlagNanSanitized : 0u);
+                                    fastMeta.flags = kVariantFlagAvailable | kVariantFlagIndexOnly | commonFlags;
+                                    if (allowNanFree) {
+                                        fastMeta.flags |= kVariantFlagNanFreeFast;
+                                    } else if (vsres.nan_sanitized) {
+                                        fastMeta.flags |= kVariantFlagNanSanitized;
+                                    }
                                     fastMeta.cs_size = static_cast<uint32_t>(fast_cs.size());
                                     fastMeta.vs_size = static_cast<uint32_t>(fast_vs.size());
                                     fastMeta.cs_crc32 = Crc32Ieee(fast_cs.data(), fast_cs.size());
@@ -1010,7 +1060,8 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
         VariantMeta fbMeta{};
         std::vector<uint8_t> fb_cs, fb_vs;
         try {
-            auto csres = ir::ConvertMs(ms_ll, psiPtr, false, 0);
+            // FALLBACK siempre con saneamiento NaN/Inf (sanitize_nan=true implicito).
+            auto csres = ir::ConvertMs(ms_ll, psiPtr, false, 0, true);
             std::string cerr;
             int32_t chr = dxc::Assemble(csres.ll, &fb_cs, &cerr);
             if (chr != 0)
@@ -1372,6 +1423,18 @@ uint32_t ConvertDumpDirectory(const std::wstring& log_dir, const std::wstring& c
     }
     if (out_failed) *out_failed = failCount;
     return okCount;
+}
+
+bool ValidateVariantMetaForTest(const VariantMeta& v, bool is_fast,
+                                std::string* err) {
+    return ValidateVariantBasic(v, is_fast, err);
+}
+
+bool CacheMetaMatchesRequestForTest(const MetaFile& meta,
+                                    const ConvertRequest& req,
+                                    uint64_t eff_ms, uint64_t eff_ps,
+                                    uint64_t eff_as) {
+    return CacheMetaMatchesRequest(meta, req, eff_ms, eff_ps, eff_as);
 }
 
 }  // namespace mh::dxil

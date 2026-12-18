@@ -283,6 +283,8 @@ function Get-CaptureSummary {
         skipped_dispatches = 0
         pso_events = 0
         pso_failed_events = 0
+        proxy_attach_events = 0
+        session_start_events = 0
         registry_loaded = $false
         registry_missing = $false
         variant_fast_count = 0
@@ -328,6 +330,10 @@ function Get-CaptureSummary {
             $res.pso_events++
         } elseif ($t -eq 'pso_failed') {
             $res.pso_failed_events++
+        } elseif ($t -eq 'proxy_attach') {
+            $res.proxy_attach_events++
+        } elseif ($t -eq 'session_start') {
+            $res.session_start_events++
         }
     }
     $res.variant_group_ids = @($groupIds | Select-Object -Unique)
@@ -560,6 +566,9 @@ $baseEnv = @{
     MESH_HYBRID_LOG_DIR = $null
     MESH_HYBRID_CACHE_DIR = $null
     MESH_HYBRID_REGISTRY = $null
+    MESH_HYBRID_CAPTURE = $null
+    MESH_HYBRID_DUMP = $null
+    MESH_HYBRID_STRICT_NAN = $null
 }
 
 function Merge-Env {
@@ -639,7 +648,7 @@ $mhFbDll = Join-Path $mhFbRun 'd3d12.dll'
 $mhFbCache = Join-Path $mhFbRun 'cache\translated'
 $mhFbGenLog = Join-Path $mhFbRun 'logs\warmup'
 New-Item -ItemType Directory -Force -Path $mhFbGenLog | Out-Null
-$mhFbGenEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $mhFbCache; MESH_HYBRID_LOG_DIR = $mhFbGenLog; MESH_HYBRID_REGISTRY = $null }
+$mhFbGenEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $mhFbCache; MESH_HYBRID_LOG_DIR = $mhFbGenLog; MESH_HYBRID_REGISTRY = $null; MESH_HYBRID_CAPTURE = '1' }
 $mhFbWarm = Invoke-HarnessRun -RunDir $mhFbRun -DllPath $mhFbDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $mhFbRun 'warmup.rgba') -EnvVars $mhFbGenEnv -StdoutLog (Join-Path $LogsDir 'mh_fallback_warmup.log') -Name 'mh_fallback warmup'
 $mhFbWarmCap = Get-CaptureSummary -Path (Join-Path $mhFbGenLog 'capture.jsonl')
 Assert-True ($mhFbWarmCap.exists) 'mesh-hybrid fallback: no se creo capture.jsonl de warmup'
@@ -667,8 +676,8 @@ $configStates['mh_fallback'] = [pscustomobject]@{
     Reps = New-Object System.Collections.ArrayList
 }
 
-# --- mesh-hybrid FAST (2-pass: generate bundle -> registry -> verify FAST) ---
-Write-Host "      [mh_fast] generacion bundle + mesh_registry.bin FAST ..."
+# --- mesh-hybrid FAST (generate bundle -> registry -> prewarm NanFree -> registry2 -> verify FAST) ---
+Write-Host "      [mh_fast] generacion bundle + mesh_registry.bin FAST (NanFree) ..."
 $mhFastRun = New-RunDirectory -Name 'mh_fast' -D3D12Core $agilityCore -Harness $HarnessExe
 foreach ($f in @(@($mhDll, 'd3d12.dll'), @((Join-Path $mhOutDir 'dxcompiler.dll'), 'dxcompiler.dll'), @((Join-Path $mhOutDir 'dxil.dll'), 'dxil.dll'))) {
     Copy-Item $f[0] (Join-Path $mhFastRun $f[1]) -Force
@@ -677,7 +686,7 @@ $mhFastDll = Join-Path $mhFastRun 'd3d12.dll'
 $mhFastCache = Join-Path $mhFastRun 'cache\translated'
 $mhFastGenLog = Join-Path $mhFastRun 'logs\gen_bundle'
 New-Item -ItemType Directory -Force -Path $mhFastGenLog | Out-Null
-$mhFastGenEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $mhFastCache; MESH_HYBRID_LOG_DIR = $mhFastGenLog; MESH_HYBRID_REGISTRY = $null }
+$mhFastGenEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $mhFastCache; MESH_HYBRID_LOG_DIR = $mhFastGenLog; MESH_HYBRID_REGISTRY = $null; MESH_HYBRID_CAPTURE = '1' }
 $mhFastGen = Invoke-HarnessRun -RunDir $mhFastRun -DllPath $mhFastDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $mhFastRun 'gen.rgba') -EnvVars $mhFastGenEnv -StdoutLog (Join-Path $LogsDir 'mh_fast_gen.log') -Name 'mh_fast gen bundle'
 $mhFastGenCap = Get-CaptureSummary -Path (Join-Path $mhFastGenLog 'capture.jsonl')
 Assert-True ($mhFastGenCap.exists) 'mesh-hybrid fast: no se creo capture.jsonl de generacion'
@@ -693,9 +702,41 @@ Assert-True ([string]$regJson.effective_decision -eq 'STATIC_FAST_PATH') 'regist
 Assert-True (Test-Path $mhFastRegistry) "no se genero $mhFastRegistry"
 Copy-Item $mhFastRegistry (Join-Path $LogsDir 'mesh_registry.bin') -Force
 
+# Pre-warmup con el registro antiguo (bundle cacheado sanitizado): debe forzar
+# la reconversion atomica a NanFreeFast. El antiguo artifact_crc32 puede generar
+# un fallo de validacion FAST en logs\prewarm_nanfree\failed (no es fatal).
+$mhFastPrewarmLog = Join-Path $mhFastRun 'logs\prewarm_nanfree'
+New-Item -ItemType Directory -Force -Path $mhFastPrewarmLog | Out-Null
+$mhFastPrewarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $mhFastCache; MESH_HYBRID_LOG_DIR = $mhFastPrewarmLog; MESH_HYBRID_REGISTRY = $mhFastRegistry; MESH_HYBRID_CAPTURE = '1' }
+$mhFastPrewarm = Invoke-HarnessRun -RunDir $mhFastRun -DllPath $mhFastDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $mhFastRun 'prewarm.rgba') -EnvVars $mhFastPrewarmEnv -StdoutLog (Join-Path $LogsDir 'mh_fast_prewarm.log') -Name 'mh_fast prewarm nanfree'
+$mhFastPrewarmCap = Get-CaptureSummary -Path (Join-Path $mhFastPrewarmLog 'capture.jsonl')
+Assert-True ($mhFastPrewarmCap.exists) 'mesh-hybrid fast prewarm: no se creo capture.jsonl'
+Assert-True ($mhFastPrewarmCap.convert_events.Count -ge 1) 'mesh-hybrid fast prewarm: no se registro ConvertMeshShader'
+Assert-True ($mhFastPrewarmCap.convert_events[0] -match 'ok=1') 'mesh-hybrid fast prewarm: ConvertMeshShader no ok=1'
+Assert-True ($mhFastPrewarmCap.convert_events[0] -match 'nan_free=1') 'mesh-hybrid fast prewarm: la reconversion no genero NanFreeFast (nan_free=0)'
+Assert-True ($mhFastPrewarmCap.convert_events[0] -match 'allow_fast=1') 'mesh-hybrid fast prewarm: conversion no tuvo allow_fast=1'
+Assert-True ($mhFastPrewarmCap.convert_events[0] -match 'force_fallback=0') 'mesh-hybrid fast prewarm: conversion no pidio FAST (force_fallback=1)'
+Assert-True ($mhFastPrewarmCap.convert_events[0] -match 'from_cache=0') 'mesh-hybrid fast prewarm: no se reconvirtio el bundle cacheado sanitizado (from_cache=1)'
+Assert-True ($mhFastPrewarmCap.error_events -eq 0) 'mesh-hybrid fast prewarm: registro error_events'
+
+# Segundo registro: ya apunta al bundle NanFreeFast (fast_flags bit 0x40).
+$mk2Res = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --cache-root "{1}" --out "{2}" --mesh-group-id 1337' -f $ScriptMakeRegistry, $mhFastCache, $mhFastRegistry) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'mh_fast_make_registry2.log') -Name 'bench_make_registry nanfree' -TimeoutMs 120000
+$regJson2 = Get-JsonFromLine -Text $mk2Res.StdOut -What 'bench_make_registry nanfree'
+Assert-True ([string]$regJson2.effective_decision -eq 'STATIC_FAST_PATH') 'registry NanFree no quedo STATIC_FAST_PATH'
+Assert-True (Test-Path $mhFastRegistry) "no se genero $mhFastRegistry (nanfree)"
+$ffRaw = [string]$regJson2.fast_flags
+$ffHex = $ffRaw -replace '^0[xX]', ''
+Assert-True ($ffHex -match '^[0-9a-fA-F]+$') "mesh-hybrid fast: fast_flags hex invalido: $ffRaw"
+$ffVal = [Convert]::ToUInt32($ffHex, 16)
+Assert-True (($ffVal -band 0x40) -ne 0) "mesh-hybrid fast: fast_flags no tiene bit NanFreeFast 0x40 ($ffRaw)"
+if ($regJson2.PSObject.Properties.Name -contains 'fast_nan_free') {
+    Assert-True ([bool]$regJson2.fast_nan_free) "mesh-hybrid fast: fast_nan_free no es true ($($regJson2.fast_nan_free))"
+}
+Copy-Item $mhFastRegistry (Join-Path $LogsDir 'mesh_registry.bin') -Force
+
 $mhFastWarmLog = Join-Path $mhFastRun 'logs\warmup_fast'
 New-Item -ItemType Directory -Force -Path $mhFastWarmLog | Out-Null
-$mhFastWarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $mhFastCache; MESH_HYBRID_LOG_DIR = $mhFastWarmLog; MESH_HYBRID_REGISTRY = $mhFastRegistry }
+$mhFastWarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $mhFastCache; MESH_HYBRID_LOG_DIR = $mhFastWarmLog; MESH_HYBRID_REGISTRY = $mhFastRegistry; MESH_HYBRID_CAPTURE = '1' }
 $mhFastWarm = Invoke-HarnessRun -RunDir $mhFastRun -DllPath $mhFastDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $mhFastRun 'warmup.rgba') -EnvVars $mhFastWarmEnv -StdoutLog (Join-Path $LogsDir 'mh_fast_warmup.log') -Name 'mh_fast warmup'
 $mhFastWarmCap = Get-CaptureSummary -Path (Join-Path $mhFastWarmLog 'capture.jsonl')
 Assert-True ($mhFastWarmCap.exists) 'mesh-hybrid fast: no se creo capture.jsonl de warmup'
@@ -704,6 +745,14 @@ Assert-True ($mhFastWarmCap.variant_fallback_count -eq 0) 'mesh-hybrid fast warm
 Assert-True ($mhFastWarmCap.registry_loaded) 'mesh-hybrid fast warmup no cargo el registro'
 Assert-True ($mhFastWarmCap.pso_failed_events -eq 0) 'mesh-hybrid fast warmup registro pso_failed'
 Assert-True ($mhFastWarmCap.emulated_dispatches -ge 1) 'mesh-hybrid fast warmup no registro DispatchMesh emulado'
+Assert-True ($mhFastWarmCap.convert_events.Count -ge 1) 'mesh-hybrid fast warmup no registro ConvertMeshShader'
+Assert-True ($mhFastWarmCap.convert_events[0] -match 'ok=1') 'mesh-hybrid fast warmup: ConvertMeshShader no ok=1'
+Assert-True ($mhFastWarmCap.convert_events[0] -match 'from_cache=1') 'mesh-hybrid fast warmup no reutilizo el bundle cacheado NanFree'
+Assert-True ($mhFastWarmCap.convert_events[0] -match 'allow_fast=1' -and $mhFastWarmCap.convert_events[0] -match 'force_fallback=0') 'mesh-hybrid fast warmup no pidio FAST en ConvertMeshShader'
+Assert-True ($mhFastWarmCap.convert_events[0] -match 'nan_free=1') 'mesh-hybrid fast warmup no uso bundle NanFreeFast (nan_free=0)'
+$mhFastWarmFailedDir = Join-Path $mhFastWarmLog 'failed'
+$mhFastWarmFailedFiles = @(Get-ChildItem $mhFastWarmFailedDir -File -ErrorAction SilentlyContinue)
+Assert-True ($mhFastWarmFailedFiles.Count -eq 0) ("mesh-hybrid fast warmup tiene ficheros en failed/: {0}" -f (($mhFastWarmFailedFiles | ForEach-Object { $_.Name }) -join ', '))
 $mhFastWarmCmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptReference, $refRgba, (Join-Path $mhFastRun 'warmup.rgba')) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'mh_fast_warmup_compare.log') -Name 'mh_fast warmup compare'
 $mhFastWarmCmp = Get-JsonFromLine -Text $mhFastWarmCmpRes.StdOut -What 'mh_fast warmup compare'
 Assert-True ([bool]$mhFastWarmCmp.pass) ("mesh-hybrid fast warmup no coincide con referencia: big={0} cov={1}/{2}" -f $mhFastWarmCmp.big_pixels_gt2, $mhFastWarmCmp.coverage_test, $mhFastWarmCmp.coverage_reference)
@@ -717,7 +766,8 @@ $configStates['mh_fast'] = [pscustomobject]@{
     Dll = $mhFastDll
     CacheRoot = $mhFastCache
     RegistryPath = $mhFastRegistry
-    RegistrySummary = $regJson
+    RegistrySummary = $regJson2
+    PrewarmCapture = $mhFastPrewarmCap
     WarmupCompare = $mhFastWarmCmp
     WarmupCapture = $mhFastWarmCap
     Reps = New-Object System.Collections.ArrayList
@@ -736,6 +786,8 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
         $outRgba = Join-Path $run ("rep{0}.rgba" -f $rep)
         $stdoutLog = Join-Path $LogsDir ("{0}_rep{1}.harness.log" -f $name, $rep)
         $envOver = @{}
+        $envOver['MESH_HYBRID_CAPTURE'] = $null
+        $envOver['MESH_HYBRID_DUMP'] = $null
         if ($st.Kind -eq 'meshhybrid') {
             $repLogDir = Join-Path $run ("logs\rep{0}" -f $rep)
             New-Item -ItemType Directory -Force -Path $repLogDir | Out-Null
@@ -784,39 +836,50 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
             $capPath = Join-Path $run ("logs\rep{0}\capture.jsonl" -f $rep)
             $cap = Get-CaptureSummary -Path $capPath
             Assert-True ($cap.exists) "mesh-hybrid $name rep$rep no genero $capPath"
+            Assert-True ($cap.proxy_attach_events -ge 1) "mesh-hybrid $name rep$rep capture.jsonl sin proxy_attach (ver $capPath)"
+            Assert-True ($cap.session_start_events -ge 1) "mesh-hybrid $name rep$rep capture.jsonl sin session_start (ver $capPath)"
             Assert-True ($cap.pso_failed_events -eq 0) "mesh-hybrid $name rep$rep registro pso_failed (ver $capPath)"
-            Assert-True ($cap.emulated_dispatches -ge 1) "mesh-hybrid $name rep$rep sin DispatchMesh emulado en capture.jsonl"
+            Assert-True ($cap.dispatch_events -eq 0) "mesh-hybrid $name rep$rep registro dispatch_mesh con captura OFF (ver $capPath)"
             $failedDir = Join-Path $run ("logs\rep{0}\failed" -f $rep)
             $failedFiles = @(Get-ChildItem $failedDir -File -ErrorAction SilentlyContinue)
             Assert-True ($failedFiles.Count -eq 0) ("mesh-hybrid {0} rep{1} tiene ficheros en failed/: {2}" -f $name, $rep, (($failedFiles | ForEach-Object { $_.Name }) -join ', '))
+            # Evidencia de variante/registro/conversion desde la captura de warmup
+            # (con MESH_HYBRID_CAPTURE=1); las repeticiones miden con captura OFF.
+            $wcap = $st.WarmupCapture
+            Assert-True ($wcap.exists) "mesh-hybrid $name rep$rep sin captura de warmup"
             if ($name -eq 'mh_fast') {
-                Assert-True ($cap.variant_fast_count -ge 1) "mesh-hybrid FAST rep$rep NO registro variant=FAST (ver $capPath)"
-                Assert-True ($cap.variant_fallback_count -eq 0) "mesh-hybrid FAST rep$rep registro variant=FALLBACK (ver $capPath)"
-                Assert-True ($cap.registry_loaded) "mesh-hybrid FAST rep$rep no cargo mesh_registry.bin (ver $capPath)"
-                Assert-True (($cap.variant_group_ids -contains '1337')) "mesh-hybrid FAST rep$rep no uso mesh_group_id=1337 (observados: $($cap.variant_group_ids -join ','))"
-                Assert-True ($cap.convert_events.Count -ge 1 -and $cap.convert_events[0] -match 'from_cache=1') "mesh-hybrid FAST rep$rep no reutilizo el bundle cacheado (ver $capPath)"
-                Assert-True ($cap.convert_events[0] -match 'allow_fast=1' -and $cap.convert_events[0] -match 'force_fallback=0') "mesh-hybrid FAST rep$rep no pidio FAST en ConvertMeshShader (ver $capPath)"
+                Assert-True ($wcap.variant_fast_count -ge 1) "mesh-hybrid FAST warmup NO registro variant=FAST (ver $($wcap.path))"
+                Assert-True ($wcap.variant_fallback_count -eq 0) "mesh-hybrid FAST warmup registro variant=FALLBACK (ver $($wcap.path))"
+                Assert-True ($wcap.registry_loaded) "mesh-hybrid FAST warmup no cargo mesh_registry.bin (ver $($wcap.path))"
+                Assert-True (($wcap.variant_group_ids -contains '1337')) "mesh-hybrid FAST warmup no uso mesh_group_id=1337 (observados: $($wcap.variant_group_ids -join ','))"
+                Assert-True ($wcap.convert_events.Count -ge 1 -and $wcap.convert_events[0] -match 'from_cache=1') "mesh-hybrid FAST warmup no reutilizo el bundle cacheado (ver $($wcap.path))"
+                Assert-True ($wcap.convert_events[0] -match 'allow_fast=1' -and $wcap.convert_events[0] -match 'force_fallback=0') "mesh-hybrid FAST warmup no pidio FAST en ConvertMeshShader (ver $($wcap.path))"
+                Assert-True ($wcap.convert_events[0] -match 'nan_free=1') "mesh-hybrid FAST warmup no uso variante NanFreeFast (ver $($wcap.path))"
             } else {
-                Assert-True ($cap.variant_fallback_count -ge 1) "mesh-hybrid FALLBACK rep$rep NO registro variant=FALLBACK (ver $capPath)"
-                Assert-True ($cap.variant_fast_count -eq 0) "mesh-hybrid FALLBACK rep$rep registro variant=FAST (ver $capPath)"
-                Assert-True ($cap.registry_missing) "mesh-hybrid FALLBACK rep$rep cargo un registro inesperado (ver $capPath)"
+                Assert-True ($wcap.variant_fallback_count -ge 1) "mesh-hybrid FALLBACK warmup NO registro variant=FALLBACK (ver $($wcap.path))"
+                Assert-True ($wcap.variant_fast_count -eq 0) "mesh-hybrid FALLBACK warmup registro variant=FAST (ver $($wcap.path))"
+                Assert-True ($wcap.registry_missing) "mesh-hybrid FALLBACK warmup cargo un registro inesperado (ver $($wcap.path))"
             }
             $evidence = [ordered]@{
                 kind = 'capture_jsonl'
                 capture = $capPath
-                variant_fast_count = $cap.variant_fast_count
-                variant_fallback_count = $cap.variant_fallback_count
-                variant_group_ids = $cap.variant_group_ids
-                registry_loaded = $cap.registry_loaded
-                registry_missing = $cap.registry_missing
-                emulated_dispatches = $cap.emulated_dispatches
-                pso_events = $cap.pso_events
+                proxy_attach_events = $cap.proxy_attach_events
+                session_start_events = $cap.session_start_events
+                dispatch_events = $cap.dispatch_events
                 pso_failed_events = $cap.pso_failed_events
-                convert_events = $cap.convert_events
-                mesh_pso_events = $cap.mesh_pso_events
-                registry_events = $cap.registry_events
-                warning_events = $cap.warning_events
-                error_events = $cap.error_events
+                warmup_capture = $wcap.path
+                variant_fast_count = $wcap.variant_fast_count
+                variant_fallback_count = $wcap.variant_fallback_count
+                variant_group_ids = $wcap.variant_group_ids
+                registry_loaded = $wcap.registry_loaded
+                registry_missing = $wcap.registry_missing
+                emulated_dispatches = $wcap.emulated_dispatches
+                pso_events = $wcap.pso_events
+                convert_events = $wcap.convert_events
+                mesh_pso_events = $wcap.mesh_pso_events
+                registry_events = $wcap.registry_events
+                warning_events = $wcap.warning_events
+                error_events = $wcap.error_events
             }
         }
 
@@ -892,6 +955,7 @@ foreach ($name in $configOrder) {
         $variants['expected'] = $st.ExpectedVariant
         $variants['warmup_capture'] = $st.WarmupCapture
         if ($st.PSObject.Properties.Name -contains 'RegistrySummary') { $variants['registry'] = $st.RegistrySummary }
+        if ($st.PSObject.Properties.Name -contains 'PrewarmCapture') { $variants['prewarm_capture'] = $st.PrewarmCapture.path }
     }
 
     $cfgOut = [ordered]@{

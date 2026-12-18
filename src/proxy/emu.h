@@ -119,8 +119,5 @@ using PFN_QueueExecuteCommandLists = void (STDMETHODCALLTYPE*)(ID3D12CommandQueu
                                                                ID3D12CommandList* const*);
 void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12CommandList* const* lists,
                                PFN_QueueExecuteCommandLists orig) noexcept;
-// R5: registra colas directas creadas por dispositivo para detectar multi-cola.
-void OnCommandQueueCreated(ID3D12Device* dev, ID3D12CommandQueue* queue,
-                           D3D12_COMMAND_LIST_TYPE type) noexcept;
 
 }  // namespace mh::emu

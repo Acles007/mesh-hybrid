@@ -2,6 +2,8 @@
 // CMake; ver tools/dxil/README.md). Uso:
 //   cl ... selftest.cpp <obj mesh_dxil> /Fe selftest.exe
 //   selftest.exe <dir con ms.cso y ps.cso>
+#include <windows.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -100,9 +102,196 @@ static bool RunTopologyContractPure() {
     return reqOk && msOk && hrOk && parseOk;
 }
 
+// Hito 5A Fase 2 sin DXC: validacion de flags NAN_FREE_FAST en variantes y
+// compatibilidad de cache (bundle NanFree vs sanitizado).
+static void FillScratchLayout(VariantMeta& v) {
+    const uint64_t cap = static_cast<uint64_t>(kScratchCap);
+    const uint64_t idxBytes = static_cast<uint64_t>(v.max_prims) * 12ull;
+    const uint64_t vtxBytes = static_cast<uint64_t>(v.max_verts) * v.vertex_bytes;
+    const uint64_t denom = idxBytes + vtxBytes;
+    uint64_t groups = cap / denom;
+    uint64_t region = (groups * idxBytes + 255ull) & ~255ull;
+    while (groups > 0ull && region + groups * vtxBytes > cap) --groups;
+    v.max_groups = static_cast<uint32_t>(groups);
+    v.idx_region = static_cast<uint32_t>(region);
+}
+
+static VariantMeta MakeFastVariant(uint32_t extraFlags) {
+    VariantMeta v{};
+    v.max_verts = 64;
+    v.max_prims = 126;
+    v.vertex_bytes = 0;
+    v.draw_args_offset = kDrawArgsOffset;
+    v.trash_offset = kTrashOffset;
+    v.numthreads_x = 128;
+    v.numthreads_y = 1;
+    v.numthreads_z = 1;
+    v.index_size = 4;
+    v.flags = extraFlags;
+    v.cs_size = 128;
+    v.vs_size = 64;
+    FillScratchLayout(v);
+    return v;
+}
+
+static VariantMeta MakeFallbackVariant(uint32_t extraFlags) {
+    VariantMeta v{};
+    v.max_verts = 64;
+    v.max_prims = 126;
+    v.vertex_bytes = 32;
+    v.draw_args_offset = kDrawArgsOffset;
+    v.trash_offset = kTrashOffset;
+    v.numthreads_x = 128;
+    v.numthreads_y = 1;
+    v.numthreads_z = 1;
+    v.index_size = 4;
+    v.flags = extraFlags;
+    v.cs_size = 128;
+    v.vs_size = 64;
+    FillScratchLayout(v);
+    return v;
+}
+
+static bool RunFlagsContractPure() {
+    const uint32_t fastBase = kVariantFlagAvailable | kVariantFlagIndexOnly;
+    std::string err;
+
+    // 1) FAST AVAILABLE|INDEX_ONLY|NAN_FREE_FAST valido.
+    const VariantMeta fastNanFree = MakeFastVariant(fastBase | kVariantFlagNanFreeFast);
+    err.clear();
+    const bool fastNanFreeOk = ValidateVariantMetaForTest(fastNanFree, true, &err);
+
+    // Sanity: FAST sanitizado y FALLBACK sanitizado validos.
+    const VariantMeta fastSan = MakeFastVariant(fastBase | kVariantFlagNanSanitized);
+    const VariantMeta fbSan = MakeFallbackVariant(kVariantFlagAvailable | kVariantFlagNanSanitized);
+    const bool fastSanOk = ValidateVariantMetaForTest(fastSan, true, &err);
+    const bool fbSanOk = ValidateVariantMetaForTest(fbSan, false, &err);
+
+    // 2) FALLBACK con NAN_FREE_FAST rechazado.
+    const VariantMeta fbNanFree = MakeFallbackVariant(kVariantFlagAvailable | kVariantFlagNanFreeFast);
+    err.clear();
+    const bool fbNanFreeRejected = !ValidateVariantMetaForTest(fbNanFree, false, &err) &&
+                                   Contains(err, "NAN_FREE_FAST");
+
+    // 3) NAN_FREE_FAST|NAN_SANITIZED rechazado en FAST.
+    const VariantMeta fastConflictReal =
+        MakeFastVariant(fastBase | kVariantFlagNanFreeFast | kVariantFlagNanSanitized);
+    err.clear();
+    const bool conflictRejected = !ValidateVariantMetaForTest(fastConflictReal, true, &err) &&
+                                  Contains(err, "conflicts");
+
+    // 4) NAN_FREE_FAST sin AVAILABLE|INDEX_ONLY rechazado.
+    const VariantMeta fastNoAvail =
+        MakeFastVariant(kVariantFlagNanFreeFast);  // sin AVAILABLE ni INDEX_ONLY
+    const VariantMeta fastNoIdx = MakeFastVariant(kVariantFlagAvailable | kVariantFlagNanFreeFast);
+    const VariantMeta fastNoAvailBit =
+        MakeFastVariant(kVariantFlagIndexOnly | kVariantFlagNanFreeFast);
+    err.clear();
+    const bool missingBitsRejected =
+        !ValidateVariantMetaForTest(fastNoAvail, true, &err) &&
+        Contains(err, "AVAILABLE|INDEX_ONLY") &&
+        !ValidateVariantMetaForTest(fastNoIdx, true, &err) &&
+        Contains(err, "AVAILABLE|INDEX_ONLY") &&
+        !ValidateVariantMetaForTest(fastNoAvailBit, true, &err) &&
+        Contains(err, "AVAILABLE|INDEX_ONLY");
+
+    // 5) bit reservado 1<<7 rechazado en FAST y FALLBACK.
+    const VariantMeta fastReserved = MakeFastVariant(fastBase | kVariantFlagNanFreeFast | (1u << 7));
+    const VariantMeta fbReserved = MakeFallbackVariant(kVariantFlagAvailable | (1u << 7));
+    err.clear();
+    const bool fastReservedRejected = !ValidateVariantMetaForTest(fastReserved, true, &err) &&
+                                      Contains(err, "unknown bits");
+    err.clear();
+    const bool fbReservedRejected = !ValidateVariantMetaForTest(fbReserved, false, &err) &&
+                                    Contains(err, "unknown bits");
+
+    // Cache: bundle NanFree vs sanitizado y politica de request.
+    MetaFile metaNanFree{};
+    metaNanFree.dxil_ms_hash = 0x1111;
+    metaNanFree.dxil_ps_hash = 0x2222;
+    metaNanFree.root_sig_hash = 0x3333;
+    metaNanFree.dxil_as_hash = 0x4444;
+    metaNanFree.fast = fastNanFree;
+    metaNanFree.fallback = fbSan;
+
+    MetaFile metaSan{};
+    metaSan.dxil_ms_hash = 0x1111;
+    metaSan.dxil_ps_hash = 0x2222;
+    metaSan.root_sig_hash = 0x3333;
+    metaSan.dxil_as_hash = 0x4444;
+    metaSan.fast = fastSan;
+    metaSan.fallback = fbSan;
+
+    const uint64_t effMs = 0x1111, effPs = 0x2222, effAs = 0x4444;
+
+    // Asegura MESH_HYBRID_STRICT_NAN ausente durante el test de coincidencia.
+    wchar_t savedStrict[64] = L"";
+    const DWORD savedLen =
+        GetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", savedStrict,
+                                static_cast<DWORD>(sizeof(savedStrict) / sizeof(savedStrict[0])));
+    const bool hadSavedStrict = savedLen > 0 && savedLen < sizeof(savedStrict) / sizeof(savedStrict[0]);
+    SetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", nullptr);
+
+    ConvertRequest baseReq{};
+    baseReq.dxil_ms_hash = 0x1111;
+    baseReq.dxil_ps_hash = 0x2222;
+    baseReq.root_sig_hash = 0x3333;
+    baseReq.allow_fast = true;
+    baseReq.force_fallback = false;
+    baseReq.trust_asset_finite = false;
+
+    // bundle NanFree no reutilizable con trust_asset_finite=false
+    // (allow_fast=true, !force_fallback).
+    const bool nanFreeTrustFalseRejected =
+        !CacheMetaMatchesRequestForTest(metaNanFree, baseReq, effMs, effPs, effAs);
+
+    // bundle NanFree no reutilizable con force_fallback=true (aun trust=true).
+    ConvertRequest fbReq = baseReq;
+    fbReq.trust_asset_finite = true;
+    fbReq.force_fallback = true;
+    const bool nanFreeForceFbRejected =
+        !CacheMetaMatchesRequestForTest(metaNanFree, fbReq, effMs, effPs, effAs);
+
+    // bundle sanitizado no reutilizable con trust=true, allow_fast=true,
+    // !force_fallback.
+    ConvertRequest trustReq = baseReq;
+    trustReq.trust_asset_finite = true;
+    const bool sanTrustTrueRejected =
+        !CacheMetaMatchesRequestForTest(metaSan, trustReq, effMs, effPs, effAs);
+
+    // coincidencias si reutilizables.
+    const bool nanFreeTrustTrueHit =
+        CacheMetaMatchesRequestForTest(metaNanFree, trustReq, effMs, effPs, effAs);
+    const bool sanTrustFalseHit =
+        CacheMetaMatchesRequestForTest(metaSan, baseReq, effMs, effPs, effAs);
+
+    if (hadSavedStrict)
+        SetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", savedStrict);
+    else
+        SetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", nullptr);
+
+    const bool ok = fastNanFreeOk && fastSanOk && fbSanOk && fbNanFreeRejected &&
+                    conflictRejected && missingBitsRejected && fastReservedRejected &&
+                    fbReservedRejected && nanFreeTrustFalseRejected && nanFreeForceFbRejected &&
+                    sanTrustTrueRejected && nanFreeTrustTrueHit && sanTrustFalseHit;
+    std::printf(
+        "flags fast_nanfree=%d fast_san=%d fb_san=%d fb_nanfree_rej=%d conflict_rej=%d "
+        "missing_bits_rej=%d resv_fast_rej=%d resv_fb_rej=%d cache_nanfree_trust0_rej=%d "
+        "cache_nanfree_fbfb_rej=%d cache_san_trust1_rej=%d cache_nanfree_hit=%d "
+        "cache_san_hit=%d\n",
+        (int)fastNanFreeOk, (int)fastSanOk, (int)fbSanOk, (int)fbNanFreeRejected,
+        (int)conflictRejected, (int)missingBitsRejected, (int)fastReservedRejected,
+        (int)fbReservedRejected, (int)nanFreeTrustFalseRejected, (int)nanFreeForceFbRejected,
+        (int)sanTrustTrueRejected, (int)nanFreeTrustTrueHit, (int)sanTrustFalseHit);
+    return ok;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "topo") {
         return RunTopologyContractPure() ? 0 : 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "flags") {
+        return RunFlagsContractPure() ? 0 : 1;
     }
     if (argc >= 4 && std::string(argv[1]) == "dump") {
         uint32_t failed = 0;
@@ -283,6 +472,10 @@ int main(int argc, char** argv) {
         return 7;
     }
     if (!(r.meta.fallback.flags & kVariantFlagAvailable)) return 8;
+    // Hito 5A Fase 2: FALLBACK siempre saneado y nunca NAN_FREE_FAST.
+    if ((r.meta.fallback.flags & kVariantFlagNanFreeFast) != 0u ||
+        !(r.meta.fallback.flags & kVariantFlagNanSanitized))
+        return 42;
     if (!(r.meta.fast.flags & kVariantFlagNanSanitized) || !(r.meta.fallback.flags & kVariantFlagNanSanitized))
         std::printf("warn: nan sanitized bits missing fast=%x fb=%x\n", r.meta.fast.flags, r.meta.fallback.flags);
     if (r.meta.bundle_crc32 != r.artifact_crc32) return 9;

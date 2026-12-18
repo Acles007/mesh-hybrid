@@ -586,7 +586,7 @@ std::shared_ptr<ClState> FindClState(void* cl) noexcept {
 
 // ============================================================================
 void OnSignatureBlobSerialized(const void* blob, size_t blobLen, const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* vdesc) {
-    if (!LogIsEnabled() || !blob || !blobLen || !vdesc) return;
+    if (!CaptureIsEnabled() || !blob || !blobLen || !vdesc) return;
     try {
         RsLayout layout;
         if (!CaptureRsLayout(*vdesc, layout)) return;
@@ -600,7 +600,7 @@ void OnSignatureBlobSerialized(const void* blob, size_t blobLen, const D3D12_VER
 }
 
 void OnRootSignatureCreated(void* rs, const void* blob, size_t blobLen) {
-    if (!LogIsEnabled() || !rs || !blob || !blobLen) return;
+    if (!CaptureIsEnabled() || !rs || !blob || !blobLen) return;
     try {
         const std::string hash = Sha256Hex(blob, blobLen);
         RsInfo info;
@@ -616,6 +616,9 @@ void OnRootSignatureCreated(void* rs, const void* blob, size_t blobLen) {
 
 void OnPsoCreated(void* pso, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, HRESULT hr) {
     if (!LogIsEnabled()) return;
+    // Captura opt-in: con captura off solo se conserva la rama de fallo
+    // (pso_failed + logs/failed/); los eventos capture-only se suprimen.
+    if (SUCCEEDED(hr) && pso && !CaptureIsEnabled()) return;
     try {
         StreamView sv(desc);
         const bool streamOk = sv.ok;
@@ -746,6 +749,8 @@ void OnPsoCreated(void* pso, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, HRESU
 
 void OnCommandSignatureCreated(void* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc, HRESULT hr) {
     if (!LogIsEnabled() || !desc) return;
+    // Captura opt-in: exito sin captura no requiere escanear ni registrar.
+    if (SUCCEEDED(hr) && sig && !CaptureIsEnabled()) return;
     try {
         if (!desc->pArgumentDescs && desc->NumArgumentDescs) return;
         UINT meshArg = 0;
@@ -789,7 +794,7 @@ void OnCommandSignatureCreated(void* sig, const D3D12_COMMAND_SIGNATURE_DESC* de
 }
 
 void OnResourceCreated(ID3D12Resource* res, const D3D12_RESOURCE_DESC* desc, D3D12_HEAP_TYPE heap) {
-    if (!LogIsEnabled() || !res) return;
+    if (!CaptureIsEnabled() || !res) return;
     try {
         std::unique_lock<std::shared_mutex> lk(g_dataMu);
         RegisterResourceLocked(res, desc, heap);
@@ -798,7 +803,7 @@ void OnResourceCreated(ID3D12Resource* res, const D3D12_RESOURCE_DESC* desc, D3D
 }
 
 void OnDescriptorHeapCreated(ID3D12Device* dev, ID3D12DescriptorHeap* heap, const D3D12_DESCRIPTOR_HEAP_DESC* desc) {
-    if (!LogIsEnabled() || !heap) return;
+    if (!CaptureIsEnabled() || !heap) return;
     try {
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         if (desc) hd = *desc;
@@ -842,7 +847,7 @@ void GetResourceVaLocked(ID3D12Resource* res, uint64_t& va, uint64_t& size, bool
 
 void OnSrvCreated(ID3D12Resource* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest,
                   bool hasDesc) {
-    if (!LogIsEnabled() || !res || !dest.ptr) return;
+    if (!CaptureIsEnabled() || !res || !dest.ptr) return;
     try {
         uint64_t va = 0, size = 0;
         bool isBuf = false;
@@ -870,7 +875,7 @@ void OnSrvCreated(ID3D12Resource* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* de
 
 void OnUavCreated(ID3D12Resource* res, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest,
                   bool hasDesc) {
-    if (!LogIsEnabled() || !res || !dest.ptr) return;
+    if (!CaptureIsEnabled() || !res || !dest.ptr) return;
     try {
         uint64_t va = 0, size = 0;
         bool isBuf = false;
@@ -928,13 +933,19 @@ void OnCmdClose(void* cl) {
 }
 void OnCmdSetPso(void* cl, void* pso) {
     try {
-        if (auto s = FindCl(cl)) s->pso = pso;
+        if (auto s = FindCl(cl)) {
+            s->pso = pso;
+            s->bump();
+        }
     } catch (...) {
     }
 }
 void OnCmdSetRootSignature(void* cl, bool graphics, void* rs) {
     try {
-        if (auto s = FindCl(cl)) (graphics ? s->gfx : s->cmp).reset(rs);
+        if (auto s = FindCl(cl)) {
+            (graphics ? s->gfx : s->cmp).reset(rs);
+            s->bump();
+        }
     } catch (...) {
     }
 }
@@ -946,6 +957,7 @@ void OnCmdRootTable(void* cl, bool graphics, UINT rootParam, uint64_t gpuHandle)
                 a->kind = RootArg::Table;
                 a->value = gpuHandle;
                 a->consts.clear();
+                s->bump();
             }
         }
     } catch (...) {
@@ -959,6 +971,7 @@ void OnCmdRootConst1(void* cl, bool graphics, UINT rootParam, UINT value, UINT o
                 a->kind = RootArg::Consts;
                 if (a->consts.size() <= offset) a->consts.resize((size_t)offset + 1);
                 a->consts[offset] = value;
+                s->bump();
             }
         }
     } catch (...) {
@@ -976,6 +989,7 @@ void OnCmdRootConstN(void* cl, bool graphics, UINT rootParam, UINT num, const vo
                 const size_t end = (size_t)offset + (size_t)num;
                 if (a->consts.size() < end) a->consts.resize(end);
                 memcpy(a->consts.data() + offset, data, (size_t)num * sizeof(UINT));
+                s->bump();
             }
         }
     } catch (...) {
@@ -989,6 +1003,7 @@ void OnCmdRootVa(void* cl, bool graphics, int vaKind, UINT rootParam, uint64_t v
                 a->kind = (vaKind == kVaCbv) ? RootArg::Cbv : (vaKind == kVaSrv) ? RootArg::Srv : RootArg::Uav;
                 a->value = va;
                 a->consts.clear();
+                s->bump();
             }
         }
     } catch (...) {
@@ -996,7 +1011,10 @@ void OnCmdRootVa(void* cl, bool graphics, int vaKind, UINT rootParam, uint64_t v
 }
 void OnCmdTopology(void* cl, D3D12_PRIMITIVE_TOPOLOGY topo) {
     try {
-        if (auto s = FindCl(cl)) s->topo = (uint32_t)topo;
+        if (auto s = FindCl(cl)) {
+            s->topo = (uint32_t)topo;
+            s->bump();
+        }
     } catch (...) {
     }
 }
@@ -1006,6 +1024,7 @@ void OnCmdIndexBuffer(void* cl, const D3D12_INDEX_BUFFER_VIEW* view) {
             s->hasIb = view != nullptr;
             if (view) s->ib = *view;
             else s->ib = {};
+            s->bump();
         }
     } catch (...) {
     }
@@ -1027,13 +1046,14 @@ void OnCmdVertexBuffers(void* cl, UINT startSlot, UINT num, const D3D12_VERTEX_B
             } else if (s->vbs.size() < 64) {
                 s->vbs.emplace_back(slot, views[k]);
             }
+            s->bump();
         }
     } catch (...) {
     }
 }
 
 void OnCmdWrite(void* cl, ID3D12Resource* dst, int writeKind) {
-    if (!LogIsEnabled() || !dst) return;
+    if (!CaptureIsEnabled() || !dst) return;
     try {
         uint64_t va = 0, size = 0, seq = 0;
         uint32_t writes = 0;
@@ -1067,7 +1087,7 @@ void OnCmdWrite(void* cl, ID3D12Resource* dst, int writeKind) {
 }
 
 void OnCmdDispatchMesh(void* cl, UINT x, UINT y, UINT z, bool emulated) {
-    if (!LogIsEnabled()) return;
+    if (!CaptureIsEnabled()) return;
     try {
         auto s = FindCl(cl);
         if (!s) return;
@@ -1097,7 +1117,7 @@ void OnCmdDispatchMesh(void* cl, UINT x, UINT y, UINT z, bool emulated) {
 
 void OnCmdExecuteIndirect(void* cl, void* sig, UINT maxCount, ID3D12Resource* args, UINT64 argsOff,
                           ID3D12Resource* count, UINT64 countOff) {
-    if (!LogIsEnabled() || !sig) return;
+    if (!CaptureIsEnabled() || !sig) return;
     try {
         SigInfo si;
         bool mesh = false;

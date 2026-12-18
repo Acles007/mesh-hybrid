@@ -37,13 +37,69 @@ int test_log_sync_main() {
     namespace fs = std::filesystem;
     std::error_code ec;
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path dirOff = fs::temp_directory_path(ec) / ("mesh_hybrid_log_off_test_" + std::to_string(stamp));
+    if (!ec) fs::remove_all(dirOff, ec);
+    if (ec) return 1;
     const fs::path dir = fs::temp_directory_path(ec) / ("mesh_hybrid_log_test_" + std::to_string(stamp));
     if (!ec) fs::remove_all(dir, ec);
     if (ec) return 1;
 
-    const bool initOk = mh::LogInit(dir.wstring(), false, true, L"Z:\\logs\\mesh_registry.bin");
+    // Hito 5A: fase 0 con captura opt-in DESACTIVADA (captureEnabled=false):
+    // session_start y fallos/diagnosticos siguen activos de forma sincrona,
+    // pero los eventos capture-only (Emit) se suprimen.
+    {
+        const bool offOk = mh::LogInit(dirOff.wstring(), false, true, L"Z:\\logs\\mesh_registry.bin", false);
+        Check(offOk, "LogInit(capture off) devuelve true");
+        Check(mh::LogIsEnabled(), "LogIsEnabled con captura off");
+        Check(!mh::CaptureIsEnabled(), "CaptureIsEnabled false con captura off");
+        Check(!mh::DumpIsEnabled(), "DumpIsEnabled false con captura off");
+        const fs::path capOff = dirOff / "capture.jsonl";
+        Check(fs::exists(capOff, ec), "capture.jsonl con session_start existe con captura off");
+        {
+            const std::string cap = ReadAll(capOff);
+            Check(cap.find("\"type\":\"session_start\"") != std::string::npos,
+                  "session_start sincrono con captura off");
+        }
+        // Emit capture-only: suprimido (ni siquiera llega a la cola).
+        mh::Emit("capture_only_event", "\"x\":1", std::string());
+        // DiagLog (fallos/warnings) sigue activo con captura off (force=true).
+        mh::DiagLog("warn", "unit_diag_forced_capture_off");
+        char recentOff[8][512];
+        const size_t nOff = mh::SnapshotRecentLines(&recentOff[0][0], 512, 8);
+        bool sawDiagOff = false;
+        bool sawCaptureOnlyOff = false;
+        for (size_t i = 0; i < nOff; ++i) {
+            const std::string line(recentOff[i]);
+            if (line.find("unit_diag_forced_capture_off") != std::string::npos) sawDiagOff = true;
+            if (line.find("capture_only_event") != std::string::npos) sawCaptureOnlyOff = true;
+        }
+        Check(sawDiagOff, "DiagLog activo con captura off");
+        Check(!sawCaptureOnlyOff, "Emit capture-only suprimido con captura off");
+        // Fallos sincronos en logs/failed/ siguen activos con captura off.
+        const std::string msOff = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+        mh::QueuePsoFailure(msOff, std::string(), std::string(), static_cast<int32_t>(0x887A0005u),
+                            "CreatePipelineState", nullptr);
+        bool foundOff = false;
+        for (const auto& e : fs::directory_iterator(dirOff / "failed", ec)) {
+            if (e.path().extension() == ".json") {
+                foundOff = true;
+                const std::string txt = ReadAll(e.path());
+                Check(txt.find("\"hresult\":\"0x887a0005\"") != std::string::npos,
+                      "fail JSON sincrono con captura off");
+            }
+        }
+        Check(foundOff, "QueuePsoFailure escribe JSON sincrono con captura off");
+        mh::LogFlushBestEffort();
+        const std::string capAfterOff = ReadAll(capOff);
+        Check(capAfterOff.find("capture_only_event") == std::string::npos,
+              "capture.jsonl sin eventos capture-only con captura off");
+    }
+
+    // Fase 1: captura ON (MESH_HYBRID_CAPTURE=1 / DUMP=1).
+    const bool initOk = mh::LogInit(dir.wstring(), false, true, L"Z:\\logs\\mesh_registry.bin", true);
     Check(initOk, "LogInit devuelve true");
     Check(mh::LogIsEnabled(), "LogIsEnabled tras LogInit");
+    Check(mh::CaptureIsEnabled(), "CaptureIsEnabled true con captura on");
     const fs::path capture = dir / "capture.jsonl";
     Check(fs::exists(capture, ec), "capture.jsonl existe sincronamente tras LogInit");
     Check(fs::is_directory(dir / "failed", ec), "logs/failed creado por LogInit");
@@ -116,6 +172,7 @@ int test_log_sync_main() {
 
     mh::LogShutdownNoJoin();
     fs::remove_all(dir, ec);
+    fs::remove_all(dirOff, ec);
     if (g_failures) {
         std::fprintf(stderr, "%d fallo(s) en test_log_sync\n", g_failures);
         return 1;

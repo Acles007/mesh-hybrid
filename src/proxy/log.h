@@ -17,10 +17,15 @@ namespace mh {
 // Crea <logDir>, <logDir>\failed y <logDir>\shaders, y escribe de forma
 // SINCRONA el evento session_start en <logDir>\capture.jsonl (append) antes
 // de devolver; el hilo flusher solo se arranca al primer Emit/dump.
+// captureEnabled=false (opt-in MESH_HYBRID_CAPTURE / DUMP): session_start y
+// fallos sincronos de logs/failed siguen activos, pero los eventos de captura
+// (Emit) se suprimen. dumpEnabled=true implica captura activa.
 // Devuelve false si el logging queda desactivado. No crea hilos.
 bool LogInit(const std::wstring& logDir, bool dumpEnabled, bool deferred = false,
-             const std::wstring& registryPath = std::wstring());
+             const std::wstring& registryPath = std::wstring(), bool captureEnabled = true);
 bool LogIsEnabled();
+// Captura NDJSON completa activa (MESH_HYBRID_CAPTURE=1 o MESH_HYBRID_DUMP=1).
+bool CaptureIsEnabled();
 bool DumpIsEnabled();
 const std::wstring& LogDir();
 

@@ -45,6 +45,8 @@ V_NAN = 1 << 2
 V_LOWER16 = 1 << 3
 V_AMPLIFICATION = 1 << 4
 V_REJECTED = 1 << 5
+V_NAN_FREE_FAST = 1 << 6
+V_RESERVED_BIT7 = 1 << 7
 
 ARTIFACT_ORDER = (
     "fast_cs.dxil",
@@ -678,6 +680,122 @@ class TestCacheRootFailSafe(unittest.TestCase):
                 proc = run_analyze(out, assets, logs, cache_root)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self._assert_fallback_result(out, "invalid")
+
+
+class TestNanFreeFastVariant(unittest.TestCase):
+    """Hito 5A Fase 2: bit NAN_FREE_FAST (1<<6) en meta.bin VariantMeta.flags."""
+
+    def test_valid_nan_free_fast_bundle_loads_and_applies(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, _assets, _logs, _out_base, base_entry = prepare_case(td)
+            cache_root = root / "cache"
+            bdir, expected_crc = build_bundle(
+                cache_root,
+                base_entry,
+                fast_flags=V_AVAILABLE | V_INDEX_ONLY | V_NAN_FREE_FAST,
+                fallback_flags=V_AVAILABLE | V_NAN,
+            )
+            self.assertNotEqual(expected_crc, 0)
+            self.assertEqual(
+                bdir,
+                cache_root / "v10" / f"{base_entry.identity.layout_hash:016x}",
+            )
+
+            meta, artifacts, crc = am.load_bundle(
+                cache_root,
+                base_entry.identity.layout_hash,
+                rs.KCONVERT_ABI_CURRENT,
+            )
+            self.assertEqual(crc, expected_crc)
+            self.assertEqual(meta.fast.flags & V_NAN_FREE_FAST, V_NAN_FREE_FAST)
+            self.assertFalse(meta.fast.flags & V_NAN)
+            self.assertTrue(meta.fallback.flags & V_NAN)
+            self.assertFalse(meta.fallback.flags & V_NAN_FREE_FAST)
+            self.assertEqual(set(artifacts), set(ARTIFACT_ORDER))
+
+            res = am.apply_bundle_to_entry(base_entry, cache_root)
+            self.assertTrue(res.ok, res.error)
+            self.assertEqual(res.status, "valid")
+            self.assertIsNone(res.error)
+            self.assertEqual(res.artifact_crc32, expected_crc)
+            self.assertTrue(res.fast_available)
+            self.assertEqual(res.vertex_stride, 0)
+            self.assertEqual(res.vertex_stride_source, "fast_index_only_vs_mode")
+
+            ent = base_entry
+            self.assertEqual(ent.name_artifact.artifact_crc32, expected_crc)
+            self.assertEqual(
+                ent.classify.flags & rs.MregFlags.INDEX_ONLY_FASTPATH,
+                rs.MregFlags.INDEX_ONLY_FASTPATH,
+            )
+            # El fallback lleva V_NAN => se propaga NAN_SANITIZED.
+            self.assertTrue(ent.classify.flags & rs.MregFlags.NAN_SANITIZED)
+            self.assertFalse(ent.classify.flags & rs.MregFlags.NEEDS_LOWER16)
+            self.assertEqual(ent.geometry.vertex_stride, 0)
+            # apply_bundle_to_entry invalida entry_crc32; se recalcula al
+            # serializar el registro.
+            self.assertEqual(ent.classify.entry_crc32, 0)
+
+    def test_invalid_nan_free_fast_flag_combinations_raise_bundle_error(self):
+        cases = [
+            (
+                "nan_free_in_fallback",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fallback_flags": V_AVAILABLE
+                    | V_INDEX_ONLY
+                    | V_NAN_FREE_FAST,
+                },
+            ),
+            (
+                "nan_free_with_nan_sanitized_in_fast",
+                {
+                    "fast_flags": V_AVAILABLE
+                    | V_INDEX_ONLY
+                    | V_NAN
+                    | V_NAN_FREE_FAST,
+                },
+            ),
+            (
+                "nan_free_without_available_nor_index_only",
+                {"fast_flags": V_NAN_FREE_FAST},
+            ),
+            (
+                "nan_free_without_index_only",
+                {"fast_flags": V_AVAILABLE | V_NAN_FREE_FAST},
+            ),
+            (
+                "nan_free_without_available",
+                {"fast_flags": V_INDEX_ONLY | V_NAN_FREE_FAST},
+            ),
+            (
+                "reserved_bit7_in_fast",
+                {"fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_RESERVED_BIT7},
+            ),
+            (
+                "reserved_bit7_in_fallback",
+                {"fallback_flags": V_AVAILABLE | V_RESERVED_BIT7},
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root, _assets, _logs, _out_base, base_entry = prepare_case(td)
+            cache_root = root / "cache"
+            lh = base_entry.identity.layout_hash
+            for name, kwargs in cases:
+                with self.subTest(case=name):
+                    build_bundle(cache_root, base_entry, **kwargs)
+                    with self.assertRaises(am.BundleError):
+                        am.load_bundle(cache_root, lh, rs.KCONVERT_ABI_CURRENT)
+                    # Fail-safe: no debe mutar la entrada ni marcar fast path.
+                    res = am.apply_bundle_to_entry(base_entry, cache_root)
+                    self.assertFalse(res.ok)
+                    self.assertEqual(res.status, "invalid")
+                    self.assertEqual(res.artifact_crc32, 0)
+                    self.assertEqual(base_entry.name_artifact.artifact_crc32, 0)
+                    self.assertFalse(
+                        base_entry.classify.flags
+                        & rs.MregFlags.INDEX_ONLY_FASTPATH
+                    )
 
 
 if __name__ == "__main__":

@@ -188,6 +188,7 @@ bool EnvFlag(const wchar_t* name) {
 void InitLogging(HMODULE self) {
     try {
         const bool dump = EnvFlag(L"MESH_HYBRID_DUMP");
+        const bool capture = dump || EnvFlag(L"MESH_HYBRID_CAPTURE");
         std::vector<std::wstring> cands;
         wchar_t buf[32768];
         const DWORD n = GetEnvironmentVariableW(L"MESH_HYBRID_LOG_DIR", buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
@@ -203,7 +204,7 @@ void InitLogging(HMODULE self) {
         }
         for (const std::wstring& c : cands) {
             const std::wstring regPath = mh::registry::ResolveRegistryPath(c, proxyDir);
-            if (mh::LogInit(c, dump, g_deferredRealLoad, regPath)) {
+            if (mh::LogInit(c, dump, g_deferredRealLoad, regPath, capture)) {
                 try {
                     mh::crash::SetLogDir(c.c_str());
                 } catch (...) {
@@ -211,7 +212,7 @@ void InitLogging(HMODULE self) {
                 return;
             }
         }
-        mh::LogInit(L"", dump, g_deferredRealLoad);  // logging desactivado, sin romper la app
+        mh::LogInit(L"", dump, g_deferredRealLoad, std::wstring(), capture);  // logging desactivado, sin romper la app
     } catch (...) {
         try {
             mh::LogInit(L"", false);
@@ -417,18 +418,20 @@ bool EnsureProxyInit() {
             mh::emu::Init(proxyDir, exeDir, logDir);
             const mh::registry::RegistryTable* reg =
                 mh::registry::LoadRegistryAtStartup(logDir, proxyDir);
-            if (reg && reg->Loaded()) {
-                std::string msg = "registry cargado: entries=" + std::to_string(reg->EntryCount());
-                if (reg->InvalidEntryCount() != 0) {
-                    msg += " invalidas=" + std::to_string(reg->InvalidEntryCount());
-                    msg += " bad_crc=" + std::to_string(reg->BadCrcEntryCount());
+            if (mh::CaptureIsEnabled()) {
+                if (reg && reg->Loaded()) {
+                    std::string msg = "registry cargado: entries=" + std::to_string(reg->EntryCount());
+                    if (reg->InvalidEntryCount() != 0) {
+                        msg += " invalidas=" + std::to_string(reg->InvalidEntryCount());
+                        msg += " bad_crc=" + std::to_string(reg->BadCrcEntryCount());
+                    }
+                    mh::DiagLog("info", msg);
+                } else {
+                    std::string msg = "registry no cargado (fallback total)";
+                    const std::string& err = mh::registry::GlobalRegistryError();
+                    if (!err.empty()) msg += ": " + err;
+                    mh::DiagLog("info", msg);
                 }
-                mh::DiagLog("info", msg);
-            } else {
-                std::string msg = "registry no cargado (fallback total)";
-                const std::string& err = mh::registry::GlobalRegistryError();
-                if (!err.empty()) msg += ": " + err;
-                mh::DiagLog("info", msg);
             }
         } catch (...) {
         }
@@ -1416,6 +1419,19 @@ mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList6* self) {
     return o;
 }
 
+// Hito 5A: cache thread-local de EmuClOps por vtable de command list. ORIG()
+// resuelve el original por vtable (SlotTab); el resultado solo depende de la
+// vtable, asi que se reutiliza sin 17 busquedas por DispatchMesh.
+const mh::emu::EmuClOps& GetClOpsCached(ID3D12GraphicsCommandList6* self) {
+    thread_local void* cachedVt = nullptr;
+    thread_local mh::emu::EmuClOps cachedOps{};
+    void* vt = self ? *(void***)self : nullptr;
+    if (vt && cachedVt == vt && cachedOps.resourceBarrier) return cachedOps;
+    cachedOps = MakeClOps(self);
+    cachedVt = vt;
+    return cachedOps;
+}
+
 void STDMETHODCALLTYPE Hk_ClExecuteIndirect(ID3D12GraphicsCommandList* self, ID3D12CommandSignature* pCommandSignature,
                                             UINT MaxCommandCount, ID3D12Resource* pArgumentBuffer,
                                             UINT64 ArgumentBufferOffset, ID3D12Resource* pCountBuffer,
@@ -1449,7 +1465,7 @@ void STDMETHODCALLTYPE Hk_ClDispatchMesh(ID3D12GraphicsCommandList6* self, UINT 
     // o se salta el draw (fail-safe) si la emulacion no esta lista.
     bool emulated = false;
     try {
-        const mh::emu::EmuClOps ops = MakeClOps(self);
+        const mh::emu::EmuClOps& ops = GetClOpsCached(self);
         emulated = mh::emu::HandleDispatchMesh(self, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ, ops);
     } catch (...) {
     }
@@ -1465,13 +1481,13 @@ void STDMETHODCALLTYPE Hk_QExecuteCommandLists(ID3D12CommandQueue* self, UINT Nu
 HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandQueue(ID3D12Device* self, const D3D12_COMMAND_QUEUE_DESC* pDesc,
                                                    REFIID riid, void** ppCommandQueue);
 
-void HookQueue(void* dev, void* obj, D3D12_COMMAND_LIST_TYPE type) {
+void HookQueue(void* obj, D3D12_COMMAND_LIST_TYPE type) {
+    (void)type;
     if (!obj) return;
     try {
         ID3D12CommandQueue* q = nullptr;
         if (FAILED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&q))) || !q) return;
         pin_self();
-        mh::emu::OnCommandQueueCreated(static_cast<ID3D12Device*>(dev), q, type);
         HookSlot(t_qExecuteCommandLists, q, kQueueExecuteCommandLists, (void*)&Hk_QExecuteCommandLists);
         q->Release();
     } catch (...) {
@@ -1499,7 +1515,7 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandQueue(ID3D12Device* self, const D3D
     if (!o) return E_FAIL;
     const HRESULT hr = o(self, pDesc, riid, ppCommandQueue);
     if (SUCCEEDED(hr) && ppCommandQueue && *ppCommandQueue)
-        HookQueue(self, *ppCommandQueue, pDesc ? pDesc->Type : D3D12_COMMAND_LIST_TYPE_DIRECT);
+        HookQueue(*ppCommandQueue, pDesc ? pDesc->Type : D3D12_COMMAND_LIST_TYPE_DIRECT);
     return hr;
 }
 
@@ -1509,7 +1525,7 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandQueue1(ID3D12Device9* self, const D
     if (!o) return E_FAIL;
     const HRESULT hr = o(self, pDesc, creatorID, riid, ppCommandQueue);
     if (SUCCEEDED(hr) && ppCommandQueue && *ppCommandQueue)
-        HookQueue(self, *ppCommandQueue, pDesc ? pDesc->Type : D3D12_COMMAND_LIST_TYPE_DIRECT);
+        HookQueue(*ppCommandQueue, pDesc ? pDesc->Type : D3D12_COMMAND_LIST_TYPE_DIRECT);
     return hr;
 }
 

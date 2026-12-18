@@ -73,7 +73,9 @@ El proxy se coloca junto al ejecutable del juego (no es necesario renombrar el `
 - `MESH_HYBRID_LOG_DIR`: directorio de `capture.jsonl`, `failed/` y `shaders/`.
 - `MESH_HYBRID_REGISTRY`: ruta explícita de `mesh_registry.bin`.
 - `MESH_HYBRID_CACHE_DIR`: raíz de bundles `v<abi>/<layout_hash>/`.
+- `MESH_HYBRID_CAPTURE=1`: activa la captura NDJSON completa (`dispatch_mesh`, `pso`, `buffer_write`, etc.). Por defecto está **OFF** para minimizar el coste CPU en runtime (sí se emiten `proxy_attach`/`session_start`, diagnósticos y fallos en `logs/failed/`); `scripts/build_and_warm.ps1` lo activa para el flujo offline.
 - `MESH_HYBRID_DUMP=1`: vuelca blobs DXIL/root signatures para diagnóstico.
+- `MESH_HYBRID_STRICT_NAN=1`: fuerza siempre el saneamiento NaN/Inf por vértice, desactivando la variante FAST `NAN_FREE_FAST`.
 - `MESH_HYBRID_NO_CRASH_HANDLER=1`: desactiva el crash handler/minidump.
 ## Seguridad y telemetría
 

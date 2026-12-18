@@ -1293,7 +1293,7 @@ bool CountsCanExceedPrims(const std::string& ms_ll_raw, long long bound_prims, l
 }
 
 MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigElem>* ps_inputs, bool index_only,
-                          long long max_prims_override) {
+                          long long max_prims_override, bool sanitize_nan) {
     const std::string ms_ll = StripDebugInfo(ms_ll_raw);
     Module m(ms_ll);
     ShaderKind sk = ShaderKindOf(m);
@@ -1602,7 +1602,7 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 row_align = Gcd(vertex_bytes, rb);
             }
             std::map<long long, std::string> jointVals;
-            if (isPos) {
+            if (isPos && sanitize_nan) {
                 std::vector<std::pair<long long, std::string>> f32vals;
                 for (const auto& [c, tv] : ps.comps) {
                     if (tv.first == "f32") f32vals.push_back({c, tv.second});
@@ -1649,25 +1649,34 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                     const std::string& val = tv.second;
                     if (ty == "f32") {
                         std::string sv;
-                        auto jit = jointVals.find(c);
-                        if (isPos && jit != jointVals.end()) {
-                            sv = jit->second;
+                        if (sanitize_nan) {
+                            auto jit = jointVals.find(c);
+                            if (isPos && jit != jointVals.end()) {
+                                sv = jit->second;
+                            } else {
+                                sv = EmitSanitizeSingle(out, "t", counter_ref(), val);
+                            }
+                            nan_sanitized = true;
                         } else {
-                            sv = EmitSanitizeSingle(out, "t", counter_ref(), val);
+                            sv = val;
                         }
                         st = "f32";
                         vals.push_back(sv);
-                        nan_sanitized = true;
                     } else if (ty == "i32") {
                         st = "i32";
                         vals.push_back(val);
                     } else if (ty == "f16") {
                         std::string sv = tmp();
                         out.push_back("  " + sv + " = fpext half " + val + " to float");
-                        std::string san = EmitSanitizeSingle(out, "t", counter_ref(), sv);
-                        st = "f32";
-                        vals.push_back(san);
-                        nan_sanitized = true;
+                        if (sanitize_nan) {
+                            std::string san = EmitSanitizeSingle(out, "t", counter_ref(), sv);
+                            st = "f32";
+                            vals.push_back(san);
+                            nan_sanitized = true;
+                        } else {
+                            st = "f32";
+                            vals.push_back(sv);
+                        }
                     } else if (ty == "i16") {
                         std::string sv = tmp();
                         out.push_back("  " + sv + " = sext i16 " + val + " to i32");
@@ -1908,7 +1917,7 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     return outRes;
 }
 
-VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw) {
+VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw, bool sanitize_nan) {
     const std::string ms_ll = StripDebugInfo(ms_ll_raw);
     Module m(ms_ll);
     ShaderKind sk = ShaderKindOf(m);
@@ -2084,6 +2093,7 @@ VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw) {
         // los 4 componentes en el mismo bloque). Si estuvieran repartidos en
         // bloques distintos, cada uno se sanea al menos por componente.
         std::map<long long, std::map<size_t, std::string>> sanitized;  // sid -> idx -> val
+        if (sanitize_nan) {
         for (size_t i = 0; i < pending.size(); ++i) {
             const PendingVsStore& ps = pending[i];
             if (ps.ty != "f32") continue;
@@ -2120,12 +2130,13 @@ VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw) {
                 nan_sanitized = true;
             }
         }
+        }
         // Nota: si dos storeOutput f32 del mismo sid no-SVPosition se repiten, el
         // mapa por idx conserva el valor por indice (no por sid), pero usamos idx.
         for (size_t i = 0; i < pending.size(); ++i) {
             const PendingVsStore& ps = pending[i];
             std::string val = ps.val;
-            if (ps.ty == "f32") {
+            if (sanitize_nan && ps.ty == "f32") {
                 auto it = sanitized.find(ps.sid);
                 if (it != sanitized.end()) {
                     auto jt = it->second.find(i);

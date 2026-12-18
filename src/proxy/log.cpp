@@ -130,6 +130,7 @@ struct LoggerState {
     std::wstring shadersDir;
     std::wstring failedDir;
     std::atomic<bool> dump{false};
+    std::atomic<bool> capture{true};
     std::atomic<bool> enabled{false};
 
     std::once_flag timeOnce;
@@ -372,7 +373,8 @@ void EnqueueDump(const std::wstring& dir, const std::string& shaHex, const char*
 
 }  // namespace
 
-bool LogInit(const std::wstring& logDir, bool dumpEnabled, bool deferred, const std::wstring& registryPath) {
+bool LogInit(const std::wstring& logDir, bool dumpEnabled, bool deferred, const std::wstring& registryPath,
+             bool captureEnabled) {
     LoggerState* st = GetState();
     if (!st) return false;
     try {
@@ -380,6 +382,7 @@ bool LogInit(const std::wstring& logDir, bool dumpEnabled, bool deferred, const 
         st->enabled.store(false);
         st->logDir = logDir;
         st->dump.store(dumpEnabled);
+        st->capture.store(captureEnabled || dumpEnabled);
         if (logDir.empty()) return false;
         if (!EnsureDirTreeW(logDir)) return false;
         const DWORD attrs = GetFileAttributesW(logDir.c_str());
@@ -411,6 +414,10 @@ bool LogInit(const std::wstring& logDir, bool dumpEnabled, bool deferred, const 
 bool LogIsEnabled() {
     LoggerState* st = PeekState();
     return st && st->enabled.load();
+}
+bool CaptureIsEnabled() {
+    LoggerState* st = PeekState();
+    return st && st->enabled.load() && st->capture.load();
 }
 bool DumpIsEnabled() {
     LoggerState* st = PeekState();
@@ -445,9 +452,10 @@ uint64_t NowUs() {
     return (du / f) * 1000000ull + ((du % f) * 1000000ull) / f;
 }
 
-void Emit(const char* type, const std::string& fields, const std::string& dedupeKey) {
+void EmitImpl(const char* type, const std::string& fields, const std::string& dedupeKey, bool force) {
     LoggerState* st = PeekState();
     if (!st || !st->enabled.load()) return;
+    if (!force && !st->capture.load()) return;
     try {
         const uint64_t tUs = NowUs();
         const uint64_t qpc = NowQpc();
@@ -502,6 +510,10 @@ void Emit(const char* type, const std::string& fields, const std::string& dedupe
     }
 }
 
+void Emit(const char* type, const std::string& fields, const std::string& dedupeKey) {
+    EmitImpl(type, fields, dedupeKey, false);
+}
+
 void DiagLog(const char* level, const std::string& msg) {
     LoggerState* st = PeekState();
     if (!st || !st->enabled.load()) return;
@@ -517,7 +529,9 @@ void DiagLog(const char* level, const std::string& msg) {
         std::string f;
         JsonAdd(f, "level", JsonStr(level));
         JsonAdd(f, "msg", JsonStr(msg));
-        Emit("log", f);
+        // Los diagnosticos (incluidos fallos/warnings) siguen activos con la
+        // captura opt-in desactivada; solo se suprimen los eventos capture-only.
+        EmitImpl("log", f, std::string(), true);
     } catch (...) {
     }
 }
