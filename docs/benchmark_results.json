@@ -1,0 +1,916 @@
+{
+  "schema": "mesh-hybrid-bench-v1",
+  "generated_at_utc": "2026-12-18T07:32:32Z",
+  "host": {
+    "os_caption": "Microsoft Windows 10 IoT Enterprise LTSC",
+    "os_version": "10.0.19044",
+    "os_build": "19044",
+    "powershell": "5.1.19041.7940",
+    "gpu": "AMD Radeon (TM) Graphics",
+    "gpu_caps_real": {
+      "mode": "caps",
+      "adapter": "gpu",
+      "adapter_name": "AMD Radeon (TM) Graphics",
+      "MeshShaderTier": 0,
+      "HighestShaderModel": "0x67",
+      "options7_hr": "0x00000000",
+      "shader_model_hr": "0x00000000"
+    },
+    "warp_caps_real": {
+      "mode": "caps",
+      "adapter": "warp",
+      "adapter_name": "Microsoft Basic Render Driver",
+      "MeshShaderTier": 0,
+      "HighestShaderModel": "0x62",
+      "options7_hr": "0x00000000",
+      "shader_model_hr": "0x00000000"
+    }
+  },
+  "environment": {
+    "dxc_version": "dxcompiler.dll: 1.9(5184-21d28f72)(1.9.2602.17) - 1.9.2602.17 (21d28f727)",
+    "agility_d3d12core": {
+      "version": "1.618.3.0.20251110.1",
+      "sdk_version": 618
+    },
+    "meshemu_version": "0.3.1-beta",
+    "meshemu_proxy_sha256": "65bd67527c8d872be2f79e7cf2f929f8dd2f564259ea670d343d2e8cd19e5856",
+    "mesh_hybrid_dll_sha256": "56cfc90420eee055277f8ac906b4cb9a3eb25e8472601a346a5ff874ef03c3d3",
+    "bench_harness_sha256": "48668b515074be157b983a56832e382a453d7b27d692e43e5a07f42fdefc5953",
+    "shader_ms_game_sha256": "79989c47276498ac96bde7cae73943452f4952e7386fa75388026137b7e0b9b5",
+    "shader_ps_simple_sha256": "2049c0617af6035bc25650ad220046d7c458e50d99ab01c66070d817b9215652"
+  },
+  "workload": {
+    "scene": "9x9 mesh groups / 256x256 RGBA8",
+    "shader": "ms_game.hlsl (HARNESS_MS_GAME=1) + ps_simple.hlsl",
+    "mode": "direct DispatchMesh x N in one command list (D3D12 timestamp queries around loop)",
+    "dispatches": 1000,
+    "warmup_dispatches": 200,
+    "repeats": 5,
+    "root_signature": "b0: 5 dwords (MESH); b1: 1 dword index_size=4 (MESH); DENY_* flags",
+    "metric_definitions": {
+      "gpu_ms_total": "GPU timestamp delta for N measured dispatches (warmup excluded)",
+      "gpu_us_per_dispatch": "gpu_ms_total * 1000 / N",
+      "ms_per_frame_equiv": "gpu_us_per_dispatch / 1000 (dispatch treated as one frame)",
+      "fps_equiv": "1000 / ms_per_frame_equiv",
+      "delta_pct": "(config_median - baseline_median) / baseline_median * 100; negative = faster than baseline"
+    }
+  },
+  "reference": {
+    "selected_kind": "cpu_reference",
+    "reference_hash": "0x878a633aa52341e1",
+    "reference_covered_pixels": 51044,
+    "cpu_reference": {
+      "covered_pixels": 51044,
+      "out": "<repo>\\build\\bench\\ref\\cpu_reference.rgba",
+      "pixel_hash": "0x878a633aa52341e1",
+      "pixels_total": 65536,
+      "size_bytes": 262144,
+      "triangles": 7650
+    },
+    "warp": {
+      "available": false,
+      "caps": {
+        "mode": "caps",
+        "adapter": "warp",
+        "adapter_name": "Microsoft Basic Render Driver",
+        "MeshShaderTier": 0,
+        "HighestShaderModel": "0x62",
+        "options7_hr": "0x00000000",
+        "shader_model_hr": "0x00000000"
+      },
+      "reason": "WARP sin mesh shaders en este host: MeshShaderTier=0, HighestShaderModel=0x62 (System32 d3d12.dll + Agility D3D12Core 1.618.3.0.20251110.1; FL 12_2 no soportado)",
+      "pixel_hash": null,
+      "covered_pixels": null,
+      "run": null
+    }
+  },
+  "configs": {
+    "meshemu_vs": {
+      "label": "MeshEmu v0.3.1 VS mode (ABI v10)",
+      "proxy": "refs/MeshEmu 0.3.1-beta (ABI v10)",
+      "expected_variant": "VS mode (index-only CS + mesh-as-VS)",
+      "variant_verified": true,
+      "variant_evidence": {
+        "conversion_mode": "VS mode",
+        "conversion_log": "<repo>\\build\\bench\\logs\\meshemu_vs_convert.log",
+        "warmup_log": {
+          "exists": true,
+          "emulated_pso": true,
+          "null_pso": false,
+          "dispatch_skipped": false,
+          "emulation_resources_ready": true,
+          "shader_model_line": "GPU: shader model 67",
+          "emulated_pso_lines": [
+            "01:32:14.419 [11000] mesh PSO ms=df9663dd09a141052f22c4b034907f05 ps=4a933e50e155a45e1bbd2e20fe2b534b as=none -> emulated 00000000"
+          ]
+        }
+      },
+      "pixel_match": {
+        "reference_kind": "cpu_reference",
+        "reference_hash": "0x878a633aa52341e1",
+        "selected_reference_covered": 51044,
+        "pass_all": true,
+        "identical_all": false,
+        "differing_pixels_max": 3908,
+        "max_channel_delta": 1,
+        "big_pixels_gt2_max": 0,
+        "test_hashes": [
+          "0xc8ac65937b9d7649"
+        ]
+      },
+      "warmup_compare": {
+        "big_pixels_gt2": 0,
+        "coverage_reference": 51044,
+        "coverage_test": 51044,
+        "differing_pixels": 3908,
+        "identical": false,
+        "max_channel_delta": 1,
+        "pass": true,
+        "pixels_total": 65536,
+        "reference_hash": "0x878a633aa52341e1",
+        "test_hash": "0xc8ac65937b9d7649"
+      },
+      "aggregate": {
+        "n": 5,
+        "gpu_us_per_dispatch": {
+          "n": 5,
+          "median": 40.90408,
+          "mean": 40.868544,
+          "std": 2.140032,
+          "min": 38.83168,
+          "max": 44.1136
+        },
+        "gpu_ms_total": {
+          "n": 5,
+          "median": 40.90408,
+          "mean": 40.868544,
+          "std": 2.140032,
+          "min": 38.83168,
+          "max": 44.1136
+        },
+        "ms_per_frame_equiv": {
+          "n": 5,
+          "median": 0.040904,
+          "mean": 0.040869,
+          "std": 0.00214,
+          "min": 0.038832,
+          "max": 0.044114
+        },
+        "fps_equiv": {
+          "n": 5,
+          "median": 24447.438984,
+          "mean": 24521.176306,
+          "std": 1253.775998,
+          "min": 22668.746146,
+          "max": 25752.169363
+        },
+        "cpu_ms_total": {
+          "n": 5,
+          "median": 2.2481,
+          "mean": 2.28932,
+          "std": 0.094909,
+          "min": 2.2308,
+          "max": 2.4577
+        },
+        "cpu_us_per_dispatch": {
+          "n": 5,
+          "median": 2.2481,
+          "mean": 2.28932,
+          "std": 0.094909,
+          "min": 2.2308,
+          "max": 2.4577
+        },
+        "wall_ms_total": {
+          "n": 5,
+          "median": 49.3371,
+          "mean": 49.7028,
+          "std": 1.851352,
+          "min": 47.8863,
+          "max": 52.7362
+        },
+        "delta_vs_meshemu_vs_pct": 0,
+        "delta_vs_meshemu_fallback_pct": -3.152,
+        "delta_vs_mh_fallback_pct": -15.271
+      },
+      "repeats": [
+        {
+          "rep": 1,
+          "gpu_ms_total": 40.90408,
+          "gpu_us_per_dispatch": 40.90408,
+          "ms_per_frame_equiv": 0.04090408,
+          "fps_equiv": 24447.438984,
+          "cpu_ms_total": 2.2481,
+          "cpu_us_per_dispatch": 2.2481,
+          "wall_ms_total": 49.3371,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 2,
+          "gpu_ms_total": 38.83168,
+          "gpu_us_per_dispatch": 38.83168,
+          "ms_per_frame_equiv": 0.03883168,
+          "fps_equiv": 25752.169363,
+          "cpu_ms_total": 2.2308,
+          "cpu_us_per_dispatch": 2.2308,
+          "wall_ms_total": 47.8863,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 3,
+          "gpu_ms_total": 39.0498,
+          "gpu_us_per_dispatch": 39.0498,
+          "ms_per_frame_equiv": 0.0390498,
+          "fps_equiv": 25608.325779,
+          "cpu_ms_total": 2.4577,
+          "cpu_us_per_dispatch": 2.4577,
+          "wall_ms_total": 48.6802,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 4,
+          "gpu_ms_total": 41.44356,
+          "gpu_us_per_dispatch": 41.44356,
+          "ms_per_frame_equiv": 0.04144356,
+          "fps_equiv": 24129.201256,
+          "cpu_ms_total": 2.245,
+          "cpu_us_per_dispatch": 2.245,
+          "wall_ms_total": 49.8742,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 5,
+          "gpu_ms_total": 44.1136,
+          "gpu_us_per_dispatch": 44.1136,
+          "ms_per_frame_equiv": 0.0441136,
+          "fps_equiv": 22668.746146,
+          "cpu_ms_total": 2.265,
+          "cpu_us_per_dispatch": 2.265,
+          "wall_ms_total": 52.7362,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        }
+      ]
+    },
+    "meshemu_fallback": {
+      "label": "MeshEmu v0.3.1 FALLBACK (MESHEMU_NO_VS_MODE=1)",
+      "proxy": "refs/MeshEmu 0.3.1-beta (ABI v10)",
+      "expected_variant": "FALLBACK (forced MESHEMU_NO_VS_MODE=1)",
+      "variant_verified": true,
+      "variant_evidence": {
+        "conversion_mode": "fallback",
+        "conversion_log": "<repo>\\build\\bench\\logs\\meshemu_fallback_convert.log",
+        "warmup_log": {
+          "exists": true,
+          "emulated_pso": true,
+          "null_pso": false,
+          "dispatch_skipped": false,
+          "emulation_resources_ready": true,
+          "shader_model_line": "GPU: shader model 67",
+          "emulated_pso_lines": [
+            "01:32:15.887 [15160] mesh PSO ms=df9663dd09a141052f22c4b034907f05 ps=4a933e50e155a45e1bbd2e20fe2b534b as=none -> emulated 00000000"
+          ]
+        }
+      },
+      "pixel_match": {
+        "reference_kind": "cpu_reference",
+        "reference_hash": "0x878a633aa52341e1",
+        "selected_reference_covered": 51044,
+        "pass_all": true,
+        "identical_all": false,
+        "differing_pixels_max": 3908,
+        "max_channel_delta": 1,
+        "big_pixels_gt2_max": 0,
+        "test_hashes": [
+          "0xc8ac65937b9d7649"
+        ]
+      },
+      "warmup_compare": {
+        "big_pixels_gt2": 0,
+        "coverage_reference": 51044,
+        "coverage_test": 51044,
+        "differing_pixels": 3908,
+        "identical": false,
+        "max_channel_delta": 1,
+        "pass": true,
+        "pixels_total": 65536,
+        "reference_hash": "0x878a633aa52341e1",
+        "test_hash": "0xc8ac65937b9d7649"
+      },
+      "aggregate": {
+        "n": 5,
+        "gpu_us_per_dispatch": {
+          "n": 5,
+          "median": 42.2354,
+          "mean": 42.274464,
+          "std": 1.039903,
+          "min": 41.0334,
+          "max": 43.72248
+        },
+        "gpu_ms_total": {
+          "n": 5,
+          "median": 42.2354,
+          "mean": 42.274464,
+          "std": 1.039903,
+          "min": 41.0334,
+          "max": 43.72248
+        },
+        "ms_per_frame_equiv": {
+          "n": 5,
+          "median": 0.042235,
+          "mean": 0.042274,
+          "std": 0.00104,
+          "min": 0.041033,
+          "max": 0.043722
+        },
+        "fps_equiv": {
+          "n": 5,
+          "median": 23676.820866,
+          "mean": 23666.343658,
+          "std": 579.487074,
+          "min": 22871.529703,
+          "max": 24370.39095
+        },
+        "cpu_ms_total": {
+          "n": 5,
+          "median": 2.2437,
+          "mean": 2.26042,
+          "std": 0.037645,
+          "min": 2.2246,
+          "max": 2.3165
+        },
+        "cpu_us_per_dispatch": {
+          "n": 5,
+          "median": 2.2437,
+          "mean": 2.26042,
+          "std": 0.037645,
+          "min": 2.2246,
+          "max": 2.3165
+        },
+        "wall_ms_total": {
+          "n": 5,
+          "median": 51.9707,
+          "mean": 51.46316,
+          "std": 1.273242,
+          "min": 49.8054,
+          "max": 52.7471
+        },
+        "delta_vs_meshemu_vs_pct": 3.255,
+        "delta_vs_meshemu_fallback_pct": 0,
+        "delta_vs_mh_fallback_pct": -12.513
+      },
+      "repeats": [
+        {
+          "rep": 1,
+          "gpu_ms_total": 42.7706,
+          "gpu_us_per_dispatch": 42.7706,
+          "ms_per_frame_equiv": 0.0427706,
+          "fps_equiv": 23380.54645,
+          "cpu_ms_total": 2.2246,
+          "cpu_us_per_dispatch": 2.2246,
+          "wall_ms_total": 51.9707,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 2,
+          "gpu_ms_total": 41.0334,
+          "gpu_us_per_dispatch": 41.0334,
+          "ms_per_frame_equiv": 0.0410334,
+          "fps_equiv": 24370.39095,
+          "cpu_ms_total": 2.2805,
+          "cpu_us_per_dispatch": 2.2805,
+          "wall_ms_total": 49.8054,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 3,
+          "gpu_ms_total": 41.61044,
+          "gpu_us_per_dispatch": 41.61044,
+          "ms_per_frame_equiv": 0.04161044,
+          "fps_equiv": 24032.430323,
+          "cpu_ms_total": 2.3165,
+          "cpu_us_per_dispatch": 2.3165,
+          "wall_ms_total": 50.442,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 4,
+          "gpu_ms_total": 43.72248,
+          "gpu_us_per_dispatch": 43.72248,
+          "ms_per_frame_equiv": 0.04372248,
+          "fps_equiv": 22871.529703,
+          "cpu_ms_total": 2.2368,
+          "cpu_us_per_dispatch": 2.2368,
+          "wall_ms_total": 52.7471,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 5,
+          "gpu_ms_total": 42.2354,
+          "gpu_us_per_dispatch": 42.2354,
+          "ms_per_frame_equiv": 0.0422354,
+          "fps_equiv": 23676.820866,
+          "cpu_ms_total": 2.2437,
+          "cpu_us_per_dispatch": 2.2437,
+          "wall_ms_total": 52.3506,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        }
+      ]
+    },
+    "mh_fallback": {
+      "label": "mesh-hybrid FALLBACK (sin registro)",
+      "proxy": "mesh-hybrid build/bin/Release/d3d12.dll",
+      "expected_variant": "FALLBACK",
+      "variant_verified": true,
+      "variant_evidence": {
+        "expected": "FALLBACK",
+        "warmup_capture": {
+          "exists": true,
+          "events": 21,
+          "parse_errors": 0,
+          "log_events": 15,
+          "warning_events": 0,
+          "error_events": 0,
+          "dispatch_events": 1,
+          "emulated_dispatches": 1,
+          "skipped_dispatches": 0,
+          "pso_events": 1,
+          "pso_failed_events": 0,
+          "registry_loaded": false,
+          "registry_missing": true,
+          "variant_fast_count": 0,
+          "variant_fallback_count": 8,
+          "variant_group_ids": [
+            "0"
+          ],
+          "convert_events": [
+            "emu: ConvertMeshShader layout=0xf2b6adec211d240d from_cache=0 allow_fast=1 force_fallback=0 needs_lower16=0 ok=1 flags=7 fast_bytes=4812/5164 fallback_bytes=5376/3996 dxc=<repo>\\build\\bench\\runs\\mh_fallback\\dxcompiler.dll version=1.9"
+          ],
+          "mesh_pso_events": [
+            "emu: mesh PSO ms=79989c47276498ac layout=0xf2b6adec211d240d fast=0 fallback=1"
+          ],
+          "registry_events": [
+            "registry no cargado (fallback total): cannot open registry file"
+          ],
+          "warning_messages": []
+        }
+      },
+      "pixel_match": {
+        "reference_kind": "cpu_reference",
+        "reference_hash": "0x878a633aa52341e1",
+        "selected_reference_covered": 51044,
+        "pass_all": true,
+        "identical_all": false,
+        "differing_pixels_max": 3908,
+        "max_channel_delta": 1,
+        "big_pixels_gt2_max": 0,
+        "test_hashes": [
+          "0xc8ac65937b9d7649"
+        ]
+      },
+      "warmup_compare": {
+        "big_pixels_gt2": 0,
+        "coverage_reference": 51044,
+        "coverage_test": 51044,
+        "differing_pixels": 3908,
+        "identical": false,
+        "max_channel_delta": 1,
+        "pass": true,
+        "pixels_total": 65536,
+        "reference_hash": "0x878a633aa52341e1",
+        "test_hash": "0xc8ac65937b9d7649"
+      },
+      "aggregate": {
+        "n": 5,
+        "gpu_us_per_dispatch": {
+          "n": 5,
+          "median": 48.2764,
+          "mean": 49.085368,
+          "std": 1.58773,
+          "min": 47.86568,
+          "max": 51.69448
+        },
+        "gpu_ms_total": {
+          "n": 5,
+          "median": 48.2764,
+          "mean": 49.085368,
+          "std": 1.58773,
+          "min": 47.86568,
+          "max": 51.69448
+        },
+        "ms_per_frame_equiv": {
+          "n": 5,
+          "median": 0.048276,
+          "mean": 0.049085,
+          "std": 0.001588,
+          "min": 0.047866,
+          "max": 0.051694
+        },
+        "fps_equiv": {
+          "n": 5,
+          "median": 20714.054901,
+          "mean": 20389.255333,
+          "std": 641.044592,
+          "min": 19344.425169,
+          "max": 20891.795541
+        },
+        "cpu_ms_total": {
+          "n": 5,
+          "median": 27.8933,
+          "mean": 28.32956,
+          "std": 0.958231,
+          "min": 27.5604,
+          "max": 29.8603
+        },
+        "cpu_us_per_dispatch": {
+          "n": 5,
+          "median": 27.8933,
+          "mean": 28.32956,
+          "std": 0.958231,
+          "min": 27.5604,
+          "max": 29.8603
+        },
+        "wall_ms_total": {
+          "n": 5,
+          "median": 58.8697,
+          "mean": 59.48914,
+          "std": 1.852996,
+          "min": 57.6834,
+          "max": 62.5256
+        },
+        "delta_vs_meshemu_vs_pct": 18.023,
+        "delta_vs_meshemu_fallback_pct": 14.303,
+        "delta_vs_mh_fallback_pct": 0
+      },
+      "repeats": [
+        {
+          "rep": 1,
+          "gpu_ms_total": 49.48996,
+          "gpu_us_per_dispatch": 49.48996,
+          "ms_per_frame_equiv": 0.04948996,
+          "fps_equiv": 20206.118574,
+          "cpu_ms_total": 27.6695,
+          "cpu_us_per_dispatch": 27.6695,
+          "wall_ms_total": 59.7679,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 2,
+          "gpu_ms_total": 48.2764,
+          "gpu_us_per_dispatch": 48.2764,
+          "ms_per_frame_equiv": 0.0482764,
+          "fps_equiv": 20714.054901,
+          "cpu_ms_total": 28.6643,
+          "cpu_us_per_dispatch": 28.6643,
+          "wall_ms_total": 58.8697,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 3,
+          "gpu_ms_total": 48.10032,
+          "gpu_us_per_dispatch": 48.10032,
+          "ms_per_frame_equiv": 0.04810032,
+          "fps_equiv": 20789.882479,
+          "cpu_ms_total": 29.8603,
+          "cpu_us_per_dispatch": 29.8603,
+          "wall_ms_total": 57.6834,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 4,
+          "gpu_ms_total": 47.86568,
+          "gpu_us_per_dispatch": 47.86568,
+          "ms_per_frame_equiv": 0.04786568,
+          "fps_equiv": 20891.795541,
+          "cpu_ms_total": 27.8933,
+          "cpu_us_per_dispatch": 27.8933,
+          "wall_ms_total": 58.5991,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 5,
+          "gpu_ms_total": 51.69448,
+          "gpu_us_per_dispatch": 51.69448,
+          "ms_per_frame_equiv": 0.05169448,
+          "fps_equiv": 19344.425169,
+          "cpu_ms_total": 27.5604,
+          "cpu_us_per_dispatch": 27.5604,
+          "wall_ms_total": 62.5256,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        }
+      ]
+    },
+    "mh_fast": {
+      "label": "mesh-hybrid FAST (STATIC_FAST_PATH, registry)",
+      "proxy": "mesh-hybrid build/bin/Release/d3d12.dll",
+      "expected_variant": "FAST",
+      "variant_verified": true,
+      "variant_evidence": {
+        "expected": "FAST",
+        "warmup_capture": {
+          "exists": true,
+          "events": 21,
+          "parse_errors": 0,
+          "log_events": 15,
+          "warning_events": 0,
+          "error_events": 0,
+          "dispatch_events": 1,
+          "emulated_dispatches": 1,
+          "skipped_dispatches": 0,
+          "pso_events": 1,
+          "pso_failed_events": 0,
+          "registry_loaded": true,
+          "registry_missing": false,
+          "variant_fast_count": 8,
+          "variant_fallback_count": 0,
+          "variant_group_ids": [
+            "1337"
+          ],
+          "convert_events": [
+            "emu: ConvertMeshShader layout=0xf2b6adec211d240d from_cache=1 allow_fast=1 force_fallback=0 needs_lower16=0 ok=1 flags=229383 fast_bytes=4812/5164 fallback_bytes=5376/3996 dxc=<repo>\\build\\bench\\runs\\mh_fast\\dxcompiler.dll version=1.9"
+          ],
+          "mesh_pso_events": [
+            "emu: mesh PSO ms=79989c47276498ac layout=0xf2b6adec211d240d fast=1 fallback=1"
+          ],
+          "registry_events": [
+            "registry cargado: entries=1"
+          ],
+          "warning_messages": []
+        },
+        "registry": {
+          "artifact_crc32": "0x7f79fe0a",
+          "bundle_dir": "<repo>\\build\\bench\\runs\\mh_fast\\cache\\translated\\v10\\f2b6adec211d240d",
+          "cache_root": "<repo>\\build\\bench\\runs\\mh_fast\\cache\\translated",
+          "classification": "STATIC_FAST_PATH",
+          "dxil_ms_hash": "0xac986427479c9879",
+          "dxil_ps_hash": "0x5b03f67a61c04920",
+          "effective_decision": "STATIC_FAST_PATH",
+          "entry_crc32": "0x5b1b3814",
+          "fallback_flags": "0x5",
+          "fast_flags": "0x7",
+          "flags": 229376,
+          "flags_names": [
+            "NAN_SANITIZED",
+            "INDEX_ONLY_FASTPATH",
+            "ASSET_VERIFIED"
+          ],
+          "header_crc32": "0x291b41e0",
+          "layout_hash": "0xf2b6adec211d240d",
+          "mesh_group_id": 1337,
+          "numthreads": [
+            128,
+            1,
+            1
+          ],
+          "out": "<repo>\\build\\bench\\runs\\mh_fast\\logs\\mesh_registry.bin",
+          "root_sig_hash": "0xfe7fb3ae71d6b0e7",
+          "shader_max_prims": 98,
+          "shader_max_verts": 64,
+          "total_size": 296
+        }
+      },
+      "pixel_match": {
+        "reference_kind": "cpu_reference",
+        "reference_hash": "0x878a633aa52341e1",
+        "selected_reference_covered": 51044,
+        "pass_all": true,
+        "identical_all": false,
+        "differing_pixels_max": 3908,
+        "max_channel_delta": 1,
+        "big_pixels_gt2_max": 0,
+        "test_hashes": [
+          "0xc8ac65937b9d7649"
+        ]
+      },
+      "warmup_compare": {
+        "big_pixels_gt2": 0,
+        "coverage_reference": 51044,
+        "coverage_test": 51044,
+        "differing_pixels": 3908,
+        "identical": false,
+        "max_channel_delta": 1,
+        "pass": true,
+        "pixels_total": 65536,
+        "reference_hash": "0x878a633aa52341e1",
+        "test_hash": "0xc8ac65937b9d7649"
+      },
+      "aggregate": {
+        "n": 5,
+        "gpu_us_per_dispatch": {
+          "n": 5,
+          "median": 47.93056,
+          "mean": 48.028784,
+          "std": 1.367071,
+          "min": 46.54108,
+          "max": 49.97496
+        },
+        "gpu_ms_total": {
+          "n": 5,
+          "median": 47.93056,
+          "mean": 48.028784,
+          "std": 1.367071,
+          "min": 46.54108,
+          "max": 49.97496
+        },
+        "ms_per_frame_equiv": {
+          "n": 5,
+          "median": 0.047931,
+          "mean": 0.048029,
+          "std": 0.001367,
+          "min": 0.046541,
+          "max": 0.049975
+        },
+        "fps_equiv": {
+          "n": 5,
+          "median": 20863.515886,
+          "mean": 20834.233954,
+          "std": 587.997221,
+          "min": 20010.021019,
+          "max": 21486.394385
+        },
+        "cpu_ms_total": {
+          "n": 5,
+          "median": 27.6603,
+          "mean": 27.54264,
+          "std": 0.779103,
+          "min": 26.5888,
+          "max": 28.6447
+        },
+        "cpu_us_per_dispatch": {
+          "n": 5,
+          "median": 27.6603,
+          "mean": 27.54264,
+          "std": 0.779103,
+          "min": 26.5888,
+          "max": 28.6447
+        },
+        "wall_ms_total": {
+          "n": 5,
+          "median": 57.8982,
+          "mean": 57.9309,
+          "std": 1.875385,
+          "min": 55.6936,
+          "max": 60.3395
+        },
+        "delta_vs_meshemu_vs_pct": 17.178,
+        "delta_vs_meshemu_fallback_pct": 13.484,
+        "delta_vs_mh_fallback_pct": -0.716
+      },
+      "repeats": [
+        {
+          "rep": 1,
+          "gpu_ms_total": 46.54108,
+          "gpu_us_per_dispatch": 46.54108,
+          "ms_per_frame_equiv": 0.04654108,
+          "fps_equiv": 21486.394385,
+          "cpu_ms_total": 27.7664,
+          "cpu_us_per_dispatch": 27.7664,
+          "wall_ms_total": 55.6936,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 2,
+          "gpu_ms_total": 47.93056,
+          "gpu_us_per_dispatch": 47.93056,
+          "ms_per_frame_equiv": 0.04793056,
+          "fps_equiv": 20863.515886,
+          "cpu_ms_total": 27.053,
+          "cpu_us_per_dispatch": 27.053,
+          "wall_ms_total": 57.8982,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 3,
+          "gpu_ms_total": 49.97496,
+          "gpu_us_per_dispatch": 49.97496,
+          "ms_per_frame_equiv": 0.04997496,
+          "fps_equiv": 20010.021019,
+          "cpu_ms_total": 28.6447,
+          "cpu_us_per_dispatch": 28.6447,
+          "wall_ms_total": 60.3395,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 4,
+          "gpu_ms_total": 48.68536,
+          "gpu_us_per_dispatch": 48.68536,
+          "ms_per_frame_equiv": 0.04868536,
+          "fps_equiv": 20540.055573,
+          "cpu_ms_total": 27.6603,
+          "cpu_us_per_dispatch": 27.6603,
+          "wall_ms_total": 59.1365,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        },
+        {
+          "rep": 5,
+          "gpu_ms_total": 47.01196,
+          "gpu_us_per_dispatch": 47.01196,
+          "ms_per_frame_equiv": 0.04701196,
+          "fps_equiv": 21271.182907,
+          "cpu_ms_total": 26.5888,
+          "cpu_us_per_dispatch": 26.5888,
+          "wall_ms_total": 56.5867,
+          "timestamp_freq": 100000000,
+          "pixel_hash": "0xc8ac65937b9d7649",
+          "covered_pixels": 51044,
+          "MeshShaderTier": 10,
+          "HighestShaderModel": "0x67",
+          "adapter_name": "AMD Radeon (TM) Graphics"
+        }
+      ]
+    }
+  }
+}

@@ -90,3 +90,11 @@ Los hitos 0-4.1.1 están implementados y verificados contra el sample `D3D12Mesh
 ## Derechos de terceros
 
 `refs/` no forma parte de este repositorio; cada proyecto de referencia conserva su propia licencia (ver sus respectivos `LICENSE`).
+
+## Benchmarks
+
+Resultados reales frente a `MeshEmu` original (misma GPU, mismo harness y shaders, 4 configuraciones, validación de píxeles): ver [`docs/BENCHMARK.md`](docs/BENCHMARK.md) y [`docs/benchmark_results.json`](docs/benchmark_results.json). Reproducible con:
+
+```powershell
+scripts/run_benchmark.ps1 -Frames 1000 -Repeats 5 -Warmup 200
+```
