@@ -248,6 +248,26 @@ void TestFastFallbackValidation() {
       f.entryFlags |= static_cast<uint32_t>(mh::registry::MregFlags::SKINNING);
       expectReject(f, FastReject::kFlagsFallbackRequired, "flags fallback"); }
     { FastCheckInput f = MakeValidFast(); f.entryFlags |= 1u << 20; expectReject(f, FastReject::kFlagsFallbackRequired, "flag desconocido"); }
+    // Hito 6 (Objetivo 2): defensa en profundidad NanFreeFast solo con asset verificado.
+    {
+        FastCheckInput f = MakeValidFast();
+        f.fastNanFreeFast = true;
+        f.trustAssetFinite = false;
+        expectReject(f, FastReject::kNanFreeFastNotTrusted, "NanFreeFast sin trust_asset_finite rechazado");
+    }
+    {
+        FastCheckInput f = MakeValidFast();
+        f.fastFlags = (1u << 0) | (1u << 1) | (1u << 6);  // AVAILABLE|INDEX_ONLY|NAN_FREE_FAST
+        f.fastNanFreeFast = false;
+        expectReject(f, FastReject::kNanFreeFastNotTrusted, "bit crudo NanFreeFast sin trust rechazado");
+    }
+    {
+        FastCheckInput f = MakeValidFast();
+        f.fastNanFreeFast = true;
+        f.fastFlags = (1u << 0) | (1u << 1) | (1u << 6);
+        f.trustAssetFinite = true;
+        Check(ValidateFastVariant(f) == FastReject::kNone, "NanFreeFast con trust_asset_finite verificado pasa");
+    }
     { FastCheckInput f = MakeValidFast(); f.streamHasAs = true; expectReject(f, FastReject::kAsPresent, "AS stream"); }
     { FastCheckInput f = MakeValidFast(); f.entryAsHash = 0x9; expectReject(f, FastReject::kAsPresent, "AS entry"); }
     { FastCheckInput f = MakeValidFast(); f.entryConvertAbi = 9; expectReject(f, FastReject::kEntryConvertAbiMismatch, "entry abi"); }
@@ -327,6 +347,24 @@ void TestFastFallbackValidation() {
     fb.fallbackDrawArgsOffset = 256u << 20;
     fb.fallbackTrashOffset = (256u << 20) + (64u * 1024u);
     Check(ValidateFallbackVariant(fb) == FastReject::kNone, "FALLBACK valido pasa");
+    {
+        // Hito 6 (B4): flags de VariantMeta.fallback (ABI 11).
+        FallbackCheckInput f2 = fb;
+        f2.fallbackFlags = 0x1u;  // AVAILABLE sin NAN_SANITIZED
+        Check(ValidateFallbackVariant(f2) == FastReject::kFallbackFlagsInvalid,
+              "FALLBACK exige NAN_SANITIZED");
+        f2.fallbackFlags = 0x45u;  // AVAILABLE|NAN_SANITIZED|NAN_FREE_FAST
+        Check(ValidateFallbackVariant(f2) == FastReject::kFallbackFlagsInvalid,
+              "FALLBACK rechaza NAN_FREE_FAST");
+        f2.fallbackFlags = 0x185u;  // AVAILABLE|NAN_SANITIZED|INDEX_R16|COMPACTED
+        Check(ValidateFallbackVariant(f2) == FastReject::kFallbackFlagsInvalid,
+              "FALLBACK rechaza flags solo-FAST (INDEX_R16/COMPACTED)");
+        f2.fallbackFlags = 0xdu;  // AVAILABLE|NAN_SANITIZED|NEEDS_LOWER16
+        Check(ValidateFallbackVariant(f2) == FastReject::kNone,
+              "FALLBACK acepta NEEDS_LOWER16 con NAN_SANITIZED");
+        f2.fallbackFlags = 0x5u;
+        Check(ValidateFallbackVariant(f2) == FastReject::kNone, "FALLBACK flags por defecto validos");
+    }
     {
         // entry.geometry.vertex_stride: 0 es legitimo (provisional/VS mode);
         // un valor no nulo debe coincidir con meta.fallback.vertex_bytes.
@@ -613,6 +651,10 @@ void TestFastCompactedValidation() {
           "FastRejectName kFallbackIndexSizeInvalid");
     Check(std::string(FastRejectName(FastReject::kFallbackFlagsInvalid)) == "fallback_flags_invalid",
           "FastRejectName kFallbackFlagsInvalid");
+    Check(std::string(FastRejectName(FastReject::kNanFreeFastNotTrusted)) == "nan_free_fast_not_trusted",
+          "FastRejectName kNanFreeFastNotTrusted");
+    Check(std::string(FastRejectName(FastReject::kAutoFastNanSanitizedMissing)) == "auto_fast_nan_sanitized_missing",
+          "FastRejectName kAutoFastNanSanitizedMissing");
 }
 
 void TestChunking() {

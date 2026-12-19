@@ -935,7 +935,11 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandSignature(ID3D12Device* self,
     auto o = ORIG(t_devCreateCommandSignature, self, decltype(&Hk_DevCreateCommandSignature));
     if (!o) return E_FAIL;
     bool mesh = false;
-    if (pDesc && pDesc->pArgumentDescs) {
+    // B3 (Hito 6): no recorrer pArgumentDescs con un NumArgumentDescs fuera
+    // del rango valido (0/64) antes de entregar el descriptor al runtime.
+    constexpr UINT kMaxCommandSignatureArgs = 64;
+    if (pDesc && pDesc->pArgumentDescs && pDesc->NumArgumentDescs > 0 &&
+        pDesc->NumArgumentDescs <= kMaxCommandSignatureArgs) {
         for (UINT i = 0; i < pDesc->NumArgumentDescs; ++i) {
             if (pDesc->pArgumentDescs[i].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) {
                 mesh = true;
@@ -969,7 +973,9 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandSignature(ID3D12Device* self,
     // M1: no leer *ppvCommandSignature si FAILED(hr).
     void* sig = (SUCCEEDED(hr) && ppvCommandSignature) ? *ppvCommandSignature : nullptr;
     try {
-        mh::emu::RegisterCommandSignature(sig, pDesc, mesh && SUCCEEDED(hr));
+        // Hito 6: registrar layout completo + pRootSignature (tambien cuando la
+        // firma original se sustituyo por el stand-in DISPATCH).
+        mh::emu::RegisterCommandSignature(sig, pDesc, pRootSignature, mesh && SUCCEEDED(hr));
     } catch (...) {
     }
     mh::track::OnCommandSignatureCreated(sig, pDesc, hr);
@@ -1429,6 +1435,9 @@ mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList6* self) {
     o.copyBufferRegion = ORIG(t_clCopyBufferRegion, s, decltype(o.copyBufferRegion));
     o.createBuffer = &OrigEmuCreateBuffer;
     o.createCommandSignature = &OrigEmuCreateCommandSignature;
+    o.createComputePso = &OrigEmuCreateComputePso;
+    o.createGfxPso = &OrigEmuCreateGfxPso;
+    o.createRootSignature = &OrigEmuCreateRootSignature;
     return o;
 }
 

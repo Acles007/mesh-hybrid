@@ -64,6 +64,15 @@ struct SigInfo {
     UINT stride = 0;
     UINT numArgs = 0;
     UINT meshArgIndex = 0;
+    // Hito 6: layout de offsets/argumentos de la command signature.
+    UINT meshArgOffset = 0;
+    UINT prefixBytes = 0;
+    UINT totalArgBytes = 0;
+    bool simple = false;
+    bool layoutSupported = false;
+    std::string layoutReason = "ok";
+    std::vector<UINT> argOffsets;
+    std::vector<UINT> argTypes;
 };
 
 struct HeapRec {
@@ -752,7 +761,20 @@ void OnCommandSignatureCreated(void* sig, const D3D12_COMMAND_SIGNATURE_DESC* de
     // Captura opt-in: exito sin captura no requiere escanear ni registrar.
     if (SUCCEEDED(hr) && sig && !CaptureIsEnabled()) return;
     try {
-        if (!desc->pArgumentDescs && desc->NumArgumentDescs) return;
+        // B3 (Hito 6): validar NumArgumentDescs y FAILED(hr) antes de reservar
+        // o recorrer pArgumentDescs; nunca leer memoria del juego con un
+        // descriptor rechazado.
+        constexpr UINT kMaxSignatureArgs = 64;
+        if (desc->NumArgumentDescs == 0 || desc->NumArgumentDescs > kMaxSignatureArgs) {
+            DiagLog("warn", std::string("OnCommandSignatureCreated: NumArgumentDescs invalido=") +
+                                std::to_string(desc->NumArgumentDescs) + " (limite 1.." +
+                                std::to_string(kMaxSignatureArgs) + "); se omite");
+            return;
+        }
+        if (!desc->pArgumentDescs) return;
+        // B3: NumArgumentDescs ya validado en 1..64 y pArgumentDescs no nulo;
+        // recorrer los descriptores es seguro incluso si FAILED(hr) para saber
+        // si la firma era DISPATCH_MESH (M2: no perder el fallo en logs/failed/).
         UINT meshArg = 0;
         bool mesh = false;
         for (UINT i = 0; i < desc->NumArgumentDescs; ++i) {
@@ -762,31 +784,132 @@ void OnCommandSignatureCreated(void* sig, const D3D12_COMMAND_SIGNATURE_DESC* de
                 break;
             }
         }
-        if (!mesh) return;
-        if (FAILED(hr) || !sig) {
+        if (FAILED(hr)) {
             char hrb[16];
             snprintf(hrb, sizeof hrb, "0x%08x", (unsigned)hr);
-            DiagLog("warn", std::string("CreateCommandSignature(DISPATCH_MESH) fallo hr=") + hrb +
-                                " args=" + std::to_string(desc->NumArgumentDescs));
-            // M2: registrar tambien el fallo de firma con DISPATCH_MESH en logs/failed/.
-            if (FAILED(hr)) {
+            if (mesh) {
+                // M2 (Hito 5B restaurado): DiagLog throttled por el propio
+                // logger + registro del fallo de firma mesh en logs/failed/.
+                DiagLog("warn", std::string("CreateCommandSignature(DISPATCH_MESH) fallo hr=") + hrb +
+                                    " args=" + std::to_string(desc->NumArgumentDescs));
                 PsoFailureContext ctx;
                 ctx.reason = "CreateCommandSignature(mesh)";
                 QueuePsoFailure(std::string(), std::string(), std::string(), (int32_t)hr,
                                 "CreateCommandSignature(mesh)", &ctx);
+            } else {
+                DiagLog("warn", std::string("CreateCommandSignature fallo hr=") + hrb +
+                                    " args=" + std::to_string(desc->NumArgumentDescs));
             }
             return;
         }
+        if (!mesh) return;
+        // Hito 6: layout completo (offsets/tipos/prefijos) via helper puro.
+        std::vector<mh::emu::IndirectArgDescInput> inputs;
+        inputs.reserve(desc->NumArgumentDescs);
+        std::vector<UINT> argTypes;
+        std::vector<UINT> argOffsets;
+        argTypes.reserve(desc->NumArgumentDescs);
+        argOffsets.reserve(desc->NumArgumentDescs);
+        UINT rawOff = 0;
+        UINT rawMeshOff = 0;
+        for (UINT i = 0; i < desc->NumArgumentDescs; ++i) {
+            const D3D12_INDIRECT_ARGUMENT_DESC& d = desc->pArgumentDescs[i];
+            mh::emu::IndirectArgDescInput in;
+            in.type = static_cast<uint32_t>(d.Type);
+            UINT sz = 0;
+            switch (d.Type) {
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: sz = 16; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: sz = 20; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: sz = 12; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH: sz = 12; rawMeshOff = rawOff; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: sz = 16; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: sz = 16; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+                in.rootParamIndex = d.Constant.RootParameterIndex;
+                in.destOffsetDwords = d.Constant.DestOffsetIn32BitValues;
+                in.numDwords = d.Constant.Num32BitValuesToSet;
+                sz = 4 * d.Constant.Num32BitValuesToSet;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+                in.rootParamIndex = d.ConstantBufferView.RootParameterIndex;
+                sz = 8;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+                in.rootParamIndex = d.ShaderResourceView.RootParameterIndex;
+                sz = 8;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+                in.rootParamIndex = d.UnorderedAccessView.RootParameterIndex;
+                sz = 8;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS: sz = 32; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT:
+                in.rootParamIndex = d.IncrementingConstant.RootParameterIndex;
+                in.destOffsetDwords = d.IncrementingConstant.DestOffsetIn32BitValues;
+                sz = 4;
+                break;
+            default: break;
+            }
+            inputs.push_back(in);
+            argTypes.push_back(static_cast<UINT>(d.Type));
+            argOffsets.push_back(rawOff);
+            if (rawOff <= 0xFFFFFFFFu - sz) rawOff += sz;
+        }
+        const mh::emu::CommandSignatureLayout layout = mh::emu::AnalyzeCommandSignature(
+            inputs.empty() ? nullptr : inputs.data(), static_cast<uint32_t>(inputs.size()), desc->ByteStride);
+        if (!sig) {
+            DiagLog("warn", std::string("CreateCommandSignature(DISPATCH_MESH) sin firma args=") +
+                                std::to_string(desc->NumArgumentDescs));
+            return;
+        }
+        SigInfo si;
+        si.stride = desc->ByteStride;
+        si.numArgs = desc->NumArgumentDescs;
+        si.meshArgIndex = meshArg;
+        si.meshArgOffset = rawMeshOff;
+        si.prefixBytes = rawMeshOff;
+        si.totalArgBytes = rawOff;
+        si.simple = layout.supported && layout.simple;
+        si.layoutSupported = layout.supported;
+        si.layoutReason = layout.reason ? layout.reason : "unknown";
+        si.argOffsets = argOffsets;
+        si.argTypes = argTypes;
         {
             std::unique_lock<std::shared_mutex> lk(g_dataMu);
             if (!g_sigs.count(sig) && g_sigs.size() >= kMaxSigRecs) g_sigs.erase(g_sigs.begin());
-            g_sigs[sig] = SigInfo{desc->ByteStride, desc->NumArgumentDescs, meshArg};
+            g_sigs[sig] = std::move(si);
         }
+        auto offsetsJson = [](const std::vector<UINT>& v) {
+            std::string s = "[";
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (i) s += ",";
+                s += std::to_string(v[i]);
+            }
+            s += "]";
+            return s;
+        };
+        auto typesJson = [](const std::vector<UINT>& v) {
+            std::string s = "[";
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (i) s += ",";
+                s += "\"" + std::string(mh::emu::IndirectArgTypeName(v[i])) + "\"";
+            }
+            s += "]";
+            return s;
+        };
         std::string f;
         JsonAdd(f, "signature_va", JsonPtr(sig));
         JsonAdd(f, "arg_stride", JsonU64(desc->ByteStride));
         JsonAdd(f, "num_args", JsonU64(desc->NumArgumentDescs));
         JsonAdd(f, "mesh_arg_index", JsonU64(meshArg));
+        JsonAdd(f, "mesh_arg_offset", JsonU64(rawMeshOff));
+        JsonAdd(f, "prefix_bytes", JsonU64(rawMeshOff));
+        JsonAdd(f, "total_arg_bytes", JsonU64(rawOff));
+        JsonAdd(f, "arg_offsets", offsetsJson(argOffsets));
+        JsonAdd(f, "arg_types", typesJson(argTypes));
+        JsonAdd(f, "simple", JsonBool(layout.supported && layout.simple));
+        JsonAdd(f, "layout_supported", JsonBool(layout.supported));
+        JsonAdd(f, "layout_reason", JsonStr(layout.reason ? layout.reason : "unknown"));
         JsonAdd(f, "mesh", "true");
         Emit("command_signature", f);
     } catch (...) {
@@ -1160,6 +1283,9 @@ void OnCmdExecuteIndirect(void* cl, void* sig, UINT maxCount, ID3D12Resource* ar
         JsonAdd(f, "signature_va", JsonPtr(sig));
         JsonAdd(f, "signature_stride", JsonU64(si.stride));
         JsonAdd(f, "signature_num_args", JsonU64(si.numArgs));
+        JsonAdd(f, "signature_mesh_arg_offset", JsonU64(si.meshArgOffset));
+        JsonAdd(f, "signature_prefix_bytes", JsonU64(si.prefixBytes));
+        JsonAdd(f, "signature_layout_supported", JsonBool(si.layoutSupported));
         JsonAdd(f, "max_count", JsonU64(maxCount));
         JsonAdd(f, "arg_buffer_base_va", hasArgsBase ? JsonPtr((void*)(uintptr_t)argsBase) : "null");
         JsonAdd(f, "arg_buffer_offset", JsonU64(argsOff));

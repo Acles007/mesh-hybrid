@@ -91,6 +91,9 @@ enum class FastReject : uint32_t {
     kMetaOffsetsMismatch,
     kFallbackIndexSizeInvalid,
     kFallbackFlagsInvalid,
+    // Hito 6 (Objetivo 2): auto-FAST y defensa NanFreeFast.
+    kNanFreeFastNotTrusted,
+    kAutoFastNanSanitizedMissing,
 };
 
 const char* FastRejectName(FastReject r) noexcept;
@@ -171,9 +174,28 @@ struct FastCheckInput {
     bool fastCompacted = false;
     uint32_t fastDrawArgsOffset = 256u << 20;
     uint32_t fastTrashOffset = (256u << 20) + (64u * 1024u);
+    // Hito 6 (Objetivo 2): flags crudos de VariantMeta.fast y politica NaN.
+    // fastFlags == 0 en fixtures legacy significa "no informado" (se usan los
+    // booleanos fastCompacted/fastIndexR16/fastAvailable/fastIndexOnly).
+    uint32_t fastFlags = 0;
+    bool fastNanFreeFast = false;
+    bool fastNanSanitized = false;
+    // Solo true para entradas de registro validas STATIC_FAST_PATH|ASSET_VERIFIED
+    // (Hito 5A). El auto-FAST de grupos no verificados nunca lo activa.
+    bool trustAssetFinite = false;
 };
 
 FastReject ValidateFastVariant(const FastCheckInput& in) noexcept;
+
+// Hito 6 (Objetivo 2): validacion pura de la variante FAST promocionada sin
+// entrada de registro (grupo ausente => inspeccion estatica DXIL/PSO). No usa
+// ningun campo entry*/resolve* de FastCheckInput. Exige ademas saneamiento NaN
+// obligatorio y rechaza kVariantFlagNanFreeFast como defensa en profundidad.
+FastReject ValidateAutoFastVariant(const FastCheckInput& in) noexcept;
+
+// Hito 6 (Objetivo 2): politica de MESH_HYBRID_AUTO_FAST (default ON; "0" OFF,
+// "1"/vacio/ausente ON). Funcion pura testeable.
+bool AutoFastPolicyFromEnv(const char* value, bool present) noexcept;
 
 // Validacion de la variante FALLBACK (ruta segura obligatoria).
 struct FallbackCheckInput {
@@ -221,6 +243,11 @@ struct FallbackCheckInput {
     uint16_t fallbackIndexSize = 4;
     bool fallbackIndexR16 = false;
     bool fallbackCompacted = false;
+    // Hito 6 (B4): flags crudos de VariantMeta.fallback (ABI 11).
+    // Contrato ABI 11: AVAILABLE=0x1, NAN_SANITIZED=0x4, NAN_FREE_FAST=0x40
+    // (ademas INDEX_ONLY=0x2, INDEX_R16=0x80, COMPACTED=0x100, solo FAST).
+    // Default 0x5 (AVAILABLE|NAN_SANITIZED) para no romper fixtures legacy.
+    uint32_t fallbackFlags = 0x5u;
     uint32_t fallbackDrawArgsOffset = 256u << 20;
     uint32_t fallbackTrashOffset = (256u << 20) + (64u * 1024u);
 };
@@ -235,6 +262,16 @@ enum class VariantChoice : uint32_t { kNone = 0, kFast = 1, kFallback = 2 };
 // validGroupMatch: la clave de dispatch resolvio a un MeshGroupID valido del
 // PSO (o se resolvio desde la entrada del PSO y se inserto en la tabla O(1)).
 VariantChoice ChooseVariant(bool validGroupMatch, bool fastValidatedAndReady, bool fallbackReady) noexcept;
+
+// Hito 6 (Objetivo 2): seleccion con politica auto-FAST. Para PSOs auto-FAST
+// basta validGroupMatch y ausencia de discrepancia de evidencia index_size (la
+// evidencia b1[0] no es obligatoria: el conversor no la usa para elegir
+// variante y compacted/R16 ya acota). Para entradas de registro se mantiene la
+// exigencia actual de evidencia b1[0]. Cualquier fastValidatedAndReady==false
+// (auto-FAST desactivado, entrada explicita FULL_COMPUTE_FALLBACK/REJECTED/
+// UNKNOWN o validacion rechazada) degrada a FALLBACK.
+VariantChoice ChooseVariantForPso(bool validGroupMatch, bool indexEvidence, bool indexMismatch,
+                                  bool autoFast, bool fastValidatedAndReady, bool fallbackReady) noexcept;
 
 // ---------------------------------------------------------------------------
 // Chunking MeshEmu v10 (slices Z -> filas Y -> runs X)
@@ -290,5 +327,109 @@ bool AssignUploadSlotExecution(uint32_t slot, uint64_t reservaId, uint64_t signa
 // Devuelve true si lo libero (slot nunca enviado a ExecuteCommandLists).
 bool ReleaseReservedUploadSlot(uint32_t slot, uint64_t reservaId, std::vector<uint64_t>& pending,
                                std::vector<uint64_t>& ownerReservaId) noexcept;
+
+// ---------------------------------------------------------------------------
+// Hito 6 (Objetivo 1): parseo puro de D3D12_COMMAND_SIGNATURE_DESC con
+// DISPATCH_MESH, offsets de argumentos, validacion contra la root signature,
+// rangos del argument/count buffer y chunking del pre-pass GPU de count.
+// No depende de D3D12 ni de Windows (testeable en tests/cpp).
+// ---------------------------------------------------------------------------
+// Espejo de D3D12_INDIRECT_ARGUMENT_TYPE (mismos valores numericos).
+enum class IndirectArgType : uint32_t {
+    kDraw = 0,
+    kDrawIndexed = 1,
+    kDispatch = 2,
+    kVertexBufferView = 3,
+    kIndexBufferView = 4,
+    kRootConstant = 5,  // D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT
+    kConstantBufferView = 6,
+    kShaderResourceView = 7,
+    kUnorderedAccessView = 8,
+    kDispatchRays = 9,
+    kDispatchMesh = 10,
+    kIncrementingConstant = 11,
+};
+
+// Espejo de D3D12_ROOT_PARAMETER_TYPE (mismos valores numericos).
+enum class RootParamType : uint32_t {
+    kDescriptorTable = 0,
+    k32BitConstants = 1,
+    kConstantBufferView = 2,
+    kShaderResourceView = 3,
+    kUnorderedAccessView = 4,
+};
+
+const char* IndirectArgTypeName(uint32_t type) noexcept;
+
+struct IndirectArgDescInput {
+    uint32_t type = 0;
+    uint32_t rootParamIndex = 0;
+    uint32_t destOffsetDwords = 0;
+    uint32_t numDwords = 0;
+};
+
+struct IndirectPrefixArg {
+    uint32_t type = 0;              // IndirectArgType
+    uint32_t offset = 0;            // offset en bytes dentro del record
+    uint32_t size = 0;              // bytes que ocupa en el record
+    uint32_t rootParamIndex = 0;
+    uint32_t destOffsetDwords = 0;  // solo ROOT_CONSTANT
+    uint32_t numDwords = 0;         // solo ROOT_CONSTANT
+};
+
+// Resultado del analisis de una command signature con DISPATCH_MESH.
+// Soporta: prefijos ROOT_CONSTANT/CBV/SRV/UAV (antes de DISPATCH_MESH) y
+// DISPATCH_MESH como ultimo argumento. Rechaza de forma explicita: ausencia o
+// multiplicidad de DISPATCH_MESH, argumentos posteriores al mesh, tipos no
+// soportados (VBV/IBV/DRAW/DISPATCH_RAYS/desconocidos) y stride invalido.
+struct CommandSignatureLayout {
+    bool supported = false;
+    const char* reason = "ok";
+    uint32_t byteStride = 0;
+    uint32_t numArgs = 0;
+    uint32_t meshArgIndex = 0;
+    uint32_t meshOffset = 0;
+    uint32_t prefixBytes = 0;
+    uint32_t totalArgBytes = 0;
+    bool simple = false;       // 1 arg DISPATCH_MESH, offset 0, stride 12
+    bool hasPrefixArgs = false;
+    std::vector<IndirectPrefixArg> prefixArgs;
+};
+
+CommandSignatureLayout AnalyzeCommandSignature(const IndirectArgDescInput* args, uint32_t numArgs,
+                                               uint32_t byteStride) noexcept;
+
+struct RootParamSigInfo {
+    uint32_t type = 0;       // RootParamType
+    uint32_t numDwords = 0;  // solo k32BitConstants
+};
+
+// Valida que cada argumento prefijo referencia un root parameter existente y
+// del tipo compatible (root constants dentro de rango, CBV/SRV/UAV exactos).
+// Devuelve "ok" o un motivo estatico.
+const char* ValidatePrefixArgsAgainstRootParams(const CommandSignatureLayout& layout,
+                                                 const RootParamSigInfo* params,
+                                                 uint32_t numParams) noexcept;
+
+// Rango total [argsOffset, argsOffset + maxCount*byteStride) con validacion de
+// overflow uint64 y limites del buffer (bufferBytes).
+struct IndirectBatchRange {
+    bool ok = false;
+    const char* reason = "ok";
+    uint64_t totalBytes = 0;
+};
+
+IndirectBatchRange ComputeIndirectBatchRange(uint64_t argsOffset, uint32_t maxCommandCount, uint32_t byteStride,
+                                             uint64_t bufferBytes) noexcept;
+
+// Numero de grupos de compute para el pre-pass de normalizacion por count
+// (ceil(remaining/threads), acotado a maxGroupsPerDispatch para chunking).
+uint32_t CountPrepChunkGroups(uint32_t remainingCommands, uint32_t threadsPerGroup,
+                              uint32_t maxGroupsPerDispatch) noexcept;
+
+// Bytes necesarios en el buffer normalizado de registros (maxCount * stride).
+// Devuelve false si hay overflow o si excede capacity.
+bool IndirectNormRange(uint32_t maxCommandCount, uint32_t byteStride, uint64_t capacity,
+                       uint64_t* outBytes) noexcept;
 
 }  // namespace mh::emu

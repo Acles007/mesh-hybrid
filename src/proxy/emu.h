@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "emu_logic.h"
 #include "stream.h"
 
 namespace mh::emu {
@@ -85,6 +86,11 @@ struct EmuClOps {
                                               D3D12_RESOURCE_STATES, ID3D12Resource**) = nullptr;
     HRESULT (*createCommandSignature)(ID3D12Device*, const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*,
                                       REFIID, void**) = nullptr;
+    // Hito 6: recursos internos del pre-pass de count buffer y firmas
+    // internas cacheadas con prefijos.
+    HRESULT (*createComputePso)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**) = nullptr;
+    HRESULT (*createGfxPso)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**) = nullptr;
+    HRESULT (*createRootSignature)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**) = nullptr;
 };
 
 // Inicializacion perezosa (fuera de DllMain): directorios y cache root.
@@ -113,19 +119,26 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                      const EmuDeviceOps& ops) noexcept;
 
 // Command signatures con DISPATCH_MESH (ExecuteIndirect no ejecuta mesh real).
-void RegisterCommandSignature(void* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc, bool mesh) noexcept;
+// Hito 6: guarda la descripcion completa parseada (offsets/tipos/prefijos) y el
+// pRootSignature asociado para validar y aplicar argumentos por comando.
+void RegisterCommandSignature(void* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc, ID3D12RootSignature* rootSig,
+                              bool mesh) noexcept;
 bool IsMeshCommandSignature(const void* sig) noexcept;
-// Hito 5B: stride y si la firma es simple (1 arg DISPATCH_MESH, stride 12).
-bool GetMeshCommandSignatureInfo(const void* sig, uint32_t* stride, bool* simple) noexcept;
+// Copia el layout parseado (offsets de cada argumento, prefijos, stride,
+// simple) y el pRootSignature asociado. false si no es una firma mesh registrada.
+bool GetMeshCommandSignatureInfo(const void* sig, CommandSignatureLayout* layout, const void** rootSig) noexcept;
 
 // DispatchMesh real (nunca llama al DispatchMesh original).
 // Devuelve true si la variante FAST/FALLBACK se grabo realmente (compute+draw
 // emitidos en la command list); false si salio por fail-safe/skip sin dibujar.
 bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z, const EmuClOps& ops) noexcept;
 
-// Hito 5B: ExecuteIndirect(DISPATCH_MESH) sin count buffer emulado (nunca llama
-// al ExecuteIndirect original con la firma mesh). Devuelve true si se emularon
-// todos los comandos (compute via dispatchSig + draw via drawIndexedSig).
+// Hito 5B/6: ExecuteIndirect(DISPATCH_MESH) emulado (nunca llama al
+// ExecuteIndirect original con la firma mesh). Soporta pCountBuffer GPU-side
+// (pre-pass de normalizacion sin bloqueo CPU), ArgumentBufferOffset,
+// MaxCommandCount > 64 con loop seguro, y argumentos prefijo root
+// constant/CBV/SRV/UAV. Devuelve true si se emularon todos los comandos
+// (compute via dispatchSig + draw via drawIndexedSig); false si salto fail-safe.
 bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT maxCount, ID3D12Resource* args,
                                UINT64 argsOff, ID3D12Resource* countBuf, UINT64 countOff,
                                const EmuClOps& ops) noexcept;

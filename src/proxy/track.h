@@ -69,6 +69,12 @@ struct ClState {
     // (fail-safe si una CL con DispatchMesh grabado se resetea sin ejecutar).
     D3D12_RESOURCE_STATES emuScratchStateAfter = D3D12_RESOURCE_STATE_COMMON;
     bool emuScratchRecorded = false;
+    // Hito 6: estado GPU de los buffers auxiliares del proxy (registros
+    // normalizados para pCountBuffer y record combinado prefijo+DrawIndexed).
+    D3D12_RESOURCE_STATES emuNormStateAfter = D3D12_RESOURCE_STATE_COMMON;
+    D3D12_RESOURCE_STATES emuDrawRecStateAfter = D3D12_RESOURCE_STATE_COMMON;
+    bool emuTouchedNorm = false;
+    bool emuTouchedDrawRec = false;
     // Hito 5A: version monotona del estado de grabacion (PSO, root signature,
     // root args, IB/VB, topologia y resets). Las caches por ClState del hot
     // path de DispatchMesh se invalidan comparando esta version.
@@ -101,6 +107,10 @@ struct ClState {
         emuUploadSlots.clear();
         emuScratchRecorded = false;
         emuScratchStateAfter = D3D12_RESOURCE_STATE_COMMON;
+        emuNormStateAfter = D3D12_RESOURCE_STATE_COMMON;
+        emuDrawRecStateAfter = D3D12_RESOURCE_STATE_COMMON;
+        emuTouchedNorm = false;
+        emuTouchedDrawRec = false;
     }
 };
 

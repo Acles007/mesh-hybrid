@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -368,6 +369,13 @@ bool CacheMetaMatchesRequest(const MetaFile& meta, const ConvertRequest& req, ui
     const bool wantsFast = req.allow_fast && !req.force_fallback;
     const bool wantNanFree = AllowNanFreeFast(req);
     const bool cachedNanFree = (meta.fast.flags & kVariantFlagNanFreeFast) != 0u;
+    const bool cachedNanSanitized = (meta.fast.flags & kVariantFlagNanSanitized) != 0u;
+    const bool fallbackNanFree = (meta.fallback.flags & kVariantFlagNanFreeFast) != 0u;
+    const bool fallbackNanSanitized = (meta.fallback.flags & kVariantFlagNanSanitized) != 0u;
+    // Hito 6 Obj 2 (auditoria B4): un FALLBACK cacheado debe estar siempre
+    // saneado (NAN_SANITIZED y nunca NAN_FREE_FAST). Si no cumple, se fuerza
+    // la reconversion en lugar de reutilizarlo.
+    if (fallbackNanFree || !fallbackNanSanitized) return false;
     if (wantsFast) {
         constexpr uint32_t need = kVariantFlagAvailable | kVariantFlagIndexOnly;
         if ((meta.fast.flags & need) != need) return false;
@@ -376,7 +384,13 @@ bool CacheMetaMatchesRequest(const MetaFile& meta, const ConvertRequest& req, ui
         // no sirve para FAST verificado (se reconvierte a NanFreeFast) y un
         // bundle NanFreeFast nunca se reutiliza sin asset verificado o con
         // MESH_HYBRID_STRICT_NAN=1 (se reconvierte y reemplaza por sanitizado).
-        if (wantNanFree != cachedNanFree) return false;
+        // Hito 6 Obj 2: ademas un bundle sanitizado sin NAN_SANITIZED se
+        // rechaza para no reutilizar variantes sin garantia de saneamiento.
+        if (wantNanFree) {
+            if (!cachedNanFree || cachedNanSanitized) return false;
+        } else {
+            if (cachedNanFree || !cachedNanSanitized) return false;
+        }
     } else if (cachedNanFree) {
         // Sin FAST permitido (force_fallback / allow_fast=false) tampoco se
         // acepta un bundle cacheado con la variante NanFreeFast: se fuerza la
@@ -523,6 +537,12 @@ bool ValidateVariantBasic(const VariantMeta& v, bool isFast, std::string* err) {
         }
         if (v.index_size != 4u) {
             if (err) *err = "fallback variant index_size must be 4";
+            return false;
+        }
+        // Hito 6 Obj 2 (auditoria B4): FALLBACK siempre se sanea; exige
+        // NAN_SANITIZED (NAN_FREE_FAST ya se rechaza arriba en no-FAST).
+        if (!nanSanitized) {
+            if (err) *err = "fallback variant missing NAN_SANITIZED";
             return false;
         }
     }
@@ -1155,7 +1175,10 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
                                         }
                                         if (allowNanFree) {
                                             outMeta.flags |= kVariantFlagNanFreeFast;
-                                        } else if (vsres.nan_sanitized) {
+                                        } else {
+                                            // Hito 6 Obj 2: con sanitize_nan=true la
+                                            // variante FAST siempre lleva NAN_SANITIZED
+                                            // (incluso si el MS no emite stores f32).
                                             outMeta.flags |= kVariantFlagNanSanitized;
                                         }
                                         outMeta.cs_size = static_cast<uint32_t>(outBlob.size());
@@ -1201,6 +1224,24 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
                 fast_vs.clear();
                 fastMeta = VariantMeta{};
                 fastWhy = e.what();
+            }
+        }
+
+        // Hito 6 Obj 2: defensa de la politica NaN de FAST. Solo un request con
+        // trust_asset_finite=true (sin force_fallback ni STRICT_NAN) puede
+        // producir una variante NanFreeFast; en cualquier otro caso la variante
+        // FAST debe ir marcada como NAN_SANITIZED y nunca como NAN_FREE_FAST.
+        if (fastOk) {
+            const bool builtNanFree = (fastMeta.flags & kVariantFlagNanFreeFast) != 0u;
+            const bool builtNanSan = (fastMeta.flags & kVariantFlagNanSanitized) != 0u;
+            const bool nanPolicyMismatch =
+                builtNanFree != allowNanFree || builtNanSan != !allowNanFree;
+            assert(!nanPolicyMismatch);
+            if (nanPolicyMismatch) {
+                if (allowNanFree)
+                    fastMeta.flags = (fastMeta.flags | kVariantFlagNanFreeFast) & ~kVariantFlagNanSanitized;
+                else
+                    fastMeta.flags = (fastMeta.flags | kVariantFlagNanSanitized) & ~kVariantFlagNanFreeFast;
             }
         }
 
@@ -1252,8 +1293,10 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
             fbMeta.numthreads_y = static_cast<uint16_t>(msInfo.nty);
             fbMeta.numthreads_z = static_cast<uint16_t>(msInfo.ntz);
             fbMeta.index_size = 4;
-            fbMeta.flags = kVariantFlagAvailable | commonFlags |
-                           (csres.nan_sanitized ? kVariantFlagNanSanitized : 0u);
+            // FALLBACK siempre se compila con sanitize_nan=true: se marca
+            // NAN_SANITIZED de forma incondicional y nunca NAN_FREE_FAST.
+            fbMeta.flags = kVariantFlagAvailable | commonFlags | kVariantFlagNanSanitized;
+            assert((fbMeta.flags & kVariantFlagNanFreeFast) == 0u);
             fbMeta.cs_size = static_cast<uint32_t>(fb_cs.size());
             fbMeta.vs_size = static_cast<uint32_t>(fb_vs.size());
             fbMeta.cs_crc32 = Crc32Ieee(fb_cs.data(), fb_cs.size());

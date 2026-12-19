@@ -203,7 +203,11 @@ if(MESH_HYBRID_BUILD_DXIL AND DXIL_SOURCES)
             mesh_registry_headers
     )
     if(MESH_HYBRID_HAS_DXC)
-        target_link_libraries(mesh_dxil PUBLIC dxc_sdk)
+        # B6 (Hito 6): mesh_dxil carga dxcompiler.dll dinamicamente por COM
+        # (LoadLibrary/GetProcAddress); solo necesita cabeceras. No enlazar
+        # dxc_sdk (dxcompiler.lib) para no propagarlo a d3d12.dll. dxc_sdk sigue
+        # disponible para warmer/tools/tests que enlacen sus simbolos.
+        target_include_directories(mesh_dxil PUBLIC "${DXC_INCLUDE_DIR}")
         target_compile_definitions(mesh_dxil PUBLIC MESH_HYBRID_WITH_DXC=1)
     endif()
 endif()

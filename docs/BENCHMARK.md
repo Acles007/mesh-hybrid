@@ -1,4 +1,232 @@
-# Benchmark: `mesh-hybrid` vs `MeshEmu` original — Hito 5B (ABI 11)
+# Benchmark: `mesh-hybrid` vs `MeshEmu` original — Hito 6 (ABI 11)
+
+> Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json)
+> (`schema=mesh-hybrid-bench-hito6-v1`; secciones `standard`, `large`, `indirect`,
+> `coldstart`, `coldstart_multi` y `samples` con agregados, medianas y evidencia por
+> configuración; sin rutas locales ni hostname; los datos detallados por repetición y
+> logs se regeneran con el script).
+> Script reproducible: [`scripts/run_benchmark.ps1`](../scripts/run_benchmark.ps1).
+> Última pasada fresca Hito 6 (5 modos en secuencia, código final Hito 6/ABI 11):
+> `2026-12-19T18:09:36Z` (Standard), `18:10:22Z` (Large), `18:10:47Z` (Indirect),
+> `18:11:27Z` (ColdStart `PsoCount=1`) y `18:11:55Z` (ColdStart `PsoCount=2`).
+> Host: Windows 10 IoT Enterprise LTSC 19044, GPU **AMD Radeon (TM) Graphics**
+> (iGPU, `MeshShaderTier=0` real, sin mesh shaders hardware; Agility SDK
+> `D3D12Core.dll` 1.618.3, SM 6.7 expuesto). DLL del proxy:
+> `build/bin/Release/d3d12.dll` sha256
+> `8b7ad536e7329dd980f2accac268999cfa16df5cad2a09b69a28dcc2ae941227` (build final)
+> (`mesh_warmer.exe` sha256 `2e322ef71a1187bd7f06b48fd47ca92502d986882fab3c184e030f4ba81e621a`).
+> `pso_cache.bin`: sha256 `3d924ac944516d564021c82bd68f7690a663adbcf2c4aba0d883acc7949a4ea1`
+> (`PsoCount=1`, 2 entradas) y `08ca3425357e919262ca3e935f35f6e6f8739aa666d4857ede1a34319030273e`
+> (`PsoCount=2`, 4 entradas). MeshEmu de referencia: `refs/MeshEmu` `0.3.1-beta`
+> (ABI v10). El historial completo de la pasada Hito 5B se conserva más abajo.
+
+## Hito 6 — resultados (19/12/2026)
+
+> **Trazabilidad de binario:** esta pasada Hito 6 se ejecutó con el build final
+> del DLL sha256
+> `8b7ad536e7329dd980f2accac268999cfa16df5cad2a09b69a28dcc2ae941227`.
+> Una pasada previa de Hito 6 (07:03–07:07Z) se había ejecutado con el DLL
+> `ab98a055...` antes de las correcciones de revisión (Medio #1 en la ruta de
+> fallo de `CreateCommandSignature` y Bajo #2 de registro de estados); sus
+> cifras quedan sustituidas por esta pasada sobre el binario final.
+
+Pasada fresca con el código final de Hito 6 (ABI 11; `shared/mesh_registry.h`,
+`tools/registry_schema.py` y `shared/pso_cache.h` sin cambios). Los 5 modos se
+ejecutaron completos con `scripts/run_benchmark.ps1` (`exit 0`) sobre el mismo
+harness, shaders (`ms_game.hlsl` + `ps_simple.hlsl`) y host que la pasada
+histórica 5B. Los valores absolutos de la iGPU varían entre pasadas; comparar
+sobre todo los deltas intra-pasada. La evidencia de variante se toma de la
+captura de warmup (`MESH_HYBRID_CAPTURE=1`); las repeticiones miden con captura OFF.
+
+### 6.1 Modo `Standard` — 9×9 grupos, `DispatchMesh` directo
+
+`-Mode Standard -Frames 1000 -Repeats 5 -Warmup 200`
+(`generated_at_utc=2026-12-19T18:09:36Z`). 5 repeticiones intercaladas,
+timestamp queries GPU alrededor del bucle de 1000 dispatches.
+
+| Configuración | Variante verificada | GPU µs/disp (mediana) | Media ± std | Δ vs MeshEmu VS | Δ vs MeshEmu FB | Δ vs mh FALLBACK | CPU µs/disp | Píxeles |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `meshemu_vs` | MeshEmu VS-mode | 14.119 | 14.024 ± 0.308 | 0.00 % | −3.33 % | −10.35 % | 1.415 | PASS |
+| `meshemu_fallback` | MeshEmu fallback forzado | 14.605 | 14.675 ± 1.107 | +3.44 % | 0.00 % | −7.27 % | 1.462 | PASS |
+| `mh_fallback` | mesh-hybrid FALLBACK (sin registro, `MESH_HYBRID_AUTO_FAST=0`) | 15.750 | 16.193 ± 1.689 | +11.55 % | +7.84 % | 0.00 % | 2.148 | PASS |
+| `mh_fast` | mesh-hybrid FAST ABI11 vía registro (`STATIC_FAST_PATH`, `compacted=1 index_r16=1 idx_size=2`) | 15.324 | 15.719 ± 1.830 | +8.53 % | +4.93 % | −2.70 % | 2.209 | PASS |
+
+Evidencia: las 4 configuraciones producen la misma imagen byte a byte
+(`pixel_hash=0xc8ac65937b9d7649`, cobertura 51 044) validada contra la
+referencia CPU determinista (`hash=0x878a633aa52341e1`, 7 650 triángulos,
+`max_channel_delta=1/255`, `big>2/255=0`, `differing_pixels_max=3908`).
+Registro caliente: `bench-ms-game-fast` `STATIC_FAST_PATH` con flags
+`NAN_SANITIZED|INDEX_ONLY_FASTPATH|ASSET_VERIFIED`, `fast_flags=0x1c3`,
+`fallback_flags=0x5`. Captura de warmup: `mh_fast` `variant_fast_count=8`,
+`mh_fallback` `variant_fallback_count=8`; `dispatch_events=1`,
+`skipped_dispatches=0`, `pso_failed_events=0`. El PSO de `mh_fast` aparece en
+logs como `fast=1 fallback=0 fallback_deferred=1 auto_fast=0 nan_free=1
+fast_flags=0x1c3`; la línea de dispatch es
+`DispatchMesh emulado variant=FAST auto_fast=0 nan_free=1 fast_flags=0x1c3 ... groups=81 chunks=1 ... compacted=1 index_r16=1 idx_size=2 mesh_group_id=1337`.
+Es decir, el benchmark ejercita FAST resuelto por el registro `STATIC_FAST_PATH`
+y el FALLBACK perezoso (`deferred=1`), no el Zero-Config Fast Path.
+Outliers de esta pasada: `mh_fast` rep1 18.883 µs (+23 % sobre su mediana),
+`mh_fallback` rep3 18.907 µs y `meshemu_fallback` rep4 16.357 µs.
+
+### 6.2 Modo `Large` — 27×30 = 810 grupos (~10×)
+
+`-Mode Large -Frames 1000 -Repeats 5 -Warmup 200`
+(`generated_at_utc=2026-12-19T18:10:22Z`). Misma escena/harness con
+`HARNESS_GRID_X=27`, `HARNESS_GRID_Y=30` y transformación escalada; referencia
+CPU determinista para 27×30 (`hash=0x294ff2e9ccc564e7`, cobertura 50 821,
+76 260 triángulos).
+
+| Configuración | Variante verificada | GPU µs/disp (mediana) | Media ± std | Δ vs MeshEmu VS | Δ vs MeshEmu FB | Δ vs mh FALLBACK | CPU µs/disp | Píxeles |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `meshemu_vs` | MeshEmu VS-mode | 71.066 | 73.057 ± 4.188 | 0.00 % | −49.33 % | −49.34 % | 1.442 | PASS |
+| `meshemu_fallback` | MeshEmu fallback forzado | 140.258 | 141.753 ± 4.282 | +97.36 % | 0.00 % | −0.01 % | 1.437 | PASS |
+| `mh_fallback` | mesh-hybrid FALLBACK (sin registro) | 140.266 | 144.057 ± 8.681 | +97.38 % | +0.01 % | 0.00 % | 2.119 | PASS |
+| `mh_fast` | mesh-hybrid FAST ABI11 (`compacted=1 index_r16=1 idx_size=2`) | 63.112 | 63.105 ± 0.352 | **−11.19 %** | **−55.00 %** | **−55.01 %** | 2.201 | PASS |
+
+Con 810 grupos la ventaja de FAST compactado R16 es clara y muy estable
+(std 0.352 µs): **−55.01 % frente a `mh_fallback`**, **−55.00 % frente a
+`MeshEmu fallback`** y **−11.19 % frente a `MeshEmu VS`**. Las 4 configuraciones
+coinciden byte a byte (`pixel_hash=0x46d12c32f7bd7fad`, cobertura 50 821;
+`differing_pixels_max=4254`, `max_channel_delta=1/255`, `big>2/255=0`). Evidencia
+de captura: `mh_fast` `variant_fast_count=8`, `mh_fallback`
+`variant_fallback_count=8`, `skipped_dispatches=0`, `pso_failed_events=0`;
+`mh_fast` con `fallback_deferred=1` y `auto_fast=0` (FAST por registro, grupos
+810 `chunks=1`). Outliers: `meshemu_vs` rep2 80.495 µs y `mh_fallback` rep2
+156.659 µs.
+
+### 6.3 Modo `Indirect` — `ExecuteIndirect(DISPATCH_MESH)` (9×9)
+
+`-Mode Indirect -Frames 1000 -Repeats 5 -Warmup 200`
+(`generated_at_utc=2026-12-19T18:10:47Z`). Harness con
+`HARNESS_DISPATCH_MODE=indirect`: firma simple `DISPATCH_MESH` (stride 12,
+`MaxCommandCount=1`, `pCountBuffer=nullptr`, sin prefijos). `MeshEmu 0.3.1` no
+participa en este modo; solo se compara `mh_fast` frente a `mh_fallback`.
+
+| Configuración | Variante verificada | GPU µs/disp (mediana) | Media ± std | Δ vs mh FALLBACK | CPU µs/disp | Píxeles |
+|---|---|---:|---:|---:|---:|---|
+| `mh_fallback` | mesh-hybrid FALLBACK (sin registro) | 15.050 | 15.165 ± 0.394 | 0.00 % | 2.592 | PASS |
+| `mh_fast` | mesh-hybrid FAST ABI11 (`STATIC_FAST_PATH`) | 15.041 | 16.127 ± 2.731 | **−0.06 %** | 2.735 | PASS |
+
+En esta pasada las medianas quedan prácticamente empatadas (diferencia de
+0.009 µs, −0.06 %), dentro del ruido: `mh_fast` tiene un outlier en rep5
+(20.994 µs, +39.6 % sobre su mediana) que eleva su std a 2.731 µs. La pasada
+previa (DLL `ab98a055...`, 07:03Z) dio −3.75 %; no hay ventaja medible estable
+del modo indirecto en 9×9.
+
+Evidencia de ejecución indirecta (captura de warmup):
+- `mh_fast`: `execute_indirect_mesh_events=1`, `dispatch_events=0`,
+  `variant_fast_count=8`, `indirect_fast_count=8`,
+  `indirect_fast_evidence=true`, `skipped_dispatches=0`, `pso_failed_events=0`.
+  Línea de log (repetida 8 veces en la captura):
+  `ExecuteIndirect(DISPATCH_MESH) emulado k=0 variant=FAST auto_fast=0 nan_free=1 fast_flags=0x1c3 compacted=1 index_r16=1 prefix=0 count_buf=0 maxCount=1`.
+- `mh_fallback`: `execute_indirect_mesh_events=1`, `variant_fast_count=0`,
+  `variant_fallback_count=8`, `indirect_fast_evidence=false`.
+- Ambas configuraciones pasan contra la referencia CPU 9×9 con
+  `pixel_hash=0xc8ac65937b9d7649`, cobertura 51 044, `differing_pixels_max=3908`,
+  `max_channel_delta=1/255`, `big>2/255=0`.
+
+### 6.4 Modo `ColdStart` — creación de PSO + primer frame (`PsoCount=1`)
+
+`-Mode ColdStart -Repeats 5` (`generated_at_utc=2026-12-19T18:11:27Z`). Cada
+repetición es un proceso fresco; harness en modo `cold` (1 frame, sin warmup,
+`CreatePipelineState` cronometrado y primer frame medido con fence/timestamp).
+`meshemu_cold` arranca sin caché PSO; `mh_prewarmed` ejecuta antes
+`mesh_warmer.exe` (4/4 PSOs compilados, `commit=ok`, 2 entradas
+`CsFast`/`CsFallback`, `pso_cache.bin` sha256 `3d924ac9...`) y copia
+`pso_cache.bin`; `mh_cold` no copia `pso_cache.bin`. `mh_prewarmed` y `mh_cold`
+usan bundle ABI11 con FALLBACK perezoso (`fallback_deferred=1`). Referencia CPU
+9×9; PASS en todas las repeticiones (`pixel_hash=0xc8ac65937b9d7649`).
+
+| Configuración | PSO create ms (mediana) | Media ± std | 1er frame ms (mediana) | GPU 1er dispatch ms (mediana) | Grabación ms (mediana) | Δ PSO vs MeshEmu | Δ vs `mh_cold` | Píxeles |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `meshemu_cold` | 1.004 | 1.126 ± 0.397 | 0.226 | 0.0208 | 15.928 | 0.00 % | — | PASS |
+| `mh_prewarmed` | 8.447 | 18.883 ± 23.782 | 0.502 | 0.0989 | 16.360 | +740.96 % | +3.27 % | PASS |
+| `mh_cold` | 8.180 | 15.561 ± 16.562 | 0.494 | 0.0982 | 16.148 | +714.31 % | 0.00 % | PASS |
+
+Evidencia y notas de medida:
+- `mh_prewarmed` carga `pso_cache.bin` (2 entradas) y registra 5 hits
+  (`cs_fast`, 1 por repetición), `0` rechazados, `0` ignorados; `mh_cold`
+  registra `pso_cache no encontrado` y `miss cs_fast` (esperado). Warmer:
+  `pso_cache_written=true`, `entries=2`, `psos_total=4`/`compiled=4`/`failed=0`,
+  timestamp `2026-12-19T18:11:23Z`.
+- La primera repetición de `mesh-hybrid` es un outlier alto en `pso_create_ms`
+  (`mh_prewarmed` rep1=61.424 ms, `mh_cold` rep1=45.187 ms); el resto queda en
+  ~8.0-9.4 ms. `first_dispatch_gpu_ms` es bimodal (~0.022 vs ~0.099 ms). Las
+  medias son mucho mayores que las medianas; comparar medianas.
+- `mh_prewarmed` vs `mh_cold` difiere +3.27 % en mediana (dentro del ruido): con
+  el FALLBACK perezoso el coste dominante es el PSO stand-in + variante FAST
+  (driver/DXC), no la variante FALLBACK; el `CachedPSO` de `cs_fast` confirma
+  hits reales pero no muestra ganancia medible en esta pasada. `mesh-hybrid`
+  sigue ~8.4× más lento creando PSO que `MeshEmu` (8.45 vs 1.00 ms).
+
+### 6.5 Modo `ColdStart` multi-PSO — `PsoCount=2` (5 repeticiones)
+
+`-Mode ColdStart -Repeats 5 -PsoCount 2` (`generated_at_utc=2026-12-19T18:11:55Z`).
+Cada proceso fresco crea 2 PSOs (`HARNESS_PSO_COUNT=2`, shaders
+`ps_simple.dxil` y `ps_simple_1.dxil`; solo se dibuja el `[0]`, mismo
+`pixel_hash`). El warmer compiló 8/8 PSOs (`bundles_total=2`, `psos_total=8`,
+`psos_compiled=8`, `failed=0`, `commit=ok`, timestamp `2026-12-19T18:11:51Z`) y
+generó `pso_cache.bin` con 4 entradas (sha256 `08ca3425...`).
+
+| Configuración | PSO create total ms (mediana) | Por PSO ms (mediana) | Media ± std (total) | 1er frame ms | GPU 1er dispatch ms | Grabación ms | Δ PSO vs MeshEmu | Píxeles |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `meshemu_cold` | 1.600 | 0.800 | 1.877 ± 0.665 | 0.460 | 0.0959 | 16.761 | 0.00 % | PASS |
+| `mh_prewarmed` | 9.889 | 4.944 | 15.842 ± 13.620 | 0.250 | 0.0218 | 16.371 | +517.93 % | PASS |
+| `mh_cold` | 9.746 | 4.873 | 17.317 ± 16.855 | 0.282 | 0.0230 | 16.038 | +508.99 % | PASS |
+
+Evidencia y notas:
+- `mh_prewarmed`: 4 entradas cargadas, 10 hits `cs_fast` (2 por repetición), `0`
+  rechazados, `0` ignorados. `mh_cold`: `no encontrado` + `miss cs_fast`
+  (esperado).
+- Repetición 1 (outlier): `mh_prewarmed` total 40.202 ms
+  (`pso_create_ms_each=[38.4877, 1.6946]`); `mh_cold` total 47.466 ms
+  (`[42.4323, 5.0096]`); `meshemu_cold` rep1 3.066 ms. Repeticiones 2-5:
+  ~9.45-10.09 ms totales en `mesh-hybrid`.
+- `mh_prewarmed` vs `mh_cold`: +1.47 % en mediana (dentro del ruido); el
+  FALLBACK perezoso no reduce de forma apreciable `pso_create_ms` y `CachedPSO`
+  no muestra ganancia medible en esta pasada.
+- Deltas frente a `MeshEmu`: total +517.93 % / +508.99 % (por PSO +517.93 % /
+  +508.99 %). Todas las repeticiones PASS (`pixel_hash=0xc8ac65937b9d7649`).
+
+### Nota de honestidad
+
+- **FALLBACK perezoso + CachedPSO:** en esta pasada `mh_fast` registra
+  `fallback_deferred=1` y `mh_prewarmed` consume `pso_cache.bin` con hits reales
+  (`cs_fast`, 0 rechazados/0 ignorados), pero `pso_create_ms` no baja de forma
+  apreciable: `mh_prewarmed` vs `mh_cold` es +3.27 % (`PsoCount=1`) y +1.47 %
+  (`PsoCount=2`), dentro del ruido. El coste dominante es la creación del PSO
+  stand-in + variante FAST (driver/DXC), no la variante FALLBACK.
+  `mesh-hybrid` sigue ~8.4× más lento que `MeshEmu` creando PSO con `PsoCount=1`
+  (8.45 vs 1.00 ms) y ~6.2× con `PsoCount=2` (9.89 vs 1.60 ms).
+- **`Standard` vs `Large`:** en 81 grupos la ventaja de FAST es pequeña
+  (−2.70 % vs FALLBACK, pero +8.53 % vs MeshEmu VS esta pasada); en 810 grupos
+  es clara (−55.01 % vs FALLBACK, −11.19 % vs MeshEmu VS, std 0.352 µs). No usar
+  `Standard` para extrapolar ancho de banda.
+- **`Indirect`:** solo compara `mh_fast` vs `mh_fallback` (−0.06 %, empate
+  técnico con outlier en rep5); `MeshEmu` no tiene modo indirecto en este
+  harness. La captura confirma que `ExecuteIndirect(DISPATCH_MESH)` se emuló de
+  verdad (`execute_indirect_mesh_events=1`, `dispatch_events=0`).
+- **Auto-FAST (`MESH_HYBRID_AUTO_FAST` ON por defecto):** el benchmark `mh_fast`
+  usa un registro explícito `STATIC_FAST_PATH` y sus logs muestran `auto_fast=0`;
+  el Zero-Config Fast Path se ejercita en `scripts/validate_samples.ps1`
+  (`MeshletInstancing`: `emu: auto_fast=1`, `fallback_deferred=1`, 24/24
+  dispatches emulados con `fast_flags=0x187`) y en la verificación descrita en
+  `docs/HITO6_CONTRACT.md`.
+- **Samples (`validate_samples.ps1`, `2026-12-19T18:12:48Z`):** `ok=true`;
+  `MeshletCull` 55 dispatches (0 emulados, 55 skipped, 3 fallos esperados
+  AS/topología), `DynamicLOD` 16 (0 emulados, 16 skipped, 1 fallo esperado AS),
+  `MeshletInstancing` 24 (24 emulados, `variant_fast=8`, 0 fallos); sin crashes
+  ni `hard_failures`.
+- **Ruido del host:** durante la pasada había `SCSKiller.exe` en bandeja (~10 s
+  de CPU acumulada) y otros procesos de fondo, sin RTSS/Afterburner ni
+  `powershell` externo; la iGPU y la carga de CPU siguen variando entre pasadas,
+  así que las medianas y los deltas intra-pasada son la referencia robusta.
+
+## Historial — Hito 5B (pasada 2026-12-19T05:05-05:06Z)
+
+A continuación se conserva la pasada Hito 5B (mismo formato) como historial.
+DLL de aquella pasada: sha256
+`c344ef8fecd94b6656629a9c82cd2aabd787941457efddc0f80f35251f2667e2`.
 
 > Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json)
 > (secciones `standard`, `large` y `coldstart` con agregados, medianas y evidencia
@@ -14,7 +242,7 @@
 > (`mesh_warmer.exe` sha256 `0063634e64fdaa436bb2b7b272311635aedf6f2d3c357d89fc4e6538275e015a`).
 > MeshEmu de referencia: `refs/MeshEmu` `0.3.1-beta` (ABI v10).
 
-## Resumen ejecutivo
+### Resumen ejecutivo
 
 Mismo harness, mismos shaders (`ms_game.hlsl` + `ps_simple.hlsl`), mismo host y mismo
 runtime Agility 1.618.3 para todas las configuraciones. Resultado honesto de esta
@@ -47,7 +275,7 @@ compararse sobre todo los **deltas relativos intra-pasada**):
   **−38.88 %** frente a la misma build sin cache en esta pasada (en la pasada previa
   silenciosa fue −5.78 %; ambas direcciones favorables, magnitud ruidosa por outliers).
 
-## 1. Modo `Standard` — 9×9 grupos, direct DispatchMesh
+### 1. Modo `Standard` — 9×9 grupos, direct DispatchMesh
 
 `-Mode Standard -Frames 1000 -Repeats 5 -Warmup 200` (`generated_at_utc=2026-12-19T05:05:30Z`).
 5 repeticiones intercaladas, timestamp queries GPU alrededor del bucle de 1000 dispatches.
@@ -69,7 +297,7 @@ Las 4 configuraciones producen la **misma imagen** (`pixel_hash=0xc8ac65937b9d76
 cobertura 51 044) validada contra la referencia CPU determinista
 (`hash=0x878a633aa52341e1`, 7 650 triángulos, `max_channel_delta=1/255`, `big>2/255=0`).
 
-## 2. Modo `Large` — 27×30 = 810 grupos (~10×)
+### 2. Modo `Large` — 27×30 = 810 grupos (~10×)
 
 `-Mode Large -Frames 1000 -Repeats 5 -Warmup 200` (`generated_at_utc=2026-12-19T05:06:18Z`).
 Misma escena/harness con `HARNESS_GRID_X=27`, `HARNESS_GRID_Y=30` y transformación
@@ -92,7 +320,7 @@ imagen byte a byte (`pixel_hash=0x46d12c32f7bd7fad`, cobertura 50 821; `big>2/25
 idx_size=2`, `fast_flags=0x1c3`) comprobada en warmup y en cada repetición; `failed/`
 vacío y `skipped=0`.
 
-## 3. Modo `ColdStart` — creación de PSO + primer frame
+### 3. Modo `ColdStart` — creación de PSO + primer frame
 
 `-Mode ColdStart -Repeats 5` (`generated_at_utc=2026-12-19T05:06:55Z`). Cada repetición
 es un **proceso fresco**; harness en modo `cold` (1 frame, sin warmup,
@@ -168,6 +396,17 @@ Notas de medida:
   `emu: pso_cache cargado/hit`, `rechazado=0` e `ignorado=0` en cada repetición de
   `mh_prewarmed`.
 
+- **Hito 6 (herramientas):** `-Mode Indirect` usa `HARNESS_DISPATCH_MODE=indirect`
+  (`ExecuteIndirect(DISPATCH_MESH)` simple, `MaxCommandCount=1`, sin
+  `pCountBuffer`); `-Mode ColdStart -PsoCount N` crea N PSOs
+  (`HARNESS_PSO_COUNT=N`, `ps_simple_<i>.dxil`) y suma su tiempo en
+  `pso_create_ms` (solo dibuja el `[0]`). `mh_fallback` fija
+  `MESH_HYBRID_AUTO_FAST=0`; `mh_fast` usa registro `STATIC_FAST_PATH` y queda
+  con `fallback_deferred=1` (`auto_fast=0` en la línea de dispatch).
+- **Hito 6 (evidencia):** el modo `Indirect` exige además
+  `execute_indirect_mesh_events >= 1` en la captura de warmup y la línea
+  `ExecuteIndirect(DISPATCH_MESH) emulado ...`; `ColdStart -PsoCount N` usa
+  `--all-bundles` y N variantes PS en el warmer.
 ## Validación de soporte ejecutada
 
 - Build Release limpio `/W4` con 0 errores / 0 warnings; `ctest --test-dir build -C
@@ -184,6 +423,18 @@ Notas de medida:
 - Los tres modos de `scripts/run_benchmark.ps1` (`Standard`, `Large`, `ColdStart`)
   ejecutados completos con exit 0 en la pasada fresca `2026-12-19T05:05–05:06Z`.
 
+**Hito 6 (19/12/2026):** build Release limpio `/W4` 0 errores / 0 warnings;
+`ctest --test-dir build -C Release` 1/1; `python -m unittest discover -s
+tests/python` 89 OK; `selftest.exe flags` (`b4 fb_no_san_rej=1 cache_bad_fb_rej=1`)
+y `topo` OK; `scripts/validate_samples.ps1 -Config Release` `ok=true`
+(`2026-12-19T18:12:48Z`: `MeshletCull` 55/0 emulados, `DynamicLOD` 16/0,
+`MeshletInstancing` 24/24 con `variant_fast=8` y `auto_fast=1`); los 5 modos de
+benchmark ejecutados completos (`exit 0`) con el DLL final
+`8b7ad536...` (`2026-12-19T18:09:36Z` Standard, `18:10:22Z` Large, `18:10:47Z`
+Indirect, `18:11:27Z` ColdStart `PsoCount=1`, `18:11:55Z` ColdStart
+`PsoCount=2`). Detalle de contrato y verificación en
+[`docs/HITO6_CONTRACT.md`](HITO6_CONTRACT.md).
+
 ## Reproducción
 
 Requisitos: VS/MSVC (C++20), CMake, Windows SDK con DXC, Python 3.10+,
@@ -195,16 +446,35 @@ Requisitos: VS/MSVC (C++20), CMake, Windows SDK con DXC, Python 3.10+,
 scripts/run_benchmark.ps1 -Mode Standard -Frames 1000 -Repeats 5 -Warmup 200
 # Workload grande 27x30 (~10x grupos)
 scripts/run_benchmark.ps1 -Mode Large -Frames 1000 -Repeats 5 -Warmup 200
-# Creación de PSO + primer frame (procesos frescos)
+# ExecuteIndirect(DISPATCH_MESH) 9x9 (solo mesh-hybrid: mh_fallback vs mh_fast)
+scripts/run_benchmark.ps1 -Mode Indirect -Frames 1000 -Repeats 5 -Warmup 200
+# Creación de PSO + primer frame (procesos frescos, 1 PSO)
 scripts/run_benchmark.ps1 -Mode ColdStart -Repeats 5
+# Creación multi-PSO (2 PSOs por proceso fresco)
+scripts/run_benchmark.ps1 -Mode ColdStart -Repeats 5 -PsoCount 2
 # Sample real + pso_cache (build_and_warm)
 scripts/build_and_warm.ps1 -Config Release
+# Samples MeshletCull / DynamicLOD / MeshletInstancing (copia temporal, refs/ intacto)
+scripts/validate_samples.ps1 -Config Release
 ```
 
-Cada ejecución escribe `build/bench/results.json`, `build/bench/summary.txt` y logs
-en `build/bench/logs/`; nunca modifica `refs/`.
+Cada ejecución de benchmark escribe `build/bench/results.json`,
+`build/bench/summary.txt` y logs en `build/bench/logs/`; nunca modifica `refs/`.
+`docs/benchmark_results.json` se construye a partir de los JSON por modo
+(`build/bench_results/results_*.json`) y de
+`build/samples_validation/samples_report.json`, y se sanea para no incluir rutas
+locales ni hostname (`sanitized=true`). El contrato de Hito 6 (ABI 11, auto-FAST,
+FALLBACK perezoso, `ExecuteIndirect`, observaciones cerradas) está en
+[`docs/HITO6_CONTRACT.md`](HITO6_CONTRACT.md).
 
 ## Limitaciones y siguientes pasos (Hito 5C)
+
+> **Nota Hito 6 (19/12/2026):** esta lista es el estado al cierre de Hito 5B.
+> Hito 6 ya cubrió el benchmark indirecto (`-Mode Indirect`) y la validación de
+> los samples (`scripts/validate_samples.ps1`). Las limitaciones vigentes de
+> Hito 6 están en la sección `Limitaciones vigentes (Hito 6)` al final y en
+> `docs/HITO6_CONTRACT.md`.
+
 
 - **`ExecuteIndirect(DISPATCH_MESH)`**: implementado y con reset GPU del contador
   para registros con alguna dimensión 0; no se ejecutó un benchmark de rendimiento
@@ -227,3 +497,35 @@ en `build/bench/logs/`; nunca modifica `refs/`.
   fail-safe MeshEmu); `MESH_HYBRID_NO_PSO_CACHE=1` deshabilita el cache PSO;
   `pso_cache.bin` tiene cota práctica de 256 MiB (`LoadPsoCache` rechaza ficheros
   mayores).
+
+## Limitaciones vigentes (Hito 6)
+
+- **`pso_cache.bin` solo compute:** persiste únicamente blobs `CsFast`/`CsFallback`
+  (stages 0/1); `GfxFast`/`GfxFallback` (stages 2/3 reservados en
+  `shared/pso_cache.h`) no se persisten porque el warmer no tiene el stream gfx
+  real del juego.
+- **Sin hooks de `ID3D12PipelineLibrary` ni subobjects:** un PSO de malla cargado
+  desde una pipeline library no se emula (fail-safe skip).
+- **Multi-cola solo fail-safe:** si otra cola ejecuta command lists emuladas se
+  degrada de forma segura.
+- **`ExecuteIndirect(DISPATCH_MESH)`:** soportado solo en la cola/grafo
+  soportado; prefijos `ROOT_CONSTANT`/CBV/SRV/UAV validados contra la root
+  signature; `compacted + prefijos` degrada a FALLBACK legacy non-compacted;
+  `pCountBuffer` usa un pre-pass CS `cs_6_0` compilado con DXC COM (sin DXC se
+  omite fail-safe); `MaxCommandCount=0` es no-op; límites `MaxCommandCount<=4096`
+  y stride `<=512` B; cualquier caso no soportado hace skip sin llamar al
+  `ExecuteIndirect` real.
+- **Auto-FAST y regla 4:** `MESH_HYBRID_AUTO_FAST` ON por defecto promociona
+  FAST sin entrada de registro solo si `kReasonNotFound`, sin AS, topología
+  triángulo, layout-hash válido y bundle saneado (`NAN_SANITIZED`, nunca
+  `NAN_FREE_FAST`); con entrada de registro desconocida/deformada/rechazada se
+  mantiene el FALLBACK completo. `MESH_HYBRID_AUTO_FAST=0` lo desactiva.
+- **FALLBACK perezoso:** no reduce de forma apreciable `pso_create_ms` en este
+  host (variación dentro del ruido, +1.5–3.3 % en esta pasada); el coste
+  dominante es el PSO stand-in + variante FAST.
+- **Samples:** `MeshletCull`/`DynamicLOD` rechazan por contrato AS/topología
+  (`E_INVALIDARG`, `hresult` vacío o `0x80070057`) y sus fallos se registran en
+  `logs/failed/`; `MeshletInstancing` emula 24/24.
+- **Varianza del iGPU y del host:** usar medianas, deltas intra-pasada y repetir
+  en host silencioso; `ColdStart` tiene outliers en la primera repetición de cada
+  configuración `mesh-hybrid`.

@@ -21,6 +21,13 @@
 //
 // Shaders are loaded from disk in the current directory:
 //   ms_simple.dxil / ms_game.dxil (when HARNESS_MS_GAME is set and not "0") / ps_simple.dxil
+//   (+ ps_simple_<i>.dxil for i=1..N-1 when HARNESS_PSO_COUNT=N)
+// HARNESS_PSO_COUNT (1..32, default 1) creates N PSOs (same mesh stream + root signature,
+// different PS bytecode); only PSO[0] (ps_simple.dxil) is used to draw, so the pixel hash
+// is unchanged. pso_create_ms is the TOTAL across the N creations.
+// HARNESS_INDEX_SIZE (0..16, default 4) overrides the b1[0] index_size/UVI root
+// constant (direct and indirect prefix records); e.g. 3 removes the FAST ABI11
+// index_size=2 evidence to exercise degradation to FALLBACK with FAST already built.
 // Loaded D3D12 entry points come from the <d3d12.dll> argument (proxy or System32).
 // Linked only against d3d12.lib (for types/imports not used at runtime) and dxgi.lib.
 //
@@ -132,6 +139,50 @@ bool ParseU32(const char* s, UINT& out) {
     return true;
 }
 
+bool ParseU64(const char* s, UINT64& out) {
+    if (!s || !*s || s[0] == '-') return false;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s, &end, 10);
+    if (!end || *end != '\0') return false;
+    out = static_cast<UINT64>(v);
+    return true;
+}
+
+ComPtr<ID3D12Resource> CreateBufferResource(ID3D12Device* dev, D3D12_HEAP_TYPE heap, UINT64 bytes,
+                                            D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = heap;
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = bytes;
+    d.Height = 1;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.Format = DXGI_FORMAT_UNKNOWN;
+    d.SampleDesc = {1, 0};
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    d.Flags = flags;
+    ComPtr<ID3D12Resource> r;
+    const HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr,
+                                                    IID_PPV_ARGS(&r));
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "ERROR: CreateCommittedResource(heap=%d, bytes=%llu) failed hr=0x%08X\n",
+                     static_cast<int>(heap), static_cast<unsigned long long>(bytes), static_cast<unsigned>(hr));
+        return nullptr;
+    }
+    return r;
+}
+
+bool MapWriteBytes(ID3D12Resource* res, UINT64 offset, const void* data, size_t len) {
+    if (!res || !data || len == 0) return false;
+    D3D12_RANGE none = {0, 0};
+    void* p = nullptr;
+    if (FAILED(res->Map(0, &none, &p)) || !p) return false;
+    std::memcpy(static_cast<uint8_t*>(p) + offset, data, len);
+    res->Unmap(0, nullptr);
+    return true;
+}
+
 template <typename T>
 struct alignas(void*) SubObj {
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
@@ -231,6 +282,93 @@ int main(int argc, char** argv) {
     }
     if (coldMode) warmup = 0;  // cold mode measures the very first frame only
 
+    // Hito 6: modo indirecto ExecuteIndirect(DISPATCH_MESH) reproducible con la
+    // misma escena/root signature/shaders (mismo pixel hash que direct).
+    //   HARNESS_DISPATCH_MODE=direct|indirect (defecto direct)
+    //   HARNESS_INDIRECT_MAX_COUNT=0..4096 (defecto 1; 0 valida el no-op)
+    //   HARNESS_INDIRECT_COUNT_BUFFER=0|1 (defecto 0)
+    //   HARNESS_INDIRECT_COUNT=<u32> (defecto max_count; valor en el count buffer)
+    //   HARNESS_INDIRECT_ARGS_OFFSET=<bytes 4-aligned> (defecto 0)
+    //   HARNESS_INDIRECT_COUNT_OFFSET=<bytes 4-aligned> (defecto 0)
+    //   HARNESS_INDIRECT_COUNT_HEAP=upload|default (defecto upload)
+    //   HARNESS_INDIRECT_PREFIX_ROOT_CONSTANT=0|1 (defecto 0; firma con prefijo
+    //     ROOT_CONSTANT b1[0]=4 + DISPATCH_MESH, stride 16)
+    std::string dispatchMode = "direct";
+    if (const char* raw = std::getenv("HARNESS_DISPATCH_MODE"); raw && *raw) dispatchMode = raw;
+    if (dispatchMode != "direct" && dispatchMode != "indirect") {
+        std::fprintf(stderr, "ERROR: HARNESS_DISPATCH_MODE must be 'direct' or 'indirect' (got '%s')\n",
+                     dispatchMode.c_str());
+        return 2;
+    }
+    const bool indirectMode = (dispatchMode == "indirect");
+    auto parseU32EnvRange = [](const char* name, UINT def, UINT minV, UINT maxV, UINT& out) -> bool {
+        out = def;
+        const char* raw = std::getenv(name);
+        if (!raw || !*raw) return true;
+        UINT v = 0;
+        if (!ParseU32(raw, v) || v < minV || v > maxV) {
+            std::fprintf(stderr, "ERROR: %s must be an integer in %u..%u (got '%s')\n", name, minV, maxV, raw);
+            return false;
+        }
+        out = v;
+        return true;
+    };
+    auto parseOffsetEnv = [](const char* name, UINT64& out) -> bool {
+        out = 0;
+        const char* raw = std::getenv(name);
+        if (!raw || !*raw) return true;
+        UINT64 v = 0;
+        if (!ParseU64(raw, v) || v > (1ull << 20) || (v & 3ull) != 0) {
+            std::fprintf(stderr, "ERROR: %s must be a 4-byte aligned offset <= 1 MiB (got '%s')\n", name, raw);
+            return false;
+        }
+        out = v;
+        return true;
+    };
+    UINT indirectMaxCount = 1;
+    UINT indirectCountBufferFlag = 0;
+    UINT indirectCountValue = 1;
+    UINT64 indirectArgsOffset = 0;
+    UINT64 indirectCountOffset = 0;
+    std::string indirectCountHeap = "upload";
+    UINT indirectPrefixFlag = 0;
+    if (!parseU32EnvRange("HARNESS_INDIRECT_MAX_COUNT", 1, 0, 4096, indirectMaxCount)) return 2;
+    if (!parseU32EnvRange("HARNESS_INDIRECT_COUNT_BUFFER", 0, 0, 1, indirectCountBufferFlag)) return 2;
+    if (!parseU32EnvRange("HARNESS_INDIRECT_PREFIX_ROOT_CONSTANT", 0, 0, 1, indirectPrefixFlag)) return 2;
+    const bool indirectCountBuffer = indirectCountBufferFlag != 0;
+    const bool indirectPrefixRootConst = indirectPrefixFlag != 0;
+    {
+        const char* raw = std::getenv("HARNESS_INDIRECT_COUNT");
+        if (raw && *raw) {
+            if (!ParseU32(raw, indirectCountValue)) {
+                std::fprintf(stderr, "ERROR: invalid HARNESS_INDIRECT_COUNT '%s'\n", raw);
+                return 2;
+            }
+        } else {
+            indirectCountValue = indirectMaxCount;
+        }
+    }
+    if (!parseOffsetEnv("HARNESS_INDIRECT_ARGS_OFFSET", indirectArgsOffset)) return 2;
+    if (!parseOffsetEnv("HARNESS_INDIRECT_COUNT_OFFSET", indirectCountOffset)) return 2;
+    {
+        const char* raw = std::getenv("HARNESS_INDIRECT_COUNT_HEAP");
+        if (raw && *raw) indirectCountHeap = raw;
+        if (indirectCountHeap != "upload" && indirectCountHeap != "default") {
+            std::fprintf(stderr, "ERROR: HARNESS_INDIRECT_COUNT_HEAP must be 'upload' or 'default' (got '%s')\n",
+                         indirectCountHeap.c_str());
+            return 2;
+        }
+    }
+    // Hito 6: multi-PSO. HARNESS_PSO_COUNT=1..32 (defecto 1): crea N PSOs con el mismo
+    // mesh stream/root signature y distinto bytecode PS (ps_simple.dxil para i=0,
+    // ps_simple_<i>.dxil para i>=1). Solo se dibuja con el [0]; el pixel hash no cambia.
+    UINT psoCount = 1;
+    if (!parseU32EnvRange("HARNESS_PSO_COUNT", 1, 1, 32, psoCount)) return 2;
+    // HARNESS_INDEX_SIZE=0..16 (defecto 4): valor b1[0] index_size/UVI (directo y
+    // prefijo indirecto); p.ej. 3 elimina la evidencia index_size=2 del FAST ABI11.
+    UINT indexSize = 4;
+    if (!parseU32EnvRange("HARNESS_INDEX_SIZE", 4, 0, 16, indexSize)) return 2;
+
     HMODULE d3d = LoadLibraryA(d3dPath.c_str());
     if (!d3d) {
         std::fprintf(stderr, "ERROR: cannot load d3d12 dll '%s' (GetLastError=%lu)\n", d3dPath.c_str(),
@@ -308,18 +446,30 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Load shaders from disk (cwd).
+    // Load shaders from disk (cwd). PS variant 0 is ps_simple.dxil; variants i>=1 use
+    // ps_simple_<i>.dxil (same input/output signature and color, different bytecode).
     const char* msFile = gameMs ? "ms_game.dxil" : "ms_simple.dxil";
-    const char* psFile = "ps_simple.dxil";
-    std::vector<uint8_t> msBytes, psBytes;
+    std::vector<uint8_t> msBytes;
     if (!ReadAllBytes(msFile, msBytes)) {
         std::fprintf(stderr, "ERROR: cannot read shader '%s' from current directory\n", msFile);
         return 1;
     }
-    if (!ReadAllBytes(psFile, psBytes)) {
-        std::fprintf(stderr, "ERROR: cannot read shader '%s' from current directory\n", psFile);
-        return 1;
+    std::vector<std::string> psFiles;
+    std::vector<std::vector<uint8_t>> psBytesList;
+    psFiles.reserve(psoCount);
+    psBytesList.reserve(psoCount);
+    for (UINT i = 0; i < psoCount; ++i) {
+        std::string pf = (i == 0) ? std::string("ps_simple.dxil")
+                                  : ("ps_simple_" + std::to_string(i) + ".dxil");
+        std::vector<uint8_t> bytes;
+        if (!ReadAllBytes(pf.c_str(), bytes)) {
+            std::fprintf(stderr, "ERROR: cannot read shader '%s' from current directory\n", pf.c_str());
+            return 1;
+        }
+        psFiles.push_back(std::move(pf));
+        psBytesList.push_back(std::move(bytes));
     }
+    const std::string& psFile = psFiles[0];
 
     // Root signature: b0 (5 dwords, xform+groupsX) and b1 (1 dword index_size=4).
     // Both visibility MESH with DENY_* flags like MeshEmu's harness. b1[0]=4 is the
@@ -350,7 +500,7 @@ int main(int argc, char** argv) {
     MeshStream s = {};
     s.rs = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, rs.Get()};
     s.ms = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, {msBytes.data(), msBytes.size()}};
-    s.ps = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, {psBytes.data(), psBytes.size()}};
+    s.ps = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, {psBytesList[0].data(), psBytesList[0].size()}};
     s.rast.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;
     s.rast.inner = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0.f, 0.f, TRUE, FALSE, FALSE, 0,
                     D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
@@ -363,18 +513,38 @@ int main(int argc, char** argv) {
     s.sample = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, {1, 0}};
     s.mask = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, 0xffffffffu};
     D3D12_PIPELINE_STATE_STREAM_DESC sd = {sizeof(s), &s};
-    ComPtr<ID3D12PipelineState> pso;
+    std::vector<ComPtr<ID3D12PipelineState>> psos;
+    psos.reserve(psoCount);
+    std::vector<double> psoCreateEachMs;
+    psoCreateEachMs.reserve(psoCount);
     const auto tpso0 = std::chrono::steady_clock::now();
-    CHECK_HR(dev->CreatePipelineState(&sd, IID_PPV_ARGS(&pso)));
-    const auto tpso1 = std::chrono::steady_clock::now();
-    const double psoCreateMs = std::chrono::duration<double, std::milli>(tpso1 - tpso0).count();
-    {
-        const HRESULT dr = dev->GetDeviceRemovedReason();
-        if (FAILED(dr)) {
-            std::fprintf(stderr, "ERROR: device removed after CreatePipelineState hr=0x%08X\n",
-                         static_cast<unsigned>(dr));
-            return 1;
+    for (UINT i = 0; i < psoCount; ++i) {
+        s.ps = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, {psBytesList[i].data(), psBytesList[i].size()}};
+        ComPtr<ID3D12PipelineState> psoI;
+        const auto ti0 = std::chrono::steady_clock::now();
+        CHECK_HR(dev->CreatePipelineState(&sd, IID_PPV_ARGS(&psoI)));
+        const auto ti1 = std::chrono::steady_clock::now();
+        psoCreateEachMs.push_back(std::chrono::duration<double, std::milli>(ti1 - ti0).count());
+        {
+            const HRESULT dr = dev->GetDeviceRemovedReason();
+            if (FAILED(dr)) {
+                std::fprintf(stderr, "ERROR: device removed after CreatePipelineState[%u] hr=0x%08X\n", i,
+                             static_cast<unsigned>(dr));
+                return 1;
+            }
         }
+        psos.push_back(std::move(psoI));
+    }
+    const auto tpso1 = std::chrono::steady_clock::now();
+    // pso_create_ms is the TOTAL for the N PSOs (N=1 identical to the single-PSO timing).
+    const double psoCreateMs = std::chrono::duration<double, std::milli>(tpso1 - tpso0).count();
+    const double psoCreateMsPerPso = psoCreateMs / static_cast<double>(psoCount);
+    std::string psoCreateEachJson;
+    psoCreateEachJson.reserve(static_cast<size_t>(psoCount) * 12u);
+    for (UINT i = 0; i < psoCount; ++i) {
+        char buf[48];
+        std::snprintf(buf, sizeof buf, "%s%.6f", i ? "," : "", psoCreateEachMs[i]);
+        psoCreateEachJson += buf;
     }
 
     // Render target + readback.
@@ -440,6 +610,89 @@ int main(int argc, char** argv) {
     HANDLE ev = CreateEvent(nullptr, FALSE, FALSE, nullptr);
     CHECK_TRUE(ev != nullptr, "CreateEvent failed");
 
+    // Hito 6: recursos del modo indirecto ExecuteIndirect(DISPATCH_MESH).
+    ComPtr<ID3D12CommandSignature> indirectSig;
+    ComPtr<ID3D12Resource> indirectArgsBuf, indirectCountBuf, indirectCountUpload;
+    if (indirectMode) {
+        D3D12_INDIRECT_ARGUMENT_DESC iargs[2] = {};
+        UINT numIArgs = 0;
+        if (indirectPrefixRootConst) {
+            iargs[numIArgs].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+            iargs[numIArgs].Constant.RootParameterIndex = 1;
+            iargs[numIArgs].Constant.DestOffsetIn32BitValues = 0;
+            iargs[numIArgs].Constant.Num32BitValuesToSet = 1;
+            ++numIArgs;
+        }
+        iargs[numIArgs].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+        ++numIArgs;
+        const UINT indirectStride = indirectPrefixRootConst ? 16u : 12u;
+        D3D12_COMMAND_SIGNATURE_DESC isd = {};
+        isd.ByteStride = indirectStride;
+        isd.NumArgumentDescs = numIArgs;
+        isd.pArgumentDescs = iargs;
+        isd.NodeMask = 0;
+        CHECK_HR(dev->CreateCommandSignature(&isd, indirectPrefixRootConst ? rs.Get() : nullptr,
+                                             IID_PPV_ARGS(&indirectSig)));
+
+        struct Record {
+            UINT x, y, z;
+        };
+        const UINT64 argsBytes =
+            indirectArgsOffset + static_cast<UINT64>(indirectMaxCount) * indirectStride + 64ull;
+        indirectArgsBuf = CreateBufferResource(dev.Get(), D3D12_HEAP_TYPE_UPLOAD, argsBytes,
+                                               D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        CHECK_TRUE(indirectArgsBuf != nullptr, "indirect args buffer creation failed");
+        for (UINT k = 0; k < indirectMaxCount; ++k) {
+            const UINT64 recOff = indirectArgsOffset + static_cast<UINT64>(k) * indirectStride;
+            if (indirectPrefixRootConst) {
+                const UINT prefixConst = indexSize;  // b1[0] = index_size/UVI
+                CHECK_TRUE(MapWriteBytes(indirectArgsBuf.Get(), recOff, &prefixConst, sizeof(prefixConst)),
+                           "indirect prefix MapWriteBytes failed");
+            }
+            const Record rec = {GX, GY, 1};
+            CHECK_TRUE(MapWriteBytes(indirectArgsBuf.Get(), recOff + (indirectPrefixRootConst ? 4ull : 0ull),
+                                     &rec, sizeof(rec)),
+                       "indirect args MapWriteBytes failed");
+        }
+        if (indirectCountBuffer) {
+            const UINT64 countBytes = indirectCountOffset + 4ull + 64ull;
+            indirectCountUpload = CreateBufferResource(dev.Get(), D3D12_HEAP_TYPE_UPLOAD, countBytes,
+                                                       D3D12_RESOURCE_FLAG_NONE,
+                                                       D3D12_RESOURCE_STATE_GENERIC_READ);
+            CHECK_TRUE(indirectCountUpload != nullptr, "indirect count upload buffer creation failed");
+            CHECK_TRUE(MapWriteBytes(indirectCountUpload.Get(), indirectCountOffset, &indirectCountValue,
+                                     sizeof(indirectCountValue)),
+                       "indirect count MapWriteBytes failed");
+            if (indirectCountHeap == "upload") {
+                indirectCountBuf = indirectCountUpload;
+            } else {
+                indirectCountBuf = CreateBufferResource(dev.Get(), D3D12_HEAP_TYPE_DEFAULT, countBytes,
+                                                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+                CHECK_TRUE(indirectCountBuf != nullptr, "indirect count default buffer creation failed");
+                D3D12_RESOURCE_BARRIER tb = {};
+                tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                tb.Transition.pResource = indirectCountBuf.Get();
+                tb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                tb.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                tb.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                cl->ResourceBarrier(1, &tb);
+                cl->CopyBufferRegion(indirectCountBuf.Get(), 0, indirectCountUpload.Get(), 0, countBytes);
+                tb.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                tb.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                cl->ResourceBarrier(1, &tb);
+            }
+        }
+    }
+    auto EmitDraw = [&]() {
+        if (indirectMode) {
+            cl->ExecuteIndirect(indirectSig.Get(), indirectMaxCount, indirectArgsBuf.Get(), indirectArgsOffset,
+                                indirectCountBuffer ? indirectCountBuf.Get() : nullptr,
+                                indirectCountBuffer ? indirectCountOffset : 0);
+        } else {
+            cl->DispatchMesh(GX, GY, 1);
+        }
+    };
+
     // Recording starts with the first command of the frame (cold mode reports this as record_ms).
     const auto trec0 = std::chrono::steady_clock::now();
     float clear[4] = {0, 0, 0, 1};
@@ -450,34 +703,33 @@ int main(int argc, char** argv) {
     cl->RSSetViewports(1, &vp);
     cl->RSSetScissorRects(1, &sc);
     cl->SetGraphicsRootSignature(rs.Get());
-    cl->SetPipelineState(pso.Get());
+    cl->SetPipelineState(psos[0].Get());
     struct {
         float xform[4];
         UINT groupsX;
     } cb = {{1.8f / (7.0f * static_cast<float>(GX)), -1.8f / (7.0f * static_cast<float>(GY)), -0.9f, 0.9f},
             GX};
     cl->SetGraphicsRoot32BitConstants(0, 5, &cb, 0);
-    UINT indexSize = 4;
     cl->SetGraphicsRoot32BitConstants(1, 1, &indexSize, 0);
 
     const UINT measuredFrames = coldMode ? 1u : frames;
     auto t0 = std::chrono::steady_clock::now();
     auto t1 = t0;
     if (coldMode) {
-        // Timestamp window around the single DispatchMesh of the first frame.
+        // Timestamp window around the single DispatchMesh/ExecuteIndirect of the first frame.
         cl->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         t0 = std::chrono::steady_clock::now();
-        cl->DispatchMesh(GX, GY, 1);
+        EmitDraw();
         t1 = std::chrono::steady_clock::now();
         cl->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
     } else {
         // Warmup dispatches outside the timestamp window.
-        for (UINT i = 0; i < warmup; ++i) cl->DispatchMesh(GX, GY, 1);
+        for (UINT i = 0; i < warmup; ++i) EmitDraw();
 
         // D3D12 StartQuery equivalent is EndQuery(TIMESTAMP, 0).
         cl->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         t0 = std::chrono::steady_clock::now();
-        for (UINT i = 0; i < frames; ++i) cl->DispatchMesh(GX, GY, 1);
+        for (UINT i = 0; i < frames; ++i) EmitDraw();
         t1 = std::chrono::steady_clock::now();
         cl->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
     }
@@ -569,32 +821,53 @@ int main(int argc, char** argv) {
         std::printf(
             "{\"mode\":\"cold\",\"adapter\":\"%s\",\"adapter_name\":\"%s\",\"MeshShaderTier\":%u,"
             "\"HighestShaderModel\":\"0x%x\",\"grid_x\":%u,\"grid_y\":%u,"
-            "\"d3d12_dll\":\"%s\",\"shader\":\"%s\",\"ps_shader\":\"%s\",\"dispatches\":%u,\"warmup\":%u,"
+            "\"d3d12_dll\":\"%s\",\"shader\":\"%s\",\"ps_shader\":\"%s\","
+            "\"dispatch_mode\":\"%s\",\"indirect_max_count\":%u,\"indirect_count_buffer\":%s,"
+            "\"indirect_prefix_root_constant\":%s,"
+            "\"indirect_count_value\":%u,\"indirect_args_offset\":%llu,\"indirect_count_offset\":%llu,"
+            "\"indirect_count_heap\":\"%s\",\"dispatches\":%u,\"warmup\":%u,"
             "\"timestamp_freq\":%llu,\"timestamp_start\":%llu,\"timestamp_end\":%llu,"
-            "\"pso_create_ms\":%.6f,\"record_ms\":%.6f,\"first_frame_ms\":%.6f,"
+            "\"pso_count\":%u,"
+            "\"pso_create_ms\":%.6f,\"pso_create_ms_per_pso\":%.6f,\"pso_create_ms_each\":[%s],"
+            "\"record_ms\":%.6f,\"first_frame_ms\":%.6f,"
             "\"first_dispatch_gpu_ms\":%.6f,"
             "\"gpu_ms_total\":%.6f,\"gpu_us_per_dispatch\":%.6f,\"gpu_ms_per_dispatch\":%.6f,"
             "\"cpu_ms_total\":%.6f,\"cpu_us_per_dispatch\":%.6f,\"wall_ms_total\":%.6f,"
             "\"pixel_hash\":\"0x%016llx\",\"covered_pixels\":%u,\"pixels_total\":%zu,"
             "\"out\":\"%s\"}\n",
             JsonEscape(adapterMode).c_str(), JsonEscape(adapterName).c_str(), meshTier, highestSm, GX, GY,
-            JsonEscape(d3dPath).c_str(), JsonEscape(msFile).c_str(), JsonEscape(psFile).c_str(), measuredFrames,
+            JsonEscape(d3dPath).c_str(), JsonEscape(msFile).c_str(), JsonEscape(psFile).c_str(),
+            JsonEscape(dispatchMode).c_str(), indirectMaxCount, indirectCountBuffer ? "true" : "false",
+            indirectPrefixRootConst ? "true" : "false", indirectCountValue,
+            static_cast<unsigned long long>(indirectArgsOffset),
+            static_cast<unsigned long long>(indirectCountOffset), JsonEscape(indirectCountHeap).c_str(),
+            measuredFrames,
             warmup, static_cast<unsigned long long>(tsFreq), static_cast<unsigned long long>(tq0),
-            static_cast<unsigned long long>(tq1), psoCreateMs, recordMs, wallMsTotal, firstDispatchGpuMs,
+            static_cast<unsigned long long>(tq1), psoCount, psoCreateMs, psoCreateMsPerPso,
+            psoCreateEachJson.c_str(), recordMs, wallMsTotal, firstDispatchGpuMs,
             gpuMsTotal, gpuUsPerDispatch, gpuUsPerDispatch / 1000.0, cpuMsTotal, cpuUsPerDispatch, wallMsTotal,
             static_cast<unsigned long long>(pixelHash), covered, kPixels, JsonEscape(outPath).c_str());
     } else {
         std::printf(
             "{\"mode\":\"direct\",\"adapter\":\"%s\",\"adapter_name\":\"%s\",\"MeshShaderTier\":%u,"
             "\"HighestShaderModel\":\"0x%x\",\"grid_x\":%u,\"grid_y\":%u,"
-            "\"d3d12_dll\":\"%s\",\"shader\":\"%s\",\"ps_shader\":\"%s\",\"dispatches\":%u,\"warmup\":%u,"
+            "\"d3d12_dll\":\"%s\",\"shader\":\"%s\",\"ps_shader\":\"%s\","
+            "\"dispatch_mode\":\"%s\",\"indirect_max_count\":%u,\"indirect_count_buffer\":%s,"
+            "\"indirect_prefix_root_constant\":%s,"
+            "\"indirect_count_value\":%u,\"indirect_args_offset\":%llu,\"indirect_count_offset\":%llu,"
+            "\"indirect_count_heap\":\"%s\",\"dispatches\":%u,\"warmup\":%u,"
             "\"timestamp_freq\":%llu,\"timestamp_start\":%llu,\"timestamp_end\":%llu,"
             "\"gpu_ms_total\":%.6f,\"gpu_us_per_dispatch\":%.6f,\"gpu_ms_per_dispatch\":%.6f,"
             "\"cpu_ms_total\":%.6f,\"cpu_us_per_dispatch\":%.6f,\"wall_ms_total\":%.6f,"
             "\"pixel_hash\":\"0x%016llx\",\"covered_pixels\":%u,\"pixels_total\":%zu,"
             "\"out\":\"%s\"}\n",
             JsonEscape(adapterMode).c_str(), JsonEscape(adapterName).c_str(), meshTier, highestSm, GX, GY,
-            JsonEscape(d3dPath).c_str(), JsonEscape(msFile).c_str(), JsonEscape(psFile).c_str(), frames, warmup,
+            JsonEscape(d3dPath).c_str(), JsonEscape(msFile).c_str(), JsonEscape(psFile).c_str(),
+            JsonEscape(dispatchMode).c_str(), indirectMaxCount, indirectCountBuffer ? "true" : "false",
+            indirectPrefixRootConst ? "true" : "false", indirectCountValue,
+            static_cast<unsigned long long>(indirectArgsOffset),
+            static_cast<unsigned long long>(indirectCountOffset), JsonEscape(indirectCountHeap).c_str(), frames,
+            warmup,
             static_cast<unsigned long long>(tsFreq), static_cast<unsigned long long>(tq0),
             static_cast<unsigned long long>(tq1), gpuMsTotal, gpuUsPerDispatch, gpuUsPerDispatch / 1000.0,
             cpuMsTotal, cpuUsPerDispatch, wallMsTotal, static_cast<unsigned long long>(pixelHash), covered,

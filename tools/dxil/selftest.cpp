@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -186,6 +187,28 @@ static bool ReadTextFile(const std::wstring& path, std::string& out) {
     return true;
 }
 
+// B2: directorio temporal unico (PID + tag + tick) limpiado antes y despues
+// para que los bloques de cache del selftest sean idempotentes en cualquier cwd.
+static std::filesystem::path MakeUniqueTempDir(const wchar_t* tag) {
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path p =
+        std::filesystem::temp_directory_path() /
+        (std::wstring(L"mh_selftest_") + tag + L"_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+         std::to_wstring(static_cast<long long>(tick)));
+    std::error_code ec;
+    std::filesystem::remove_all(p, ec);
+    std::filesystem::create_directories(p, ec);
+    return p;
+}
+
+struct TempDirCleanup {
+    std::filesystem::path p;
+    ~TempDirCleanup() {
+        std::error_code ec;
+        std::filesystem::remove_all(p, ec);
+    }
+};
+
 // Contrato §3.6 sin DXC: ambas rutas de topologia (request registro
 // 3=TRIANGLE y metadata DXIL 2=TRIANGLE) comparten predicado y E_INVALIDARG.
 static bool RunTopologyContractPure() {
@@ -353,6 +376,12 @@ static bool RunFlagsContractPure() {
     err.clear();
     const bool fbNanFreeRejected = !ValidateVariantMetaForTest(fbNanFree, false, &err) &&
                                    Contains(err, "NAN_FREE_FAST");
+
+    // B4 (Hito 6 Obj 2): FALLBACK sin NAN_SANITIZED rechazado.
+    const VariantMeta fbNoSan = MakeFallbackVariant(kVariantFlagAvailable);
+    err.clear();
+    const bool fbNoSanRejected = !ValidateVariantMetaForTest(fbNoSan, false, &err) &&
+                                 Contains(err, "NAN_SANITIZED");
 
     // 3) NAN_FREE_FAST|NAN_SANITIZED rechazado en FAST.
     const VariantMeta fastConflictReal =
@@ -522,6 +551,16 @@ static bool RunFlagsContractPure() {
     metaSan.fast = fastSan;
     metaSan.fallback = fbSan;
 
+    // Bundle FAST sin NAN_FREE_FAST ni NAN_SANITIZED: no reutilizable (Hito 6
+    // Obj 2 exige NAN_SANITIZED cuando la peticion no permite NanFree).
+    MetaFile metaNoNan{};
+    metaNoNan.dxil_ms_hash = 0x1111;
+    metaNoNan.dxil_ps_hash = 0x2222;
+    metaNoNan.root_sig_hash = 0x3333;
+    metaNoNan.dxil_as_hash = 0x4444;
+    metaNoNan.fast = MakeFastVariant(fastBase);
+    metaNoNan.fallback = fbSan;
+
     const uint64_t effMs = 0x1111, effPs = 0x2222, effAs = 0x4444;
 
     // Asegura MESH_HYBRID_STRICT_NAN ausente durante el test de coincidencia.
@@ -565,6 +604,35 @@ static bool RunFlagsContractPure() {
     const bool sanTrustFalseHit =
         CacheMetaMatchesRequestForTest(metaSan, baseReq, effMs, effPs, effAs);
 
+    // Bundle FAST sin marca de politica NaN no reutilizable con trust=false.
+    const bool noNanPolicyRejected =
+        !CacheMetaMatchesRequestForTest(metaNoNan, baseReq, effMs, effPs, effAs) &&
+        !CacheMetaMatchesRequestForTest(metaNoNan, trustReq, effMs, effPs, effAs);
+
+    // B4: bundle con FALLBACK sin NAN_SANITIZED o con NAN_FREE_FAST no
+    // reutilizable (fuerza reconversion) en cualquier request.
+    MetaFile metaFbNoSan = metaSan;
+    metaFbNoSan.fallback = fbNoSan;
+    MetaFile metaFbNanFree = metaSan;
+    metaFbNanFree.fallback = MakeFallbackVariant(kVariantFlagAvailable | kVariantFlagNanFreeFast);
+    const bool badFallbackCacheRejected =
+        !CacheMetaMatchesRequestForTest(metaFbNoSan, baseReq, effMs, effPs, effAs) &&
+        !CacheMetaMatchesRequestForTest(metaFbNoSan, trustReq, effMs, effPs, effAs) &&
+        !CacheMetaMatchesRequestForTest(metaFbNanFree, baseReq, effMs, effPs, effAs) &&
+        !CacheMetaMatchesRequestForTest(metaFbNanFree, trustReq, effMs, effPs, effAs);
+
+    // (d) MESH_HYBRID_STRICT_NAN=1 fuerza saneado: bundle NanFree no
+    // reutilizable ni con trust_asset_finite=true; el sanitizado si.
+    SetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", L"1");
+    const bool strictNanFreeRejected =
+        !CacheMetaMatchesRequestForTest(metaNanFree, trustReq, effMs, effPs, effAs);
+    const bool strictSanHit =
+        CacheMetaMatchesRequestForTest(metaSan, trustReq, effMs, effPs, effAs);
+    // "0" no activa el flag (semantica EnvFlag): vuelve a permitir NanFree con trust.
+    SetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", L"0");
+    const bool strictZeroNanFreeHit =
+        CacheMetaMatchesRequestForTest(metaNanFree, trustReq, effMs, effPs, effAs);
+
     if (hadSavedStrict)
         SetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", savedStrict);
     else
@@ -577,19 +645,27 @@ static bool RunFlagsContractPure() {
                     abi11MissingBitsRejected && abi11IndexCoherenceRejected &&
                     abi11BadIndexSizeRejected && abi11FallbackRejected && abi11LayoutRejected &&
                     fastUnavailableOk && nanFreeTrustFalseRejected && nanFreeForceFbRejected &&
-                    sanTrustTrueRejected && nanFreeTrustTrueHit && sanTrustFalseHit;
+                    sanTrustTrueRejected && nanFreeTrustTrueHit && sanTrustFalseHit &&
+                    noNanPolicyRejected && strictNanFreeRejected && strictSanHit &&
+                    strictZeroNanFreeHit && fbNoSanRejected && badFallbackCacheRejected;
+    std::printf(
+        "b4 fb_no_san_rej=%d cache_bad_fb_rej=%d\n", (int)fbNoSanRejected,
+        (int)badFallbackCacheRejected);
     std::printf(
         "flags fast_nanfree=%d fast_san=%d fb_san=%d fb_nanfree_rej=%d conflict_rej=%d "
         "missing_bits_rej=%d resv_fast_rej=%d resv_fb_rej=%d cache_nanfree_trust0_rej=%d "
         "cache_nanfree_fbfb_rej=%d cache_san_trust1_rej=%d cache_nanfree_hit=%d "
-        "cache_san_hit=%d | abi11 const=%d c16=%d c16v256=%d c32=%d r16nc_rej=%d miss_bits_rej=%d "
-        "idx_coh_rej=%d bad_idx_rej=%d fb_rej=%d layout_rej=%d unavail_ok=%d\n",
+        "cache_san_hit=%d no_nan_policy_rej=%d strict_nanfree_rej=%d strict_san_hit=%d "
+        "strict0_nanfree_hit=%d | abi11 const=%d c16=%d c16v256=%d c32=%d r16nc_rej=%d "
+        "miss_bits_rej=%d idx_coh_rej=%d bad_idx_rej=%d fb_rej=%d layout_rej=%d unavail_ok=%d\n",
         (int)fastNanFreeOk, (int)fastSanOk, (int)fbSanOk, (int)fbNanFreeRejected,
         (int)conflictRejected, (int)missingBitsRejected, (int)fastReservedRejected,
         (int)fbReservedRejected, (int)nanFreeTrustFalseRejected, (int)nanFreeForceFbRejected,
         (int)sanTrustTrueRejected, (int)nanFreeTrustTrueHit, (int)sanTrustFalseHit,
-        (int)abi11ConstantsOk, (int)fastC16Ok, (int)fastC16V256Ok, (int)fastC32Ok, (int)fastR16NcRejected,
-        (int)abi11MissingBitsRejected, (int)abi11IndexCoherenceRejected, (int)abi11BadIndexSizeRejected,
+        (int)noNanPolicyRejected, (int)strictNanFreeRejected, (int)strictSanHit,
+        (int)strictZeroNanFreeHit, (int)abi11ConstantsOk, (int)fastC16Ok, (int)fastC16V256Ok,
+        (int)fastC32Ok, (int)fastR16NcRejected, (int)abi11MissingBitsRejected,
+        (int)abi11IndexCoherenceRejected, (int)abi11BadIndexSizeRejected,
         (int)abi11FallbackRejected, (int)abi11LayoutRejected, (int)fastUnavailableOk);
     return ok;
 }
@@ -764,6 +840,7 @@ int main(int argc, char** argv) {
     req.cache_root = std::wstring(L"cache");
     req.failed_dir = std::wstring(L"failed");
     req.log_dir = std::wstring(L".");
+    req.trust_asset_finite = false;
 
     ConvertResult r = ConvertMeshShader(req);
     std::printf("conv ok=%d cache=%d hr=%08x flags=%08x crc=%08x reason=%s\n", static_cast<int>(r.ok),
@@ -809,6 +886,12 @@ int main(int argc, char** argv) {
     if ((r.meta.fallback.flags & kVariantFlagNanFreeFast) != 0u ||
         !(r.meta.fallback.flags & kVariantFlagNanSanitized))
         return 42;
+    // Hito 6 Obj 2 (a): con trust_asset_finite=false toda variante FAST debe
+    // llevar NAN_SANITIZED y nunca NAN_FREE_FAST.
+    if ((r.meta.fast.flags & kVariantFlagAvailable) != 0u &&
+        ((r.meta.fast.flags & kVariantFlagNanFreeFast) != 0u ||
+         (r.meta.fast.flags & kVariantFlagNanSanitized) == 0u))
+        return 49;
     if (!(r.meta.fast.flags & kVariantFlagNanSanitized) || !(r.meta.fallback.flags & kVariantFlagNanSanitized))
         std::printf("warn: nan sanitized bits missing fast=%x fb=%x\n", r.meta.fast.flags, r.meta.fallback.flags);
     if (r.meta.bundle_crc32 != r.artifact_crc32) return 9;
@@ -883,6 +966,107 @@ int main(int argc, char** argv) {
                 static_cast<int>(r2.from_cache), r2.artifact_crc32,
                 static_cast<int>(r2.artifact_crc32 == r.artifact_crc32 && r2.fallback_cs == r.fallback_cs));
     if (!r2.ok || !r2.from_cache || r2.fallback_cs != r.fallback_cs) return 14;
+
+    // Hito 6 Obj 2: politica NaN FAST de extremo a extremo con shaders reales.
+    // (a) trust_asset_finite=false => FAST saneado (sin NAN_FREE_FAST);
+    // (b) trust_asset_finite=true (sin STRICT_NAN) => FAST NanFree;
+    // (c) cache: bundle NanFree no se reutiliza con trust=false (reconvierte a
+    //     saneado) y bundle saneado se reconvierte a NanFree con trust=true;
+    // (d) MESH_HYBRID_STRICT_NAN=1 fuerza saneado incluso con trust=true.
+    {
+        wchar_t savedStrict[64] = L"";
+        const DWORD savedStrictLen =
+            GetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", savedStrict,
+                                    static_cast<DWORD>(sizeof(savedStrict) / sizeof(savedStrict[0])));
+        const bool hadSavedStrict =
+            savedStrictLen > 0 && savedStrictLen < sizeof(savedStrict) / sizeof(savedStrict[0]);
+        auto restoreStrictEnv = [&]() {
+            if (hadSavedStrict)
+                SetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", savedStrict);
+            else
+                SetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", nullptr);
+        };
+        SetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", nullptr);
+
+        constexpr uint32_t needCompactFlags =
+            kVariantFlagAvailable | kVariantFlagIndexOnly | kVariantFlagCompacted | kVariantFlagIndexR16;
+        auto fastIsSanitized = [](const ConvertResult& c) -> bool {
+            return c.ok && (c.meta.fast.flags & kVariantFlagAvailable) != 0u &&
+                   (c.meta.fast.flags & kVariantFlagNanFreeFast) == 0u &&
+                   (c.meta.fast.flags & kVariantFlagNanSanitized) != 0u;
+        };
+        auto fastIsNanFree = [](const ConvertResult& c) -> bool {
+            return c.ok && (c.meta.fast.flags & kVariantFlagAvailable) != 0u &&
+                   (c.meta.fast.flags & kVariantFlagNanFreeFast) != 0u &&
+                   (c.meta.fast.flags & kVariantFlagNanSanitized) == 0u;
+        };
+
+        // B2: cada ejecucion usa un subdirectorio temporal unico (PID + tick)
+        // limpiado antes y despues; no depende del cwd ni de restos previos.
+        const std::filesystem::path nanPolicyRoot = MakeUniqueTempDir(L"cache_nanpolicy");
+        TempDirCleanup nanPolicyGuard{nanPolicyRoot};
+
+        ConvertRequest rn = req;
+        rn.layout_hash = lh ^ 0x0000000000A11CE1ULL;
+        rn.cache_root = nanPolicyRoot.wstring();
+        rn.failed_dir = (nanPolicyRoot / L"failed").wstring();
+        rn.log_dir = nanPolicyRoot.wstring();
+        rn.trust_asset_finite = true;
+
+        // (b) trust=true => FAST NanFree (sin constantes de saneamiento en VS).
+        ConvertResult n1 = ConvertMeshShader(rn);
+        std::printf("nanpolicy trust1 ok=%d cache=%d fast_flags=%x reason=%s\n", (int)n1.ok,
+                    (int)n1.from_cache, n1.meta.fast.flags, n1.reason.c_str());
+        bool okN1 = !n1.from_cache && fastIsNanFree(n1);
+        if (okN1 && !n1.fast_vs.empty()) {
+            std::string vll, verr;
+            okN1 = dxc::Disassemble(n1.fast_vs, &vll, &verr) == 0 && !Contains(vll, "2139095040");
+        }
+
+        // (c) bundle NanFree + trust=false => reconvierte a saneado compacted R16
+        // y no reutiliza cache; la siguiente llamada saneada si es hit.
+        ConvertRequest r0 = rn;
+        r0.trust_asset_finite = false;
+        ConvertResult s1 = ConvertMeshShader(r0);
+        const bool okS1 = !s1.from_cache && fastIsSanitized(s1) &&
+                          (s1.meta.fast.flags & needCompactFlags) == needCompactFlags &&
+                          s1.meta.fast.index_size == 2u;
+        ConvertResult s2 = ConvertMeshShader(r0);
+        const bool okS2 = s2.from_cache && fastIsSanitized(s2);
+
+        // (c) bundle saneado + trust=true => reconvierte a NanFree; luego hit.
+        ConvertResult n2 = ConvertMeshShader(rn);
+        const bool okN2 = !n2.from_cache && fastIsNanFree(n2);
+        ConvertResult n3 = ConvertMeshShader(rn);
+        const bool okN3 = n3.from_cache && fastIsNanFree(n3);
+
+        // (d) STRICT_NAN=1 con trust=true => saneado en nueva conversion y al
+        // encontrarse un bundle NanFree cacheado (se reconvierte y reemplaza).
+        SetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", L"1");
+        ConvertRequest rs = rn;
+        rs.layout_hash = lh ^ 0x00000000005771C7ULL;
+        ConvertResult st1 = ConvertMeshShader(rs);
+        const bool okSt1 = !st1.from_cache && fastIsSanitized(st1) &&
+                           (st1.meta.fast.flags & needCompactFlags) == needCompactFlags;
+        ConvertResult st2 = ConvertMeshShader(rn);
+        const bool okSt2 = !st2.from_cache && fastIsSanitized(st2);
+        restoreStrictEnv();
+
+        std::printf("nanpolicy trust0_reconv ok=%d cache=%d flags=%x | trust0_hit ok=%d cache=%d | "
+                    "trust1_reconv ok=%d cache=%d flags=%x | trust1_hit ok=%d cache=%d | "
+                    "strict_new ok=%d cache=%d flags=%x | strict_existing_nf ok=%d cache=%d flags=%x\n",
+                    (int)s1.ok, (int)s1.from_cache, s1.meta.fast.flags, (int)s2.ok, (int)s2.from_cache,
+                    (int)n2.ok, (int)n2.from_cache, n2.meta.fast.flags, (int)n3.ok, (int)n3.from_cache,
+                    (int)st1.ok, (int)st1.from_cache, st1.meta.fast.flags, (int)st2.ok,
+                    (int)st2.from_cache, st2.meta.fast.flags);
+        if (!okN1) return 50;
+        if (!okS1) return 51;
+        if (!okS2) return 52;
+        if (!okN2) return 53;
+        if (!okN3) return 54;
+        if (!okSt1) return 55;
+        if (!okSt2) return 56;
+    }
 
     MetaFile lm{};
     std::vector<uint8_t> fcs, fvs, bcs, bvs;
@@ -997,9 +1181,13 @@ int main(int argc, char** argv) {
     //  (2) allow_fast=true mismo layout_hash -> reconvierte y publica ambas;
     //  (3) allow_fast=true -> hit de cache.
     {
+        const std::filesystem::path poisonRoot = MakeUniqueTempDir(L"cache_poison");
+        TempDirCleanup poisonGuard{poisonRoot};
         ConvertRequest rp = req;
         rp.layout_hash = lh ^ 0x00000000000F0F0FULL;
-        rp.cache_root = L"cache_poison";
+        rp.cache_root = poisonRoot.wstring();
+        rp.failed_dir = (poisonRoot / L"failed").wstring();
+        rp.log_dir = poisonRoot.wstring();
         rp.force_fallback = true;
         ConvertResult p1 = ConvertMeshShader(rp);
         std::printf("poison1 force_fb ok=%d cache=%d fast=%d fb=%d\n", static_cast<int>(p1.ok),

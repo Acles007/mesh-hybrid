@@ -15,8 +15,23 @@ constexpr uint64_t kFastScratchCap = 256ull << 20;
 constexpr uint64_t kFastMaxGroupsCap = 3264ull;
 constexpr uint32_t kExpectedDrawArgsOffset = 256u << 20;
 constexpr uint32_t kExpectedTrashOffset = (256u << 20) + (64u * 1024u);
+// Hito 6 (Objetivo 2): bits de VariantMeta.flags (mismos que mh::dxil).
+constexpr uint32_t kVarFlagAvailable = 1u << 0;
+constexpr uint32_t kVarFlagIndexOnly = 1u << 1;
+constexpr uint32_t kVarFlagNanSanitized = 1u << 2;
+constexpr uint32_t kVarFlagAmplification = 1u << 4;
+constexpr uint32_t kVarFlagRejected = 1u << 5;
+constexpr uint32_t kVarFlagNanFreeFast = 1u << 6;
+constexpr uint32_t kVarFlagIndexR16 = 1u << 7;
+constexpr uint32_t kVarFlagCompacted = 1u << 8;
+constexpr uint32_t kVarKnownFlagsMask = 0x1FFu;
 
 }  // namespace
+
+bool AutoFastPolicyFromEnv(const char* value, bool present) noexcept {
+    if (!present || !value || value[0] == '\0') return true;
+    return !(value[0] == '0' && value[1] == '\0');
+}
 
 uint64_t HashDispatchPattern(const DispatchPattern& p) noexcept {
     // Orden canonico requerido: args por root param ascendente y vbs por slot
@@ -88,6 +103,8 @@ const char* FastRejectName(FastReject r) noexcept {
     case FastReject::kMetaOffsetsMismatch: return "meta_offsets_mismatch";
     case FastReject::kFallbackIndexSizeInvalid: return "fallback_index_size_invalid";
     case FastReject::kFallbackFlagsInvalid: return "fallback_flags_invalid";
+    case FastReject::kNanFreeFastNotTrusted: return "nan_free_fast_not_trusted";
+    case FastReject::kAutoFastNanSanitizedMissing: return "auto_fast_nan_sanitized_missing";
     }
     return "unknown";
 }
@@ -106,6 +123,10 @@ FastReject ValidateFastVariant(const FastCheckInput& in) noexcept {
     if (in.entryMeshGroupId == 0) return FastReject::kResolveNotFastPath;
     if (in.entryFlags & ~registry::kKnownFlagsMask) return FastReject::kFlagsFallbackRequired;
     if (registry::IsFallbackRequired(in.entryFlags)) return FastReject::kFlagsFallbackRequired;
+    // Hito 6 (Objetivo 2): defensa en profundidad. La variante NanFreeFast solo
+    // es valida para entradas de registro verificadas (trust_asset_finite).
+    if ((in.fastNanFreeFast || (in.fastFlags & kVarFlagNanFreeFast) != 0u) && !in.trustAssetFinite)
+        return FastReject::kNanFreeFastNotTrusted;
     if (in.streamHasAs || in.entryAsHash != 0 || in.computedAsHash != 0) return FastReject::kAsPresent;
     if (in.entryConvertAbi != in.convertAbiCurrent) return FastReject::kEntryConvertAbiMismatch;
     if (in.convertAbi != in.convertAbiCurrent || in.metaConvertAbi != in.convertAbiCurrent)
@@ -199,6 +220,112 @@ FastReject ValidateFastVariant(const FastCheckInput& in) noexcept {
     return FastReject::kNone;
 }
 
+FastReject ValidateAutoFastVariant(const FastCheckInput& in) noexcept {
+    constexpr uint16_t kTriangleTopo = static_cast<uint16_t>(registry::MregOutputTopology::TRIANGLE);
+    // Sin entrada de registro: solo se usan campos calculados en runtime y del
+    // bundle/meta FAST. Cualquier duda => rechazo (el llamante degrada a
+    // FALLBACK).
+    if (in.streamHasAs || in.computedAsHash != 0) return FastReject::kAsPresent;
+    if (!in.convertOk) return FastReject::kConvertNotOk;
+    if (in.convertAbiCurrent != registry::kConvertAbiCurrent) return FastReject::kConvertAbiMismatch;
+    if (in.convertAbi != in.convertAbiCurrent || in.metaConvertAbi != in.convertAbiCurrent)
+        return FastReject::kConvertAbiMismatch;
+    if (in.metaMagic != 0x544D484Du || in.metaVersion != 1u || in.metaHeaderSize != 208u)
+        return FastReject::kMetaAbiMismatch;
+    if (in.computedLayoutHash == 0 || in.metaLayoutHash != in.computedLayoutHash)
+        return FastReject::kMetaLayoutHashMismatch;
+    if (in.computedMsHash == 0 || in.computedRootSigHash == 0) return FastReject::kHashesMismatch;
+    if (!in.metaParsed) return FastReject::kParsedMetaMismatch;
+    if (in.parsedOutputTopology != kTriangleTopo) return FastReject::kOutputTopologyNotTriangle;
+    if (in.artifactCrc32 == 0 || in.metaBundleCrc32 == 0) return FastReject::kArtifactMissing;
+    if (in.artifactCrc32 != in.metaBundleCrc32) return FastReject::kArtifactCrcMismatch;
+
+    // Flags: saneamiento NaN obligatorio y NanFreeFast prohibido (grupo no
+    // verificado). Se rechazan bits desconocidos y flags de rechazo/amplification.
+    if (in.fastNanFreeFast || (in.fastFlags & kVarFlagNanFreeFast) != 0u)
+        return FastReject::kNanFreeFastNotTrusted;
+    if ((in.fastFlags & ~kVarKnownFlagsMask) != 0u) return FastReject::kFlagsFallbackRequired;
+    if ((in.fastFlags & (kVarFlagRejected | kVarFlagAmplification)) != 0u)
+        return FastReject::kFlagsFallbackRequired;
+    const bool nanSanitized = in.fastNanSanitized || (in.fastFlags & kVarFlagNanSanitized) != 0u;
+    if (!nanSanitized) return FastReject::kAutoFastNanSanitizedMissing;
+    if (!in.fastAvailable) return FastReject::kFastNotAvailable;
+    if (!in.fastIndexOnly) return FastReject::kFastNotIndexOnly;
+    if (in.fastFlags != 0u) {
+        if (((in.fastFlags & kVarFlagAvailable) != 0u) != in.fastAvailable)
+            return FastReject::kFlagsFallbackRequired;
+        if (((in.fastFlags & kVarFlagIndexOnly) != 0u) != in.fastIndexOnly)
+            return FastReject::kFlagsFallbackRequired;
+        if (((in.fastFlags & kVarFlagCompacted) != 0u) != in.fastCompacted)
+            return FastReject::kFastCompactedInvalid;
+        if (((in.fastFlags & kVarFlagIndexR16) != 0u) != in.fastIndexR16)
+            return FastReject::kFastIndexR16Mismatch;
+    }
+    if (in.fastVertexBytes != 0) return FastReject::kMetaVertexBytesMismatch;
+
+    // Metadata/numthreads: fast debe coincidir con la metadata parseada del MS.
+    if (in.parsedMaxVerts != in.fastMaxVerts || in.parsedMaxPrims != in.fastMaxPrims)
+        return FastReject::kParsedMetaMismatch;
+    if (in.fastNumThreadsX == 0 || in.fastNumThreadsY == 0 || in.fastNumThreadsZ == 0)
+        return FastReject::kMetaNumThreadsMismatch;
+    if (in.parsedNumThreadsX != in.fastNumThreadsX || in.parsedNumThreadsY != in.fastNumThreadsY ||
+        in.parsedNumThreadsZ != in.fastNumThreadsZ)
+        return FastReject::kMetaNumThreadsMismatch;
+    if (in.fastMaxVerts == 0 || in.fastMaxVerts > 256 || in.fastMaxPrims == 0 || in.fastMaxPrims > 256)
+        return FastReject::kMetaVertsMismatch;
+
+    // Artefactos FAST presentes y coherentes con el tamano declarado.
+    if (in.actualCsSize == 0 || in.actualVsSize == 0 || in.actualCsSize != in.fastCsSize ||
+        in.actualVsSize != in.fastVsSize)
+        return FastReject::kVariantSizeMismatch;
+
+    // index_size / INDEX_R16 / COMPACTED coherentes.
+    if (in.fastIndexSize != 2 && in.fastIndexSize != 4) return FastReject::kFastIndexSizeInvalid;
+    if (in.fastIndexR16) {
+        if (!in.fastCompacted) return FastReject::kFastIndexR16Mismatch;
+        if (in.fastIndexSize != 2) return FastReject::kFastIndexR16Mismatch;
+    } else if (in.fastIndexSize != 4) {
+        return FastReject::kFastIndexR16Mismatch;
+    }
+    if (in.fastCompacted && (!in.fastAvailable || !in.fastIndexOnly)) return FastReject::kFastCompactedInvalid;
+
+    // Offsets ABI 11.
+    if (in.fastDrawArgsOffset != kExpectedDrawArgsOffset || in.fastTrashOffset != kExpectedTrashOffset)
+        return FastReject::kMetaOffsetsMismatch;
+
+    // Layout/limites de scratch.
+    if (in.fastMaxGroups == 0) return FastReject::kFastLayoutMismatch;
+    const uint64_t maxVerts = static_cast<uint64_t>(in.fastMaxVerts);
+    const uint64_t maxPrims = static_cast<uint64_t>(in.fastMaxPrims);
+    const uint64_t indexSize = static_cast<uint64_t>(in.fastIndexSize);
+    const uint64_t idxBytes = in.fastCompacted ? (maxPrims * 3ull * indexSize) : (maxPrims * 12ull);
+    if (idxBytes == 0ull) return FastReject::kFastLayoutMismatch;
+    const uint64_t groups = static_cast<uint64_t>(in.fastMaxGroups);
+    if (groups > kFastScratchCap / idxBytes) return FastReject::kFastLayoutMismatch;
+    if (in.fastCompacted) {
+        uint64_t limit = kFastMaxGroupsCap;
+        if (in.fastIndexSize == 2) {
+            if (in.fastMaxVerts == 0) return FastReject::kFastLayoutMismatch;
+            const uint64_t r16Limit = 65536ull / maxVerts;
+            if (r16Limit < limit) limit = r16Limit;
+        }
+        uint64_t expectedGroups = kFastScratchCap / idxBytes;
+        if (expectedGroups > limit) expectedGroups = limit;
+        if (expectedGroups == 0ull) return FastReject::kFastLayoutMismatch;
+        const uint64_t expectedRegion = (expectedGroups * idxBytes + 255ull) & ~255ull;
+        if (expectedRegion > kFastScratchCap) return FastReject::kFastLayoutMismatch;
+        if (groups != expectedGroups) return FastReject::kFastLayoutMismatch;
+        if (static_cast<uint64_t>(in.fastIdxRegion) != expectedRegion)
+            return FastReject::kFastLayoutMismatch;
+    } else {
+        const uint64_t rawBytes = groups * idxBytes;
+        if (rawBytes > kFastScratchCap || static_cast<uint64_t>(in.fastIdxRegion) < rawBytes ||
+            static_cast<uint64_t>(in.fastIdxRegion) > kFastScratchCap)
+            return FastReject::kFastLayoutMismatch;
+    }
+    return FastReject::kNone;
+}
+
 FastReject ValidateFallbackVariant(const FallbackCheckInput& in) noexcept {
     constexpr uint16_t kTriangleTopo = static_cast<uint16_t>(registry::MregOutputTopology::TRIANGLE);
     if (!in.convertOk) return FastReject::kConvertNotOk;
@@ -207,6 +334,11 @@ FastReject ValidateFallbackVariant(const FallbackCheckInput& in) noexcept {
     if (in.metaConvertAbi != in.convertAbiCurrent) return FastReject::kConvertAbiMismatch;
     if (in.metaLayoutHash != in.computedLayoutHash) return FastReject::kMetaLayoutHashMismatch;
     if (!in.fallbackAvailable) return FastReject::kFastNotAvailable;
+    // B4: el FALLBACK exige AVAILABLE|NAN_SANITIZED y no puede llevar flags
+    // exclusivos de FAST (NAN_FREE_FAST 0x40, INDEX_R16 0x80, COMPACTED 0x100,
+    // INDEX_ONLY 0x2) ni bits desconocidos; NEEDS_LOWER16 (0x8) si es legitimo.
+    if ((in.fallbackFlags & 0x5u) != 0x5u) return FastReject::kFallbackFlagsInvalid;
+    if ((in.fallbackFlags & ~0xDu) != 0u) return FastReject::kFallbackFlagsInvalid;
     if (in.actualCsSize == 0 || in.actualVsSize == 0 || in.actualCsSize != in.fallbackCsSize ||
         in.actualVsSize != in.fallbackVsSize)
         return FastReject::kVariantSizeMismatch;
@@ -270,6 +402,12 @@ VariantChoice ChooseVariant(bool validGroupMatch, bool fastValidatedAndReady, bo
     return VariantChoice::kNone;
 }
 
+VariantChoice ChooseVariantForPso(bool validGroupMatch, bool indexEvidence, bool indexMismatch,
+                                  bool autoFast, bool fastValidatedAndReady, bool fallbackReady) noexcept {
+    const bool evidenceOk = autoFast ? !indexMismatch : (indexEvidence && !indexMismatch);
+    return ChooseVariant(validGroupMatch && evidenceOk, fastValidatedAndReady, fallbackReady);
+}
+
 UploadChunkBudget LimitChunksToUploadSlots(uint64_t requestedChunks, uint32_t freeSlots) noexcept {
     UploadChunkBudget b;
     const uint64_t f = static_cast<uint64_t>(freeSlots);
@@ -323,6 +461,213 @@ bool ReleaseReservedUploadSlot(uint32_t slot, uint64_t reservaId, std::vector<ui
     if (slot >= ownerReservaId.size() || ownerReservaId[slot] != reservaId) return false;
     pending[slot] = 0ull;
     ownerReservaId[slot] = 0ull;
+    return true;
+}
+
+const char* IndirectArgTypeName(uint32_t type) noexcept {
+    switch (static_cast<IndirectArgType>(type)) {
+    case IndirectArgType::kDraw: return "draw";
+    case IndirectArgType::kDrawIndexed: return "draw_indexed";
+    case IndirectArgType::kDispatch: return "dispatch";
+    case IndirectArgType::kVertexBufferView: return "vertex_buffer_view";
+    case IndirectArgType::kIndexBufferView: return "index_buffer_view";
+    case IndirectArgType::kRootConstant: return "root_constant";
+    case IndirectArgType::kConstantBufferView: return "constant_buffer_view";
+    case IndirectArgType::kShaderResourceView: return "shader_resource_view";
+    case IndirectArgType::kUnorderedAccessView: return "unordered_access_view";
+    case IndirectArgType::kDispatchRays: return "dispatch_rays";
+    case IndirectArgType::kDispatchMesh: return "dispatch_mesh";
+    case IndirectArgType::kIncrementingConstant: return "incrementing_constant";
+    }
+    return "unknown";
+}
+
+namespace {
+
+CommandSignatureLayout RejectSig(uint32_t byteStride, uint32_t numArgs, const char* reason) noexcept {
+    CommandSignatureLayout out;
+    out.supported = false;
+    out.reason = reason;
+    out.byteStride = byteStride;
+    out.numArgs = numArgs;
+    return out;
+}
+
+}  // namespace
+
+CommandSignatureLayout AnalyzeCommandSignature(const IndirectArgDescInput* args, uint32_t numArgs,
+                                               uint32_t byteStride) noexcept {
+    if (!args || numArgs == 0) return RejectSig(byteStride, numArgs, "no_arguments");
+    if (byteStride == 0) return RejectSig(byteStride, numArgs, "stride_zero");
+    if ((byteStride & 3u) != 0) return RejectSig(byteStride, numArgs, "stride_not_multiple_of_4");
+    if (numArgs > 64) return RejectSig(byteStride, numArgs, "too_many_arguments");
+
+    uint32_t meshCount = 0;
+    uint32_t meshIndex = 0;
+    for (uint32_t i = 0; i < numArgs; ++i) {
+        if (args[i].type == static_cast<uint32_t>(IndirectArgType::kDispatchMesh)) {
+            ++meshCount;
+            meshIndex = i;
+        }
+    }
+    if (meshCount == 0) return RejectSig(byteStride, numArgs, "no_dispatch_mesh");
+    if (meshCount > 1) return RejectSig(byteStride, numArgs, "multiple_dispatch_mesh");
+    if (meshIndex + 1 != numArgs) return RejectSig(byteStride, numArgs, "args_after_dispatch_mesh");
+
+    try {
+        CommandSignatureLayout out;
+        out.byteStride = byteStride;
+        out.numArgs = numArgs;
+        out.meshArgIndex = meshIndex;
+        out.prefixArgs.reserve(meshIndex);
+        uint32_t offset = 0;
+        for (uint32_t i = 0; i < meshIndex; ++i) {
+            const IndirectArgDescInput& a = args[i];
+            IndirectPrefixArg p;
+            p.type = a.type;
+            p.offset = offset;
+            p.rootParamIndex = a.rootParamIndex;
+            switch (static_cast<IndirectArgType>(a.type)) {
+            case IndirectArgType::kRootConstant:
+                if (a.numDwords == 0 || a.numDwords > 64)
+                    return RejectSig(byteStride, numArgs, "root_constant_invalid");
+                if (a.destOffsetDwords >= 64 || a.destOffsetDwords > 64u - a.numDwords)
+                    return RejectSig(byteStride, numArgs, "root_constant_range");
+                p.destOffsetDwords = a.destOffsetDwords;
+                p.numDwords = a.numDwords;
+                p.size = a.numDwords * 4u;
+                break;
+            case IndirectArgType::kConstantBufferView:
+            case IndirectArgType::kShaderResourceView:
+            case IndirectArgType::kUnorderedAccessView:
+                p.size = 8u;
+                break;
+            case IndirectArgType::kVertexBufferView:
+                return RejectSig(byteStride, numArgs, "vertex_buffer_view_unsupported");
+            case IndirectArgType::kIndexBufferView:
+                return RejectSig(byteStride, numArgs, "index_buffer_view_unsupported");
+            case IndirectArgType::kDraw:
+                return RejectSig(byteStride, numArgs, "draw_prefix_unsupported");
+            case IndirectArgType::kDrawIndexed:
+                return RejectSig(byteStride, numArgs, "draw_indexed_prefix_unsupported");
+            case IndirectArgType::kDispatch:
+                return RejectSig(byteStride, numArgs, "dispatch_prefix_unsupported");
+            case IndirectArgType::kDispatchRays:
+                return RejectSig(byteStride, numArgs, "dispatch_rays_unsupported");
+            case IndirectArgType::kIncrementingConstant:
+                return RejectSig(byteStride, numArgs, "incrementing_constant_unsupported");
+            case IndirectArgType::kDispatchMesh:
+                // Imposible: meshIndex es el unico DISPATCH_MESH y va al final.
+                return RejectSig(byteStride, numArgs, "multiple_dispatch_mesh");
+            default:
+                // Incluye tipos futuros/desconocidos (p.ej. RENDER_TARGET_VIEW si
+                // el runtime anadiera alguno) -> fail-safe explicito.
+                return RejectSig(byteStride, numArgs, "unknown_arg_type_unsupported");
+            }
+            if (offset > 0xFFFFFFFFu - p.size)
+                return RejectSig(byteStride, numArgs, "offsets_overflow");
+            offset += p.size;
+            if (offset > byteStride)
+                return RejectSig(byteStride, numArgs, "stride_too_small");
+            out.prefixArgs.push_back(p);
+        }
+        if (offset > 0xFFFFFFFFu - 12u) return RejectSig(byteStride, numArgs, "offsets_overflow");
+        out.meshOffset = offset;
+        out.totalArgBytes = offset + 12u;
+        if (out.totalArgBytes > byteStride)
+            return RejectSig(byteStride, numArgs, "stride_too_small");
+        out.prefixBytes = out.meshOffset;
+        out.hasPrefixArgs = !out.prefixArgs.empty();
+        out.simple = (out.meshArgIndex == 0 && out.prefixBytes == 0 && out.totalArgBytes == 12u &&
+                      out.byteStride == 12u);
+        out.supported = true;
+        out.reason = "ok";
+        return out;
+    } catch (...) {
+        return RejectSig(byteStride, numArgs, "analysis_exception");
+    }
+}
+
+const char* ValidatePrefixArgsAgainstRootParams(const CommandSignatureLayout& layout,
+                                                 const RootParamSigInfo* params,
+                                                 uint32_t numParams) noexcept {
+    for (const IndirectPrefixArg& p : layout.prefixArgs) {
+        if (p.rootParamIndex >= numParams || !params) return "root_param_out_of_range";
+        const RootParamSigInfo& rp = params[p.rootParamIndex];
+        const RootParamType rt = static_cast<RootParamType>(rp.type);
+        switch (static_cast<IndirectArgType>(p.type)) {
+        case IndirectArgType::kRootConstant:
+            if (rt != RootParamType::k32BitConstants) return "root_constant_param_mismatch";
+            if (p.destOffsetDwords > rp.numDwords || p.numDwords > rp.numDwords - p.destOffsetDwords)
+                return "root_constant_range";
+            break;
+        case IndirectArgType::kConstantBufferView:
+            if (rt != RootParamType::kConstantBufferView) return "cbv_param_mismatch";
+            break;
+        case IndirectArgType::kShaderResourceView:
+            if (rt != RootParamType::kShaderResourceView) return "srv_param_mismatch";
+            break;
+        case IndirectArgType::kUnorderedAccessView:
+            if (rt != RootParamType::kUnorderedAccessView) return "uav_param_mismatch";
+            break;
+        default:
+            return "unsupported_prefix_kind";
+        }
+    }
+    return "ok";
+}
+
+IndirectBatchRange ComputeIndirectBatchRange(uint64_t argsOffset, uint32_t maxCommandCount, uint32_t byteStride,
+                                             uint64_t bufferBytes) noexcept {
+    IndirectBatchRange out;
+    if (maxCommandCount == 0) {
+        out.ok = true;
+        out.totalBytes = 0;
+        return out;
+    }
+    if (byteStride == 0) {
+        out.reason = "stride_zero";
+        return out;
+    }
+    const uint64_t stride = static_cast<uint64_t>(byteStride);
+    const uint64_t count = static_cast<uint64_t>(maxCommandCount);
+    if (count > UINT64_MAX / stride) {
+        out.reason = "args_range_overflow";
+        return out;
+    }
+    const uint64_t span = count * stride;
+    if (argsOffset > UINT64_MAX - span) {
+        out.reason = "args_range_overflow";
+        return out;
+    }
+    if (argsOffset + span > bufferBytes) {
+        out.reason = "args_out_of_range";
+        return out;
+    }
+    out.ok = true;
+    out.totalBytes = span;
+    return out;
+}
+
+uint32_t CountPrepChunkGroups(uint32_t remainingCommands, uint32_t threadsPerGroup,
+                              uint32_t maxGroupsPerDispatch) noexcept {
+    if (remainingCommands == 0 || threadsPerGroup == 0 || maxGroupsPerDispatch == 0) return 0;
+    uint64_t groups = (static_cast<uint64_t>(remainingCommands) + threadsPerGroup - 1ull) / threadsPerGroup;
+    if (groups > maxGroupsPerDispatch) groups = maxGroupsPerDispatch;
+    return static_cast<uint32_t>(groups);
+}
+
+bool IndirectNormRange(uint32_t maxCommandCount, uint32_t byteStride, uint64_t capacity,
+                       uint64_t* outBytes) noexcept {
+    if (outBytes) *outBytes = 0;
+    if (byteStride == 0) return false;
+    if (maxCommandCount == 0) return true;
+    const uint64_t count = static_cast<uint64_t>(maxCommandCount);
+    const uint64_t stride = static_cast<uint64_t>(byteStride);
+    if (count > UINT64_MAX / stride) return false;
+    const uint64_t bytes = count * stride;
+    if (bytes > capacity) return false;
+    if (outBytes) *outBytes = bytes;
     return true;
 }
 
