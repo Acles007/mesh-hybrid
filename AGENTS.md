@@ -11,3 +11,8 @@
 ## Compilación esperada
 - C++20 con MSVC / CMake (Windows x64): `cmake -B build -A x64 && cmake --build build --config Release`
 - Python 3.10+ para herramientas offline en `tools/` y pruebas con `pytest`.
+
+## Protocolo de relevo (OpenCode <-> Antigravity)
+- Al iniciar cualquier sesión, leer **SIEMPRE** `HANDOFF.md` antes que `PROGRESS.md` o `docs/PROGRESS_ARCHIVE.md` (abrir `docs/PROGRESS_ARCHIVE.md` solo si hace falta consultar un detalle histórico de los Hitos 0–5B).
+- Al terminar cualquier bloque de trabajo o antes de cambiar de herramienta, actualizar `HANDOFF.md` manteniendo sus 6 secciones fijas y **sin pasar de 80 líneas** (y < 3 KB).
+- En Antigravity se puede invocar `/relevo` (`.agents/skills/relevo/SKILL.md`) para refrescar `HANDOFF.md` y revisar `git status` antes de hacer commit.
