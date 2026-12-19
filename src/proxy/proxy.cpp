@@ -571,6 +571,7 @@ enum DevSlot {
     kDevCreatePlacedResource = 29,
     kDevCreateReservedResource = 30,
     kDevCreateCommandSignature = 41,
+    kDevCreatePipelineLibrary = 44,     // ID3D12Device1
     kDevCreatePipelineState = 47,
     kDevCreateCommandList1 = 51,
     kDevCreateCommittedResource1 = 53,  // ID3D12Device4
@@ -609,15 +610,23 @@ enum ClSlot {
     kClExecuteIndirect = 59,
     kClDispatchMesh = 79,
 };
+enum PlSlot {
+    kPlStorePipeline = 8,
+    kPlLoadGraphicsPipeline = 9,
+    kPlLoadComputePipeline = 10,
+    kPlLoadPipeline = 13,  // ID3D12PipelineLibrary1
+};
 enum { kQueueExecuteCommandLists = 10 };
 enum { kFactoryCreateDevice = 9, kSdkCreateDeviceFactory = 4 };
 
 SlotTab t_devCreateCommandQueue, t_devCreateGraphicsPipelineState, t_devCreateComputePipelineState,
     t_devCreateCommandList, t_devCheckFeatureSupport, t_devCreateDescriptorHeap, t_devCreateRootSignature,
     t_devCreateShaderResourceView, t_devCreateUnorderedAccessView, t_devCreateCommittedResource, t_devCreatePlacedResource,
-    t_devCreateReservedResource, t_devCreateCommandSignature, t_devCreatePipelineState, t_devCreateCommandList1,
-    t_devCreateCommittedResource1, t_devCreateCommittedResource2, t_devCreatePlacedResource1, t_devCreateCommandQueue1,
-    t_qExecuteCommandLists;
+    t_devCreateReservedResource, t_devCreateCommandSignature, t_devCreatePipelineLibrary, t_devCreatePipelineState,
+    t_devCreateCommandList1, t_devCreateCommittedResource1, t_devCreateCommittedResource2, t_devCreatePlacedResource1,
+    t_devCreateCommandQueue1, t_qExecuteCommandLists;
+
+SlotTab t_plStorePipeline, t_plLoadGraphicsPipeline, t_plLoadComputePipeline, t_plLoadPipeline;
 
 SlotTab t_clClose, t_clReset, t_clClearState, t_clCopyBufferRegion, t_clCopyTextureRegion, t_clCopyResource,
     t_clIASetPrimitiveTopology, t_clSetPipelineState, t_clResourceBarrier, t_clSetComputeRootSignature,
@@ -627,6 +636,7 @@ SlotTab t_clClose, t_clReset, t_clClearState, t_clCopyBufferRegion, t_clCopyText
 SlotTab t_facCreateDevice, t_sdkCreateDeviceFactory;
 
 void HookDevice(void* obj);
+void HookPipelineLibrary(void* obj);
 void HookFactory(void* obj);
 void HookSdkConfig(void* obj);
 void HookCommandList(void* obj);
@@ -859,6 +869,122 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreatePipelineState(ID3D12Device2* self, const D
     return hr;
 }
 
+// ---------------------------------------------------------------------------
+// Hito 6.1: Hooks seguros de ID3D12Device1::CreatePipelineLibrary e
+// ID3D12PipelineLibrary / ID3D12PipelineLibrary1.
+// Evitan que juegos que usan Pipeline Libraries puenteen la emulacion de Mesh
+// Shaders o contaminen el blob serializado con PSOs stand-in.
+// ---------------------------------------------------------------------------
+HRESULT STDMETHODCALLTYPE Hk_PlStorePipeline(ID3D12PipelineLibrary* self, LPCWSTR pName,
+                                             ID3D12PipelineState* pPipeline) {
+    auto o = ORIG(t_plStorePipeline, self, decltype(&Hk_PlStorePipeline));
+    if (!o) return E_FAIL;
+    if (pPipeline && mh::emu::IsEmuPso(pPipeline)) {
+        static std::atomic<uint64_t> skipCount{0};
+        const uint64_t n = skipCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            mh::DiagLog("info", "PipelineLibrary::StorePipeline omitido para PSO emulado (stand-in), total=" +
+                                    std::to_string(n));
+        }
+        return S_OK;
+    }
+    return o(self, pName, pPipeline);
+}
+
+HRESULT STDMETHODCALLTYPE Hk_PlLoadGraphicsPipeline(ID3D12PipelineLibrary* self, LPCWSTR pName,
+                                                    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc,
+                                                    REFIID riid, void** ppPipelineState) {
+    auto o = ORIG(t_plLoadGraphicsPipeline, self, decltype(&Hk_PlLoadGraphicsPipeline));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pName, pDesc, riid, ppPipelineState);
+    if (FAILED(hr) && hr != E_INVALIDARG) LogLegacyPsoFailure(hr, "PipelineLibrary::LoadGraphicsPipeline");
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_PlLoadComputePipeline(ID3D12PipelineLibrary* self, LPCWSTR pName,
+                                                   const D3D12_COMPUTE_PIPELINE_STATE_DESC* pDesc,
+                                                   REFIID riid, void** ppPipelineState) {
+    auto o = ORIG(t_plLoadComputePipeline, self, decltype(&Hk_PlLoadComputePipeline));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pName, pDesc, riid, ppPipelineState);
+    if (FAILED(hr) && hr != E_INVALIDARG) LogLegacyPsoFailure(hr, "PipelineLibrary::LoadComputePipeline");
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_PlLoadPipeline(ID3D12PipelineLibrary1* self, LPCWSTR pName,
+                                            const D3D12_PIPELINE_STATE_STREAM_DESC* pDesc,
+                                            REFIID riid, void** ppPipelineState) {
+    auto o = ORIG(t_plLoadPipeline, self, decltype(&Hk_PlLoadPipeline));
+    if (!o) return E_FAIL;
+    try {
+        mh::StreamView sv(pDesc);
+        if (sv.ok && sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) != nullptr) {
+            if (sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS) != nullptr) {
+                // Rechazo seguro fail-safe para Amplification Shaders (reservado Hito 7).
+                mh::DiagLog("warn", "PipelineLibrary1::LoadPipeline(AS+MS) rechazado fail-safe (0x80070057)");
+                mh::QueuePsoFailure(std::string(), std::string(), std::string(),
+                                    static_cast<int32_t>(E_INVALIDARG),
+                                    "PipelineLibrary1::LoadPipeline(amplification_unsupported)");
+                mh::track::OnPsoCreated(nullptr, pDesc, E_INVALIDARG);
+                return E_INVALIDARG;
+            }
+            ID3D12Device2* dev2 = nullptr;
+            if (FAILED(self->GetDevice(IID_PPV_ARGS(&dev2))) || !dev2) {
+                if (dev2) dev2->Release();
+                mh::DiagLog("warn", "PipelineLibrary1::LoadPipeline(MS): GetDevice(ID3D12Device2) fallo");
+                return E_INVALIDARG;
+            }
+            mh::emu::EmuDeviceOps eops;
+            eops.createComputePso = &OrigEmuCreateComputePso;
+            eops.createGfxPso = &OrigEmuCreateGfxPso;
+            eops.createBuffer = &OrigEmuCreateBuffer;
+            eops.createRootSignature = &OrigEmuCreateRootSignature;
+            eops.createCommandSignature = &OrigEmuCreateCommandSignature;
+            const HRESULT hr =
+                mh::emu::HandleCreateMeshPipelineState(dev2, sv, pDesc, riid, ppPipelineState, eops);
+            dev2->Release();
+            return hr;
+        }
+    } catch (...) {
+        return E_FAIL;
+    }
+    const HRESULT hr = o(self, pName, pDesc, riid, ppPipelineState);
+    void* pso = (SUCCEEDED(hr) && ppPipelineState) ? *ppPipelineState : nullptr;
+    mh::track::OnPsoCreated(pso, pDesc, hr);
+    return hr;
+}
+
+void HookPipelineLibrary(void* obj) {
+    if (!obj) return;
+    try {
+        ID3D12PipelineLibrary* pl = nullptr;
+        if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&pl))) && pl) {
+            HookSlot(t_plStorePipeline, pl, kPlStorePipeline, (void*)&Hk_PlStorePipeline);
+            HookSlot(t_plLoadGraphicsPipeline, pl, kPlLoadGraphicsPipeline, (void*)&Hk_PlLoadGraphicsPipeline);
+            HookSlot(t_plLoadComputePipeline, pl, kPlLoadComputePipeline, (void*)&Hk_PlLoadComputePipeline);
+            pl->Release();
+        }
+        ID3D12PipelineLibrary1* pl1 = nullptr;
+        if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&pl1))) && pl1) {
+            HookSlot(t_plLoadPipeline, pl1, kPlLoadPipeline, (void*)&Hk_PlLoadPipeline);
+            pl1->Release();
+        }
+    } catch (...) {
+    }
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevCreatePipelineLibrary(ID3D12Device1* self, const void* pLibraryBlob,
+                                                      SIZE_T BlobLength, REFIID riid,
+                                                      void** ppPipelineLibrary) {
+    auto o = ORIG(t_devCreatePipelineLibrary, self, decltype(&Hk_DevCreatePipelineLibrary));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, pLibraryBlob, BlobLength, riid, ppPipelineLibrary);
+    if (SUCCEEDED(hr) && ppPipelineLibrary && *ppPipelineLibrary) {
+        HookPipelineLibrary(*ppPipelineLibrary);
+    }
+    return hr;
+}
+
 HRESULT STDMETHODCALLTYPE Hk_DevCreateRootSignature(ID3D12Device* self, UINT nodeMask,
                                                     const void* pBlobWithRootSignature, SIZE_T blobLengthInBytes,
                                                     REFIID riid, void** ppvRootSignature) {
@@ -948,7 +1074,8 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandSignature(ID3D12Device* self,
         }
     }
     HRESULT hr = o(self, pDesc, pRootSignature, riid, ppvCommandSignature);
-    if (mesh && FAILED(hr) && pDesc && pDesc->pArgumentDescs && pDesc->NumArgumentDescs <= 16) {
+    if (mesh && FAILED(hr) && pDesc && pDesc->pArgumentDescs &&
+        pDesc->NumArgumentDescs <= kMaxCommandSignatureArgs) {
         // El runtime puede rechazar DISPATCH_MESH en GPUs sin mesh shaders; la
         // firma solo se usa como clave (ExecuteIndirect mesh se salta), asi que
         // se crea una stand-in DISPATCH con el mismo layout (patron MeshEmu).
@@ -1638,6 +1765,11 @@ void HookDevice(void* obj) {
     HookSlot(t_devCreateReservedResource, dev, kDevCreateReservedResource, (void*)&Hk_DevCreateReservedResource);
     HookSlot(t_devCreateCommandSignature, dev, kDevCreateCommandSignature, (void*)&Hk_DevCreateCommandSignature);
 
+    ID3D12Device1* dev1 = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev1))) && dev1) {
+        HookSlot(t_devCreatePipelineLibrary, dev1, kDevCreatePipelineLibrary, (void*)&Hk_DevCreatePipelineLibrary);
+        dev1->Release();
+    }
     ID3D12Device2* dev2 = nullptr;
     if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2) {
         HookSlot(t_devCreatePipelineState, dev2, kDevCreatePipelineState, (void*)&Hk_DevCreatePipelineState);

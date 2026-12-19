@@ -966,6 +966,7 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
                 s.fallbackVsSize = m.fallback.vs_size;
                 BundleArtifacts& a = artifacts[i];
                 a.meta = m;
+                a.dir = d.dirPath;
                 a.fastCs = std::move(fcs);
                 a.fastVs = std::move(fvs);
                 a.fallbackCs = std::move(bcs);

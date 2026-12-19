@@ -6,7 +6,10 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
+
+#include "sha256.h"
 
 #ifdef MESH_HYBRID_WITH_DXC
 #include <windows.h>
@@ -357,6 +360,63 @@ bool ShaderNeedsNative16(const void* bytecode, size_t len) noexcept {
     return false;
 }
 
+bool ExtractMsMetaFromDxbc(const void* bytecode, size_t len, MsMeta& out) noexcept {
+    out = MsMeta{};
+    if (!bytecode || len < 32) return false;
+    const uint8_t* p = static_cast<const uint8_t*>(bytecode);
+    if (std::memcmp(p, "DXBC", 4) != 0) return false;
+    uint32_t parts = 0;
+    std::memcpy(&parts, p + 28, sizeof parts);
+    if (parts > 64) return false;
+    bool havePsv = false;
+    bool sfiLowPrec = false;
+    for (uint32_t i = 0; i < parts; ++i) {
+        const size_t offSlot = 32 + static_cast<size_t>(i) * 4;
+        if (offSlot + 4 > len) break;
+        uint32_t off = 0;
+        std::memcpy(&off, p + offSlot, sizeof off);
+        if (static_cast<size_t>(off) + 12 > len) continue;
+        uint32_t partSz = 0;
+        std::memcpy(&partSz, p + off + 4, sizeof partSz);
+        if (static_cast<size_t>(off) + 8 + static_cast<size_t>(partSz) > len) continue;
+        if (std::memcmp(p + off, "SFI0", 4) == 0 && partSz >= 8) {
+            uint64_t flags = 0;
+            std::memcpy(&flags, p + off + 8, sizeof flags);
+            // 0x40000 = D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS, 0x20 = MINIMUM_PRECISION
+            sfiLowPrec = (flags & 0x40020ull) != 0;
+        } else if (std::memcmp(p + off, "PSV0", 4) == 0 && partSz >= 52) {
+            uint32_t infoSz = 0;
+            std::memcpy(&infoSz, p + off + 8, sizeof infoSz);
+            if (infoSz < 48 || static_cast<size_t>(infoSz) + 4 > static_cast<size_t>(partSz)) continue;
+            const uint8_t* d = p + off + 12;
+            const uint8_t stage = d[24];
+            const uint8_t topo = d[27];  // PSVRuntimeInfo1::MS::MeshOutputTopology (2 = triangle)
+            if (stage != 13u || topo != 2u) return false;
+            uint16_t maxV = 0, maxP = 0;
+            std::memcpy(&maxV, d + 12, sizeof maxV);
+            std::memcpy(&maxP, d + 14, sizeof maxP);
+            uint32_t ntx = 0, nty = 0, ntz = 0;
+            std::memcpy(&ntx, d + 36, sizeof ntx);
+            std::memcpy(&nty, d + 40, sizeof nty);
+            std::memcpy(&ntz, d + 44, sizeof ntz);
+            if (ntx < 1u || nty < 1u || ntz < 1u || ntx > 1024u || nty > 1024u || ntz > 1024u) return false;
+            if (static_cast<uint64_t>(ntx) * nty * ntz > 1024ull) return false;
+            if (maxV < 1u || maxV > 256u || maxP < 1u || maxP > 256u) return false;
+            out.numthreadsX = static_cast<uint16_t>(ntx);
+            out.numthreadsY = static_cast<uint16_t>(nty);
+            out.numthreadsZ = static_cast<uint16_t>(ntz);
+            out.shaderMaxVerts = maxV;
+            out.shaderMaxPrims = maxP;
+            out.outputTopology = 3;  // MregOutputTopology::TRIANGLE
+            havePsv = true;
+        }
+    }
+    if (!havePsv) return false;
+    out.needsLower16 = sfiLowPrec;
+    out.parsed = true;
+    return true;
+}
+
 #ifdef MESH_HYBRID_WITH_DXC
 namespace {
 
@@ -406,6 +466,19 @@ bool ExtractMsMeta(const void* bytecode, size_t len, MsMeta& out, std::string* e
             if (err) *err = "bytecode vacio o fuera de limite";
             return false;
         }
+        // Hito 6.1: cache en RAM por SHA-256[:8] del bytecode MS para evitar
+        // desensamblar el mismo MS multiples veces (p.ej. N PSOs con distinto PS).
+        const uint64_t key = mh::Sha256First8Le(bytecode, len);
+        static std::mutex cacheMu;
+        static std::unordered_map<uint64_t, MsMeta> metaCache;
+        {
+            std::lock_guard<std::mutex> lk(cacheMu);
+            auto it = metaCache.find(key);
+            if (it != metaCache.end()) {
+                out = it->second;
+                return out.parsed;
+            }
+        }
         DxcCreateInstanceProc create = GetDxcCreate();
         if (!create) {
             if (err) *err = "dxcompiler.dll no disponible";
@@ -443,6 +516,11 @@ bool ExtractMsMeta(const void* bytecode, size_t len, MsMeta& out, std::string* e
         } else {
             if (err) *err = "CreateBlobFromPinned fallo";
         }
+        if (ok) {
+            std::lock_guard<std::mutex> lk(cacheMu);
+            if (metaCache.size() >= 1024u) metaCache.clear();
+            metaCache[key] = out;
+        }
         return ok;
     } catch (...) {
         out = MsMeta{};
@@ -458,6 +536,12 @@ std::string DxcInfoString() noexcept {
         static bool done = false;
         std::lock_guard<std::mutex> lk(infoMu);
         if (done) return cached;
+        // Hito 6.1: no cargar dxcompiler.dll (~2.5 ms) solo para formatear una
+        // linea de diagnostico cuando la ruta caliente no ha necesitado DXC.
+        {
+            std::lock_guard<std::mutex> dlk(g_dxcMu);
+            if (!g_dxcTried) return "dxc=not_loaded";
+        }
         done = true;
         DxcCreateInstanceProc create = GetDxcCreate();
         if (!create) {

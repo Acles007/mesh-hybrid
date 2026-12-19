@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 run_benchmark.ps1 — Reproducible A/B benchmark of mesh-shader emulation proxies on the same GPU/workload.
 
@@ -27,7 +27,7 @@ upload ring: 200 + 1000 dispatches.)
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Standard', 'ColdStart', 'Large', 'Indirect')]
+    [ValidateSet('Standard', 'ColdStart', 'Large', 'Indirect', 'IndirectLarge')]
     [string]$Mode = 'Standard',
     [int]$Frames = 1000,
     [int]$Repeats = 5,
@@ -52,14 +52,15 @@ $ScriptMakeRegistry = Join-Path $RepoRoot 'scripts\bench_make_registry.py'
 $ScriptReference = Join-Path $RepoRoot 'scripts\bench_reference.py'
 $ResultsPath = Join-Path $BenchRoot 'results.json'
 
+$isLargeScene = ($Mode -eq 'Large' -or $Mode -eq 'IndirectLarge')
+$isIndirectMode = ($Mode -eq 'Indirect' -or $Mode -eq 'IndirectLarge')
 $gridX = 9
 $gridY = 9
-if ($Mode -eq 'Large') { $gridX = 27; $gridY = 30 }
-if ($Mode -eq 'Indirect') { $gridX = 9; $gridY = 9 }
-$runDispatchMode = $(if ($Mode -eq 'Indirect') { 'indirect' } else { 'direct' })
-$sceneDesc = $(if ($Mode -eq 'Large') { '27x30 mesh groups (810; ~10x vs 9x9) / 256x256 RGBA8' } else { '9x9 mesh groups / 256x256 RGBA8' })
-$workloadSummary = $(if ($Mode -eq 'Large') { '27x30 groups (810; ~10x vs 9x9) / 256x256 RGBA8' } else { '9x9 groups / 256x256 RGBA8' })
-$cpuRefName = $(if ($Mode -eq 'Large') { 'cpu_reference_large.rgba' } else { 'cpu_reference.rgba' })
+if ($isLargeScene) { $gridX = 27; $gridY = 30 }
+$runDispatchMode = $(if ($isIndirectMode) { 'indirect' } else { 'direct' })
+$sceneDesc = $(if ($isLargeScene) { '27x30 mesh groups (810; ~10x vs 9x9) / 256x256 RGBA8' } else { '9x9 mesh groups / 256x256 RGBA8' })
+$workloadSummary = $(if ($isLargeScene) { '27x30 groups (810; ~10x vs 9x9) / 256x256 RGBA8' } else { '9x9 groups / 256x256 RGBA8' })
+$cpuRefName = $(if ($isLargeScene) { 'cpu_reference_large.rgba' } else { 'cpu_reference.rgba' })
 
 $script:CommandHistory = New-Object System.Collections.ArrayList
 
@@ -782,8 +783,8 @@ $baseEnv = @{
     # Dispatch (Standard/Large/Indirect): 'indirect' solo en -Mode Indirect.
     # El resto de mandos indirectos se limpian para usar sus defectos (count buffer
     # off, args/count offset 0, count heap upload, sin prefijo), salvo MAX_COUNT=1.
-    HARNESS_DISPATCH_MODE = $(if ($Mode -eq 'Indirect') { 'indirect' } else { $null })
-    HARNESS_INDIRECT_MAX_COUNT = $(if ($Mode -eq 'Indirect') { '1' } else { $null })
+    HARNESS_DISPATCH_MODE = $(if ($isIndirectMode) { 'indirect' } else { $null })
+    HARNESS_INDIRECT_MAX_COUNT = $(if ($isIndirectMode) { '1' } else { $null })
     HARNESS_INDIRECT_COUNT_BUFFER = $null
     HARNESS_INDIRECT_COUNT = $null
     HARNESS_INDIRECT_ARGS_OFFSET = $null
@@ -791,7 +792,7 @@ $baseEnv = @{
     HARNESS_INDIRECT_COUNT_HEAP = $null
     HARNESS_INDIRECT_PREFIX_ROOT_CONSTANT = $null
     # Multi-PSO: ColdStart con -PsoCount N; Indirect con 1; Standard/Large sin override.
-    HARNESS_PSO_COUNT = $(if ($Mode -eq 'ColdStart') { [string]$PsoCount } elseif ($Mode -eq 'Indirect') { '1' } else { $null })
+    HARNESS_PSO_COUNT = $(if ($Mode -eq 'ColdStart') { [string]$PsoCount } elseif ($isIndirectMode) { '1' } else { $null })
     MESHEMU_NO_VS_MODE = $null
     MESH_HYBRID_LOG_DIR = $null
     MESH_HYBRID_CACHE_DIR = $null
@@ -1492,12 +1493,12 @@ if ($Mode -eq 'ColdStart') {
 # ---------------------------------------------------------------------------
 Write-Host "[5/7] Preparando configuraciones (conversion/bundle/registro) ..."
 $configOrder = @('meshemu_vs', 'meshemu_fallback', 'mh_fallback', 'mh_fast')
-if ($Mode -eq 'Indirect') { $configOrder = @('mh_fallback', 'mh_fast') }
+if ($isIndirectMode) { $configOrder = @('mh_fallback', 'mh_fast') }
 $configStates = @{}
 
 # --- MeshEmu configs (VS mode and forced fallback) ---
 # Indirect solo compara las configs mesh-hybrid (mh_fallback, mh_fast).
-if ($Mode -ne 'Indirect') {
+if (-not $isIndirectMode) {
 foreach ($cfg in @(
         @{ Name = 'meshemu_vs'; ForceFallback = $false; Label = 'MeshEmu v0.3.1 VS mode (ABI v10)'; ExpectMode = 'VS mode' },
         @{ Name = 'meshemu_fallback'; ForceFallback = $true; Label = 'MeshEmu v0.3.1 FALLBACK (MESHEMU_NO_VS_MODE=1)'; ExpectMode = 'fallback' }
@@ -1555,7 +1556,7 @@ foreach ($cfg in @(
         Reps = New-Object System.Collections.ArrayList
     }
 }
-}  # if ($Mode -ne 'Indirect')
+}  # if (-not $isIndirectMode)
 
 # --- mesh-hybrid FALLBACK ---
 Write-Host "      [mh_fallback] copia + generacion bundle (sin registro) ..."
@@ -1574,7 +1575,7 @@ Assert-True ($mhFbWarmCap.exists) 'mesh-hybrid fallback: no se creo capture.json
 Assert-True ($mhFbWarmCap.variant_fallback_count -ge 1) 'mesh-hybrid fallback warmup no registro variant=FALLBACK'
 Assert-True ($mhFbWarmCap.variant_fast_count -eq 0) 'mesh-hybrid fallback warmup registro variant=FAST inesperadamente'
 Assert-True ($mhFbWarmCap.pso_failed_events -eq 0) 'mesh-hybrid fallback warmup registro pso_failed'
-if ($Mode -eq 'Indirect') {
+if ($isIndirectMode) {
     Assert-True ($mhFbWarmCap.execute_indirect_mesh_events -ge 1) 'mesh-hybrid fallback warmup no registro execute_indirect_mesh'
 } else {
     Assert-True ($mhFbWarmCap.emulated_dispatches -ge 1) 'mesh-hybrid fallback warmup no registro DispatchMesh emulado'
@@ -1670,7 +1671,7 @@ Assert-True ($mhFastWarmCap.variant_fast_count -ge 1) 'mesh-hybrid fast warmup N
 Assert-True ($mhFastWarmCap.variant_fallback_count -eq 0) 'mesh-hybrid fast warmup registro variant=FALLBACK inesperadamente'
 Assert-True ($mhFastWarmCap.registry_loaded) 'mesh-hybrid fast warmup no cargo el registro'
 Assert-True ($mhFastWarmCap.pso_failed_events -eq 0) 'mesh-hybrid fast warmup registro pso_failed'
-if ($Mode -eq 'Indirect') {
+if ($isIndirectMode) {
     Assert-True ($mhFastWarmCap.execute_indirect_mesh_events -ge 1) 'mesh-hybrid fast warmup no registro execute_indirect_mesh'
 } else {
     Assert-True ($mhFastWarmCap.emulated_dispatches -ge 1) 'mesh-hybrid fast warmup no registro DispatchMesh emulado'
@@ -1680,7 +1681,7 @@ Assert-True ($mhFastWarmCap.convert_events[0] -match 'ok=1') 'mesh-hybrid fast w
 Assert-True ($mhFastWarmCap.convert_events[0] -match 'from_cache=1') 'mesh-hybrid fast warmup no reutilizo el bundle cacheado NanFree'
 Assert-True ($mhFastWarmCap.convert_events[0] -match 'allow_fast=1' -and $mhFastWarmCap.convert_events[0] -match 'force_fallback=0') 'mesh-hybrid fast warmup no pidio FAST en ConvertMeshShader'
 Assert-True ($mhFastWarmCap.convert_events[0] -match 'nan_free=1') 'mesh-hybrid fast warmup no uso bundle NanFreeFast (nan_free=0)'
-if ($Mode -eq 'Indirect') {
+if ($isIndirectMode) {
     Assert-True ($mhFastWarmCap.indirect_fast_evidence) ("mesh-hybrid fast indirect warmup: falta evidencia 'ExecuteIndirect(DISPATCH_MESH) emulado ... variant=FAST ... compacted=1 index_r16=1 idx_size=2' (ver {0})" -f $mhFastWarmCap.path)
 } else {
     Assert-True ($mhFastWarmCap.fast_abi11_evidence) ("mesh-hybrid fast warmup: falta evidencia ABI11 (compacted=1 index_r16=1 idx_size=2) en 'DispatchMesh emulado variant=FAST' (ver {0})" -f $mhFastWarmCap.path)
@@ -1743,9 +1744,10 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
         $hj = $hres.Json
         Assert-True ([int]$hj.dispatches -eq $Frames) "harness $name rep$rep reporto dispatches=$($hj.dispatches) != $Frames"
         Assert-True ([int]$hj.covered_pixels -eq $refCovered) "harness $name rep$rep covered=$($hj.covered_pixels) != ref=$refCovered"
-        if ($Mode -eq 'Indirect') {
+        if ($isIndirectMode) {
             Assert-True ([string]$hj.dispatch_mode -eq 'indirect') "harness $name rep$rep dispatch_mode=$($hj.dispatch_mode) != indirect"
-            Assert-True ([string]$hj.pixel_hash -eq '0xc8ac65937b9d7649') ("mesh-hybrid Indirect {0} rep{1}: pixel_hash={2} != 0xc8ac65937b9d7649" -f $name, $rep, $hj.pixel_hash)
+            $expIndRepHash = $(if ($isLargeScene) { '0x46d12c32f7bd7fad' } else { '0xc8ac65937b9d7649' })
+            Assert-True ([string]$hj.pixel_hash -eq $expIndRepHash) ("mesh-hybrid {0} {1} rep{2}: pixel_hash={3} != {4}" -f $Mode, $name, $rep, $hj.pixel_hash, $expIndRepHash)
         }
 
         # Compare pixels against selected reference.
@@ -1758,7 +1760,7 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
         if (-not [bool]$cmp.identical) {
             Write-Host ("      AVISO: {0} rep{1} difiere de la referencia solo en precision (diff={2}, max_delta={3}/255, big>2=0)" -f $name, $rep, $cmp.differing_pixels, $cmp.max_channel_delta)
         }
-        if ($Mode -eq 'Indirect' -and $refKind -ne 'cpu_reference') {
+        if ($isIndirectMode -and $refKind -ne 'cpu_reference') {
             # Indirect exige PASS explicito contra la referencia CPU determinista.
             $cpuCmpLog = Join-Path $LogsDir ("{0}_rep{1}.cpu_compare.log" -f $name, $rep)
             $cpuCmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptReference, $cpuRefRgba, $outRgba) -WorkingDirectory $RepoRoot -LogPath $cpuCmpLog -Name ("{0} rep{1} cpu compare" -f $name, $rep)
@@ -1799,7 +1801,7 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
             # (con MESH_HYBRID_CAPTURE=1); las repeticiones miden con captura OFF.
             $wcap = $st.WarmupCapture
             Assert-True ($wcap.exists) "mesh-hybrid $name rep$rep sin captura de warmup"
-            if ($Mode -eq 'Indirect') {
+            if ($isIndirectMode) {
                 Assert-True (($wcap.dispatch_events + $wcap.execute_indirect_mesh_events) -ge 1) ("mesh-hybrid {0} warmup: captura sin dispatch_mesh/execute_indirect_mesh (ver {1})" -f $name, $wcap.path)
                 if ($name -eq 'mh_fast') {
                     Assert-True ($wcap.variant_fast_count -ge 1) "mesh-hybrid FAST indirect warmup NO registro variant=FAST (ver $($wcap.path))"
@@ -2031,7 +2033,7 @@ $results = [ordered]@{
         grid_y = $gridY
         shader = 'ms_game.hlsl (HARNESS_MS_GAME=1) + ps_simple.hlsl'
         dispatch_mode = $runDispatchMode
-        mode = $(if ($Mode -eq 'Indirect') { 'indirect ExecuteIndirect(DISPATCH_MESH) x N in one command list (D3D12 timestamp queries around loop)' } else { 'direct DispatchMesh x N in one command list (D3D12 timestamp queries around loop)' })
+        mode = $(if ($isIndirectMode) { 'indirect ExecuteIndirect(DISPATCH_MESH) x N in one command list (D3D12 timestamp queries around loop)' } else { 'direct DispatchMesh x N in one command list (D3D12 timestamp queries around loop)' })
         dispatches = $Frames
         warmup_dispatches = $Warmup
         repeats = $Repeats
@@ -2063,7 +2065,7 @@ Write-LogFile -Path $ResultsPath -Text $resultsJson
 $summaryLines = New-Object System.Collections.Generic.List[string]
 $summaryLines.Add('=== mesh-hybrid benchmark results ===')
 $summaryLines.Add(("GPU: {0} | real MeshShaderTier={1} | HighestShaderModel={2} | WARP MeshShaderTier={3}" -f $gpuCaps.adapter_name, $gpuCaps.MeshShaderTier, $gpuCaps.HighestShaderModel, $warpCaps.MeshShaderTier))
-$dispatchSummary = $(if ($Mode -eq 'Indirect') { 'indirect ExecuteIndirect(DISPATCH_MESH)' } else { 'direct' })
+$dispatchSummary = $(if ($isIndirectMode) { 'indirect ExecuteIndirect(DISPATCH_MESH)' } else { 'direct' })
 $summaryLines.Add(("Mode: {0} | Workload: {1} | ms_game.hlsl (HARNESS_MS_GAME=1) + ps_simple.hlsl | {2} | N={3} | warmup={4} | repeats={5}" -f $Mode, $workloadSummary, $dispatchSummary, $Frames, $Warmup, $Repeats))
 $summaryLines.Add(("Reference pixels: {0} (hash={1}, covered={2})" -f $refKind, $refHash, $refCovered))
 if (-not $warpAvailable) { $summaryLines.Add(("NOTE: WARP reference unavailable -> {0}" -f $warpRef.reason)) }
@@ -2100,7 +2102,7 @@ foreach ($name in $configOrder) {
 }
 $summaryLines.Add('')
 $summaryLines.Add(("Configs verified: " + (($configOrder | ForEach-Object { '{0}({1})' -f $_, $configsOut[$_].expected_variant }) -join ', ')))
-if ($Mode -eq 'Indirect') {
+if ($isIndirectMode) {
     $summaryLines.Add('')
     $summaryLines.Add('Indirect capture evidence (warmup capture, ExecuteIndirect(DISPATCH_MESH)):')
     foreach ($name in $configOrder) {
@@ -2122,16 +2124,17 @@ Write-Host $summaryText
 Assert-True (Test-Path $ResultsPath) "no se escribio $ResultsPath"
 $parsed = Get-Content -Raw $ResultsPath | ConvertFrom-Json
 Assert-True ($null -ne $parsed.configs.mh_fast) 'results.json sin config mh_fast'
-if ($Mode -eq 'Indirect') {
-    Assert-True ([string]$parsed.mode -eq 'Indirect') "results.json sin mode=Indirect (mode=$($parsed.mode))"
+if ($isIndirectMode) {
+    Assert-True ([string]$parsed.mode -eq $Mode) "results.json sin mode=$Mode (mode=$($parsed.mode))"
     Assert-True ([string]$parsed.dispatch_mode -eq 'indirect') "results.json sin dispatch_mode=indirect (dispatch_mode=$($parsed.dispatch_mode))"
-    Assert-True ($null -ne $parsed.configs.mh_fallback) 'results.json Indirect sin config mh_fallback'
-    Assert-True ($null -ne $parsed.configs.mh_fast) 'results.json Indirect sin config mh_fast'
+    Assert-True ($null -ne $parsed.configs.mh_fallback) "results.json $Mode sin config mh_fallback"
+    Assert-True ($null -ne $parsed.configs.mh_fast) "results.json $Mode sin config mh_fast"
+    $expectedIndHash = $(if ($isLargeScene) { '0x46d12c32f7bd7fad' } else { '0xc8ac65937b9d7649' })
     foreach ($n in @('mh_fallback', 'mh_fast')) {
         $cfgI = $parsed.configs.$n
-        Assert-True ([bool]$cfgI.pixel_match.pass_all) "results.json Indirect $n pixel_match.pass_all != true"
+        Assert-True ([bool]$cfgI.pixel_match.pass_all) "results.json $Mode $n pixel_match.pass_all != true"
         $hs = @($cfgI.pixel_match.test_hashes)
-        Assert-True (($hs.Count -eq 1) -and ([string]$hs[0] -eq '0xc8ac65937b9d7649')) "results.json Indirect $n pixel_hash=$($hs -join ',') != 0xc8ac65937b9d7649"
+        Assert-True (($hs.Count -eq 1) -and ([string]$hs[0] -eq $expectedIndHash)) "results.json $Mode $n pixel_hash=$($hs -join ',') != $expectedIndHash"
         $indEv = $false
         foreach ($rp in @($cfgI.repeats)) {
             if ([int]$rp.evidence.execute_indirect_mesh_events -gt 0) { $indEv = $true }

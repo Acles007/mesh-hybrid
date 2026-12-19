@@ -590,6 +590,41 @@ void TestAutoFastSelection() {
           "auto-FAST sin fallback ni fast valido => NONE");
 }
 
+void TestLargeSignatureArgCounts() {
+    // Hito 6.1: firmas indirectas con >16 argumentos hasta el limite de 64.
+    // 17 args: 16 prefijos ROOT_CONSTANT(1 dword) + DISPATCH_MESH (stride 76).
+    {
+        std::vector<IndirectArgDescInput> a;
+        a.reserve(17);
+        for (uint32_t i = 0; i < 16; ++i) a.push_back(RootConst(i, 0, 1));
+        a.push_back(Arg(T(IndirectArgType::kDispatchMesh)));
+        const CommandSignatureLayout l = Analyze(a, 16u * 4u + 12u);
+        Check(l.supported && !l.simple && l.hasPrefixArgs, "17 args: soportada");
+        Check(l.numArgs == 17 && l.meshArgIndex == 16 && l.meshOffset == 64 && l.prefixArgs.size() == 16,
+              "17 args: offsets e indices");
+    }
+    // 64 args: 63 prefijos ROOT_CONSTANT(1 dword) + DISPATCH_MESH (stride 264 <= 512).
+    {
+        std::vector<IndirectArgDescInput> a;
+        a.reserve(64);
+        for (uint32_t i = 0; i < 63; ++i) a.push_back(RootConst(i, 0, 1));
+        a.push_back(Arg(T(IndirectArgType::kDispatchMesh)));
+        const CommandSignatureLayout l = Analyze(a, 63u * 4u + 12u);
+        Check(l.supported && !l.simple && l.hasPrefixArgs, "64 args: soportada");
+        Check(l.numArgs == 64 && l.meshArgIndex == 63 && l.meshOffset == 252 && l.prefixArgs.size() == 63,
+              "64 args: offsets e indices");
+    }
+    // 65 args: supera kMaxCommandSignatureArgs (64) -> rechazo explicito.
+    {
+        std::vector<IndirectArgDescInput> a;
+        a.reserve(65);
+        for (uint32_t i = 0; i < 64; ++i) a.push_back(RootConst(i, 0, 1));
+        a.push_back(Arg(T(IndirectArgType::kDispatchMesh)));
+        const CommandSignatureLayout l = Analyze(a, 64u * 4u + 12u);
+        Check(!l.supported, "65 args: rechazada");
+    }
+}
+
 }  // namespace
 
 int test_hito6_signature_main() {
@@ -601,6 +636,7 @@ int test_hito6_signature_main() {
     TestAutoFastPolicy();
     TestAutoFastValidation();
     TestAutoFastSelection();
+    TestLargeSignatureArgCounts();
     if (g_failures) {
         std::fprintf(stderr, "%d fallo(s) en test_hito6_signature\n", g_failures);
         return 1;

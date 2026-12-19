@@ -118,6 +118,10 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                      const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** out,
                                      const EmuDeviceOps& ops) noexcept;
 
+// Hito 6.1: consulta O(1) para detectar si un PSO es un stand-in emulado
+// (evita contaminar ID3D12PipelineLibrary::StorePipeline).
+bool IsEmuPso(void* pso) noexcept;
+
 // Command signatures con DISPATCH_MESH (ExecuteIndirect no ejecuta mesh real).
 // Hito 6: guarda la descripcion completa parseada (offsets/tipos/prefijos) y el
 // pRootSignature asociado para validar y aplicar argumentos por comando.

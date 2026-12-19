@@ -846,65 +846,112 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                         return o;
                     }
                     ID3D12PipelineState* pso = nullptr;
-                    std::vector<char> stream;
-                    BuildGfxStream(stream, rs, *bytecode, ps, /*minimal=*/false);
-                    D3D12_PIPELINE_STATE_STREAM_DESC sd = MakeStreamDesc(stream);
-                    HRESULT hr = devInfo.dev2->CreatePipelineState(&sd, IID_PPV_ARGS(&pso));
-                    if (SUCCEEDED(hr) && pso) {
-                        o.ok = true;
-                        o.hresult = 0;
-                        o.reason = "ok";
-                    } else {
-                        if (pso) {
-                            pso->Release();
-                            pso = nullptr;
-                        }
-                        HRESULT hrRetry = E_FAIL;
-                        if (hr == E_INVALIDARG) {
-                            std::vector<char> minimalStream;
-                            // El stream minimo es VS + ROOT_SIGNATURE + PRIMITIVE_TOPOLOGY
-                            // SIN PS: el reporte/fallo debe reflejar ps_source="none".
-                            BuildGfxStream(minimalStream, rs, *bytecode, nullptr, /*minimal=*/true);
-                            D3D12_PIPELINE_STATE_STREAM_DESC msd = MakeStreamDesc(minimalStream);
-                            hrRetry = devInfo.dev2->CreatePipelineState(&msd, IID_PPV_ARGS(&pso));
-                            o.minimalRetry = true;
-                            o.psSource = "none";
-                            if (SUCCEEDED(hrRetry) && pso) {
+                    bool usedExactGfxState = false;
+                    uint64_t gfxAuxHash = 0;
+                    if (!a.dir.empty()) {
+                        std::vector<uint8_t> gfxState;
+                        const std::wstring statePath = JoinPathW(a.dir, L"gfx_state.bin");
+                        const bool psReady = (a.meta.dxil_ps_hash == 0) || (ps != nullptr && !ps->empty());
+                        if (psReady && ReadAllBytes(statePath, gfxState) && !gfxState.empty() &&
+                            (gfxState.size() & 7u) == 0u) {
+                            std::vector<char> exactStream(reinterpret_cast<const char*>(gfxState.data()),
+                                                          reinterpret_cast<const char*>(gfxState.data()) +
+                                                              gfxState.size());
+                            AppendSubobj(exactStream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, rs);
+                            if (ps && !ps->empty()) {
+                                D3D12_SHADER_BYTECODE psDesc{};
+                                psDesc.pShaderBytecode = ps->data();
+                                psDesc.BytecodeLength = ps->size();
+                                AppendSubobj(exactStream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, psDesc);
+                            }
+                            D3D12_SHADER_BYTECODE vsDesc{};
+                            vsDesc.pShaderBytecode = bytecode->data();
+                            vsDesc.BytecodeLength = bytecode->size();
+                            AppendSubobj(exactStream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vsDesc);
+                            AppendSubobj(exactStream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                                         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+                            D3D12_PIPELINE_STATE_STREAM_DESC esd = MakeStreamDesc(exactStream);
+                            const HRESULT ehr = devInfo.dev2->CreatePipelineState(&esd, IID_PPV_ARGS(&pso));
+                            if (SUCCEEDED(ehr) && pso) {
+                                usedExactGfxState = true;
+                                gfxAuxHash = mh::pso_cache::ComputeGfxAuxHash(
+                                    gfxState.data(), gfxState.size(),
+                                    ps && !ps->empty() ? ps->data() : nullptr,
+                                    ps && !ps->empty() ? ps->size() : 0);
                                 o.ok = true;
                                 o.hresult = 0;
-                                o.reason = "ok_minimal_stream";
-                            } else {
-                                if (pso) {
-                                    pso->Release();
-                                    pso = nullptr;
-                                }
-                                o.ok = false;
-                                o.hresult = static_cast<int32_t>(hrRetry);
-                                o.reason = "create_gfx_pso_failed_minimal_retry";
+                                o.reason = "ok_gfx_state";
+                            } else if (pso) {
+                                pso->Release();
+                                pso = nullptr;
                             }
+                        }
+                    }
+                    if (!usedExactGfxState) {
+                        std::vector<char> stream;
+                        BuildGfxStream(stream, rs, *bytecode, ps, /*minimal=*/false);
+                        D3D12_PIPELINE_STATE_STREAM_DESC sd = MakeStreamDesc(stream);
+                        HRESULT hr = devInfo.dev2->CreatePipelineState(&sd, IID_PPV_ARGS(&pso));
+                        if (SUCCEEDED(hr) && pso) {
+                            o.ok = true;
+                            o.hresult = 0;
+                            o.reason = "ok";
                         } else {
-                            o.ok = false;
-                            o.hresult = static_cast<int32_t>(hr);
-                            o.reason = "create_gfx_pso_failed";
+                            if (pso) {
+                                pso->Release();
+                                pso = nullptr;
+                            }
+                            HRESULT hrRetry = E_FAIL;
+                            if (hr == E_INVALIDARG) {
+                                std::vector<char> minimalStream;
+                                // El stream minimo es VS + ROOT_SIGNATURE + PRIMITIVE_TOPOLOGY
+                                // SIN PS: el reporte/fallo debe reflejar ps_source="none".
+                                BuildGfxStream(minimalStream, rs, *bytecode, nullptr, /*minimal=*/true);
+                                D3D12_PIPELINE_STATE_STREAM_DESC msd = MakeStreamDesc(minimalStream);
+                                hrRetry = devInfo.dev2->CreatePipelineState(&msd, IID_PPV_ARGS(&pso));
+                                o.minimalRetry = true;
+                                o.psSource = "none";
+                                if (SUCCEEDED(hrRetry) && pso) {
+                                    o.ok = true;
+                                    o.hresult = 0;
+                                    o.reason = "ok_minimal_stream";
+                                } else {
+                                    if (pso) {
+                                        pso->Release();
+                                        pso = nullptr;
+                                    }
+                                    o.ok = false;
+                                    o.hresult = static_cast<int32_t>(hrRetry);
+                                    o.reason = "create_gfx_pso_failed_minimal_retry";
+                                }
+                            } else {
+                                o.ok = false;
+                                o.hresult = static_cast<int32_t>(hr);
+                                o.reason = "create_gfx_pso_failed";
+                            }
                         }
                     }
                     if (o.ok && pso) {
-                        // Los PSO gfx se crean para calentar/validar, pero NO se
-                        // persiste su GetCachedBlob: el stream gfx sintetico del
-                        // warmer no reproduce todos los subobjetos del stream real
-                        // del juego/proxy (DSV_FORMAT, DEPTH_STENCIL1, FLAGS,
-                        // NODE_MASK, SAMPLE_MASK, VIEW_INSTANCING...), por lo que
-                        // el proxy rechazaria el blob gfx con 0x80070057. Solo se
-                        // persisten blobs COMPUTE (stage 0/1).
+                        bool retained = false;
                         try {
-                            std::lock_guard<std::mutex> lk(createdMu);
-                            createdPsos.push_back(pso);
+                            {
+                                std::lock_guard<std::mutex> lk(createdMu);
+                                createdPsos.push_back(pso);
+                            }
+                            retained = true;
                         } catch (...) {
                             pso->Release();
                             pso = nullptr;
                             o.ok = false;
                             o.hresult = static_cast<int32_t>(E_OUTOFMEMORY);
                             o.reason = "retain_pso_failed";
+                        }
+                        // Hito 6.1: solo persistir blobs GFX cuando se reprodujo
+                        // el gfx_state.bin exacto del juego/proxy; el stream
+                        // sintetico/minimo no se persiste para evitar rechazos.
+                        if (retained && usedExactGfxState) {
+                            collectBlob(pso, PsoStageForJob(job.stage), job.layoutHash, a.meta.bundle_crc32,
+                                        gfxAuxHash);
                         }
                     }
                     return o;
@@ -979,10 +1026,10 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                 // Pares (layout_hash, stage) que esta pasada regenera: cualquier
                 // entrada previa del mismo par se descarta aunque tenga otro
                 // bundle_crc32/aux_hash (p.ej. bundle sanitizado reconvertido a
-                // NanFree). Solo se persisten stages CS 0/1.
+                // NanFree o gfx_state actualizado). Hito 6.1: persistir CS y GFX (0..3).
                 std::set<LayoutStageKey> incomingLayoutStages;
                 for (const CachedPsoBlobResult& cb : res.cachedBlobs) {
-                    if (cb.stage > 1u) continue;
+                    if (!mh::pso_cache::IsValidStage(cb.stage)) continue;
                     incomingLayoutStages.emplace(cb.layoutHash, cb.stage);
                 }
                 uint64_t oldLuid = 0;
@@ -992,9 +1039,8 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                 if (mh::pso_cache::LoadPsoCache(psoCachePath, oldLuid, oldDv, existing, &lerr)) {
                     if (oldLuid == res.adapterLuid && oldDv == res.driverVersion) {
                         for (mh::pso_cache::PsoCacheEntry& e : existing) {
-                            // B1: podar gfx antiguos (stage 2/3); solo CS 0/1 vigentes.
-                            if (e.stage > 1u) continue;
-                            // B1: reemplazo por (layout_hash, stage) regenerado.
+                            if (!mh::pso_cache::IsValidStage(e.stage)) continue;
+                            // Reemplazo por (layout_hash, stage) regenerado.
                             if (incomingLayoutStages.count(LayoutStageKey{e.layout_hash, e.stage}) != 0) continue;
                             EntryKey k{e.layout_hash, e.stage, e.bundle_crc32, e.aux_hash};
                             byKey.insert_or_assign(k, std::move(e));
@@ -1002,7 +1048,7 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                     }
                 }
                 for (const CachedPsoBlobResult& cb : res.cachedBlobs) {
-                    if (cb.stage > 1u) continue;
+                    if (!mh::pso_cache::IsValidStage(cb.stage)) continue;
                     mh::pso_cache::PsoCacheEntry pe;
                     pe.layout_hash = cb.layoutHash;
                     pe.bundle_crc32 = cb.bundleCrc32;

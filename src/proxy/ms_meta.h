@@ -34,6 +34,11 @@ struct MsMeta {
 // metadata es valida (kind "ms", topologia triangulo, limites en rango).
 bool ParseMsDisassembly(const std::string& text, MsMeta& out) noexcept;
 
+// Parsea la metadata MS directamente del chunk PSV0 + SFI0 del contenedor DXBC
+// sin cargar dxcompiler.dll (ruta rapida Hito 6.1; < 0.01 ms). Devuelve true
+// solo si PSV0 contiene PSVRuntimeInfo2 completo para Mesh Shader triangular.
+bool ExtractMsMetaFromDxbc(const void* bytecode, size_t len, MsMeta& out) noexcept;
+
 // Desensambla bytecode (contenedor DXIL) via DXC y parsea la metadata.
 // En builds sin DXC devuelve false con err.
 bool ExtractMsMeta(const void* bytecode, size_t len, MsMeta& out, std::string* err = nullptr) noexcept;

@@ -1,3 +1,69 @@
+# Benchmark: `mesh-hybrid` vs `MeshEmu` original — Hito 6.1 (ABI 11, `pso_cache.bin` v2)
+
+> Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json)
+> (`schema=mesh-hybrid-bench-hito6_1-v1`, `pso_cache_version=2`).
+> Script reproducible: [`scripts/run_benchmark.ps1`](../scripts/run_benchmark.ps1).
+> Pasada fresca final Hito 6.1 (7 configuraciones en secuencia):
+> `2026-12-19T21:30:57Z`–`21:33:38Z`. Host: Windows 10, **AMD Radeon (TM) Graphics**
+> (`MeshShaderTier=0`, Agility SDK `D3D12Core.dll` 1.618.3).
+> Binarios: `d3d12.dll` sha256 `480810e1d08e7a6832e963d26d974fe60f4442a032a593e8bec9c493c195a79a`,
+> `mesh_warmer.exe` sha256 `b4259c06b77a7e96d25133ea49e5d93d1df6f71f7bea7fdda859b3804eaa3ed7`.
+
+## Hito 6.1 — resultados (19/12/2026)
+
+### A. `Standard` (9×9, directo), `Large` (27×30, directo), `Indirect` (9×9) e `IndirectLarge` (27×30)
+
+`N=1000`, `warmup=200`, `repeats=5` intercaladas. Todos los modos con `pass_all=true` y hashes exactos (`0xc8ac65937b9d7649` en 9×9; `0x46d12c32f7bd7fad` en 27×30), `skipped_dispatches=0`.
+
+| Modo | Config | GPU µs/disp (mediana) | Media ± std | Δ vs `meshemu_vs` | Δ vs `mh_fallback` | CPU µs/disp | Píxeles |
+|---|---|---:|---:|---:|---:|---:|---|
+| `Standard` | `meshemu_vs` | 19.593 | 19.567 ± 1.852 | 0.00% | −18.71% | 1.456 | PASS |
+| `Standard` | `meshemu_fallback` | 19.955 | 23.444 ± 9.362 | +1.85% | −17.21% | 1.544 | PASS |
+| `Standard` | `mh_fallback` | 24.101 | 45.045 ± 47.591 | +23.01% | 0.00% | 2.278 | PASS |
+| `Standard` | `mh_fast` | 20.633 | 20.785 ± 2.181 | +5.31% | **−14.39%** | 2.277 | PASS |
+| `Large` | `meshemu_vs` | 77.930 | 78.770 ± 4.822 | 0.00% | −50.98% | 1.486 | PASS |
+| `Large` | `meshemu_fallback` | 137.906 | 142.521 ± 14.581 | +76.96% | −13.25% | 1.568 | PASS |
+| `Large` | `mh_fallback` | 158.960 | 153.576 ± 20.565 | +103.98% | 0.00% | 2.286 | PASS |
+| `Large` | `mh_fast` | 81.566 | 76.037 ± 8.819 | +4.67% | **−48.69%** | 2.323 | PASS |
+| `Indirect` | `mh_fallback` | 21.625 | 21.363 ± 2.594 | n/a | 0.00% | 2.659 | PASS |
+| `Indirect` | `mh_fast` | 24.202 | 25.604 ± 5.240 | n/a | +11.91% | 2.805 | PASS |
+| `IndirectLarge` | `mh_fallback` | 142.489 | 145.418 ± 12.175 | n/a | 0.00% | 2.686 | PASS |
+| `IndirectLarge` | `mh_fast` | 87.474 | 86.007 ± 8.880 | n/a | **−38.61%** | 2.982 | PASS |
+
+### B. `ColdStart` (`PsoCount=1/2/4`, `repeats=5` procesos frescos) + `pso_cache.bin` v2
+
+| `PsoCount` | Config | `pso_create_ms` mediana | Media ± std | `per_pso` mediana | `entries` | Hits verificados |
+|---:|---|---:|---:|---:|---:|---|
+| 1 | `meshemu_cold` | 0.909 | 1.110 ± 0.469 | 0.909 | — | — |
+| 1 | `mh_prewarmed` | **2.041** (antes ~8.45) | 2.029 ± 0.265 | 2.041 | 4 | `cs_fast` + `gfx_fast`, 0 rej. |
+| 1 | `mh_cold` | 1.883 | 2.429 ± 1.353 | 1.883 | — | — |
+| 2 | `meshemu_cold` | 1.575 | 1.837 ± 0.624 | 0.788 | — | — |
+| 2 | `mh_prewarmed` | **2.834** (antes ~9.89) | 2.893 ± 0.126 | 1.417 | 8 | `cs_fast` + `gfx_fast`, 0 rej. |
+| 2 | `mh_cold` | 2.861 | 4.061 ± 2.808 | 1.431 | — | — |
+| 4 | `meshemu_cold` | 2.693 | 3.292 ± 1.407 | 0.673 | — | — |
+| 4 | `mh_prewarmed` | **4.705** | 4.759 ± 0.293 | 1.176 | 16 | 4 `cs_fast` + 4 `gfx_fast` (958 B), 0 rej. |
+| 4 | `mh_cold` | 4.391 | 7.240 ± 6.278 | 1.098 | — | — |
+
+### C. Perfilado `PSO[0]` (`MESH_HYBRID_PROFILE_PSO=1`, antes vs. después)
+
+| Etapa | Hito 6 baseline (ms) | Hito 6.1 (ms) | Cambio |
+|---|---:|---:|---:|
+| `hash_ms` | 0.047 | 0.051 | — |
+| `meta_ms` | 2.922 | **0.010** | **−99.7%** (ruta rápida `PSV0`/`SFI0`) |
+| `standin_ms` | 3.742 | **0.131** | **−96.5%** (`NullVsBytecode()` precompilado) |
+| `rs_ms` | 0.004 | 0.002 | — |
+| `conv_ms` | 0.652 | 0.539 | lectura bundle v11 |
+| `val_ps_ms` | 0.034 | 0.060 | — |
+| `cs_fast_ms` | 0.928 | 0.697 | incl. `pso_cache_init=0.563` |
+| `gfx_fast_ms` | 0.321 | 0.276 | hit `CachedPSO` GFX |
+| `fb_ms` | 0.005 | 0.008 | `fallback_deferred=1` |
+| `reg_ms` | 0.021 | 0.049 | — |
+| **Total `PSO[0]`** | **8.677** | **1.824** | **−79.0%** |
+
+> Nota: `rep1` de `PsoCount=4` muestra la diferencia real con caché fría de driver AMD (`mh_cold` **18.46 ms** vs `mh_prewarmed` **5.26 ms**); en `rep2..rep5` el driver reutiliza su propia caché interna.
+
+---
+
 # Benchmark: `mesh-hybrid` vs `MeshEmu` original — Hito 6 (ABI 11)
 
 > Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json)

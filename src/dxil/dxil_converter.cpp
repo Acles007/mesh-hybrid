@@ -1,5 +1,6 @@
 // src/dxil/dxil_converter.cpp — implementación de mesh_dxil (Hito 3).
 #include "dxil_converter.h"
+#include "null_vs_blob.h"
 
 #include <windows.h>
 
@@ -1456,18 +1457,8 @@ std::vector<uint8_t> Lower16Bytecode(const std::vector<uint8_t>& bytecode, int32
 }
 
 std::vector<uint8_t> NullVsBytecode() {
-    static std::once_flag once;
-    static std::vector<uint8_t> cached;
-    std::call_once(once, []() {
-        try {
-            static const char* kHlsl = "float4 main() : SV_Position { return asfloat(0x7fc00000); }\n";
-            std::vector<uint8_t> out;
-            std::string err;
-            if (dxc::CompileHlsl(kHlsl, L"vs_6_0", &out, &err) == 0 && !out.empty()) cached = std::move(out);
-        } catch (...) {
-        }
-    });
-    return cached;
+    // Hito 6.1: blob vs_6_0 precompilado y firmado (0 ms, sin cargar dxcompiler.dll).
+    return std::vector<uint8_t>(kPrecompiledNullVs, kPrecompiledNullVs + sizeof(kPrecompiledNullVs));
 }
 
 uint32_t ConvertDumpDirectory(const std::wstring& log_dir, const std::wstring& cache_root,

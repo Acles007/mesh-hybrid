@@ -1,11 +1,11 @@
 # mesh-hybrid
 
-Proxy híbrido de DirectX 12 para ejecutar contenido con **Mesh Shaders** (`DispatchMesh`) en GPUs sin soporte hardware de DirectX 12 Ultimate (AMD Vega/GCN, Polaris, RDNA 1, NVIDIA Pascal/GTX 10, etc.). Estado actual: **Hito 6** (ABI 11), auditado por `verifier`: **APTO CON OBSERVACIONES**.
+Proxy híbrido de DirectX 12 para ejecutar contenido con **Mesh Shaders** (`DispatchMesh`) en GPUs sin soporte hardware de DirectX 12 Ultimate (AMD Vega/GCN, Polaris, RDNA 1, NVIDIA Pascal/GTX 10, etc.). Estado actual: **Hito 6.1** (ABI 11, `pso_cache.bin` v2), verificado y auditado.
 
 `mesh-hybrid` unifica en un único `d3d12.dll` tres capas:
 
 1. **Emulación DXIL (base MeshEmu):** intercepta `CheckFeatureSupport` y `CreatePipelineState`/`DispatchMesh`, traduce DXIL a Compute + Vertex Shader con DXC, sanea `NaN`/Inf, aplica `lower16` y emula el draw con barreras UAV correctas. Incluye `ExecuteIndirect(DISPATCH_MESH)` completo (firmas con prefijos `ROOT_CONSTANT`/CBV/SRV/UAV, `pCountBuffer` con pre-pass GPU `cs_6_0`, caché thread-local y degradaciones fail-safe a FALLBACK legacy o skip).
-2. **Precalentamiento offline (base SCSKiller):** `mesh_warmer.exe` precompila en paralelo los PSOs ya traducidos en la caché del driver antes de lanzar el juego y persiste `cache/pso_cache.bin` (blobs compute `CsFast`/`CsFallback`).
+2. **Precalentamiento offline (base SCSKiller):** `mesh_warmer.exe` precompila en paralelo los PSOs ya traducidos en la caché del driver antes de lanzar el juego y persiste `cache/pso_cache.bin` v2 (los 4 stages: `CsFast`, `CsFallback`, `GfxFast` y `GfxFallback` mediante sidecar POD seguro `gfx_state.bin`).
 3. **Análisis geométrico offline y despacho por `MeshGroupID`:** `tools/analyze_meshes.py` genera `mesh_registry.bin` (formato binario versionado y con CRC) con presupuestos exactos (`max_vertices`, `max_primitives`), *layout hash*, *root signature hash* y clasificación `STATIC_FAST_PATH` / `DYNAMIC_FALLBACK`. En runtime el proxy resuelve el grupo en O(1) por *layout hash* + patrón de búferes/root signature (tablas hash, sin escanear memoria GPU en el hilo de render); la variante FAST escribe índices compactos en vez de vértices completos. Cualquier duda con una entrada de registro (grupo desconocido/deformado, layout no coincidente, CRC inválido) cae al fallback completo; el Zero-Config Fast Path (auto-FAST, `MESH_HYBRID_AUTO_FAST` ON por defecto) solo promociona FAST para PSOs **sin entrada de registro** (`kReasonNotFound`) tras validación estática completa y con bundle saneado (`NAN_SANITIZED`, nunca `NAN_FREE_FAST`). La variante FALLBACK se crea de forma perezosa (lazy) solo si un dispatch la necesita.
 
 ## Estructura del repositorio
@@ -22,7 +22,7 @@ Proxy híbrido de DirectX 12 para ejecutar contenido con **Mesh Shaders** (`Disp
 | `tools/dxil/` | Herramientas de autotest/auditoría del conversor DXIL. |
 | `scripts/` | `build_and_warm.ps1`, `run_benchmark.ps1`, `validate_samples.ps1`, `bench_harness.cpp` y `bench_reference.py`. |
 | `tests/` | Pruebas C++ (`ctest`) y Python (`unittest`). |
-| `docs/` | Arquitectura, contratos de hitos (`HITO5B_CONTRACT.md`, `HITO6_CONTRACT.md`) y benchmarks (`BENCHMARK.md`). |
+| `docs/` | Arquitectura, contratos de hitos (`HITO5B_CONTRACT.md`, `HITO6_CONTRACT.md`, `HITO6_1_CONTRACT.md`) y benchmarks (`BENCHMARK.md`). |
 | `refs/` | **No versionado** (solo lectura). Repos de referencia necesarios para el build/validación. |
 
 ## Requisitos
@@ -89,8 +89,9 @@ El proxy se coloca junto al ejecutable del juego (no es necesario renombrar el `
 | `MESH_HYBRID_DUMP` | OFF | `1` vuelca blobs DXIL/root signatures y activa captura para diagnóstico. |
 | `MESH_HYBRID_STRICT_NAN` | OFF | `1` fuerza siempre el saneamiento NaN/Inf por vértice y evita `NAN_FREE_FAST`. |
 | `MESH_HYBRID_NO_CRASH_HANDLER` | OFF | `1` desactiva el crash handler/minidump. |
-| `MESH_HYBRID_PSO_CACHE` | `<cacheRoot>\pso_cache.bin` | Ruta explícita de `pso_cache.bin`. |
+| `MESH_HYBRID_PSO_CACHE` | `<cacheRoot>\pso_cache.bin` | Ruta explícita de `pso_cache.bin` (v2). |
 | `MESH_HYBRID_NO_PSO_CACHE` | OFF | `1` desactiva la carga/consumo de `CachedPSO` en el proxy. |
+| `MESH_HYBRID_PROFILE_PSO` | OFF | `1` habilita el perfilado detallado por etapa de `CreatePipelineState` y `pso_cache_init` (coste cero en OFF). |
 
 Variables del harness de benchmark (`scripts/bench_harness.cpp`): `HARNESS_DISPATCH_MODE=direct|indirect`, `HARNESS_GRID_X/Y`, `HARNESS_INDEX_SIZE`, `HARNESS_PSO_COUNT=1..32`, `HARNESS_MS_GAME`, `HARNESS_INDIRECT_MAX_COUNT`, `HARNESS_INDIRECT_COUNT_BUFFER`, `HARNESS_INDIRECT_COUNT`, `HARNESS_INDIRECT_ARGS_OFFSET`, `HARNESS_INDIRECT_COUNT_OFFSET`, `HARNESS_INDIRECT_COUNT_HEAP=upload|default`, `HARNESS_INDIRECT_PREFIX_ROOT_CONSTANT`.
 
@@ -102,36 +103,38 @@ Variables del harness de benchmark (`scripts/bench_harness.cpp`): `HARNESS_DISPA
 
 ## Estado y limitaciones conocidas
 
-Los hitos 0-6 están implementados, auditados por `verifier` y verificados contra el sample `D3D12MeshletRender`, los samples `MeshletCull`/`DynamicLOD`/`MeshletInstancing` y benchmarks reproducibles (ver `PROGRESS.md`, `docs/HITO5B_CONTRACT.md`, `docs/HITO6_CONTRACT.md` y `docs/BENCHMARK.md`):
+Los hitos 0-6.1 están implementados, auditados y verificados contra el sample `D3D12MeshletRender`, los samples `MeshletCull`/`DynamicLOD`/`MeshletInstancing` y benchmarks reproducibles (ver `PROGRESS.md`, `docs/HITO5B_CONTRACT.md`, `docs/HITO6_CONTRACT.md`, `docs/HITO6_1_CONTRACT.md` y `docs/BENCHMARK.md`):
 
-- **Hito 6 (ABI 11, sin cambios de formato):** `ExecuteIndirect(DISPATCH_MESH)` completo (firma simple hasta 4096 comandos, prefijos, `pCountBuffer` con pre-pass GPU, caché thread-local, `compacted+prefijos` -> FALLBACK legacy, `maxCount=0` no-op), auto-FAST (`MESH_HYBRID_AUTO_FAST` ON por defecto), FALLBACK perezoso (`fallback_deferred=1`), endurecimiento DXIL de la política NaN y cierre de observaciones M1/B1-B7. `shared/mesh_registry.h`, `tools/registry_schema.py` y `shared/pso_cache.h` no cambiaron.
+- **Hito 6.1 (ABI 11, `pso_cache.bin` v2):** reducción de `PSO[0]` de 8.677 ms a **1.824 ms (−79.0 %)** gracias a `NullVsBytecode()` precompilado (`standin_ms` −96.5 %) y ruta rápida `PSV0`/`SFI0` sin cargar DXC (`meta_ms` −99.7 %); persistencia de Graphics PSOs (`GfxFast`/`GfxFallback`) en `pso_cache.bin` v2 con sidecar POD seguro `gfx_state.bin`; `ColdStart` `mh_prewarmed` baja a **2.041 / 2.834 / 4.705 ms** (`PsoCount=1/2/4`, 0 rechazados); endurecimiento `ExecuteIndirect(DISPATCH_MESH)` (stand-in hasta 64 args + nuevo modo `IndirectLarge` 27×30 con **−38.61 %** FAST vs FALLBACK) y hooks seguros de `ID3D12PipelineLibrary` (`CreatePipelineLibrary`, `StorePipeline`, `LoadPipeline`).
+- **Hito 6 (ABI 11, sin cambios de formato):** `ExecuteIndirect(DISPATCH_MESH)` completo (firma simple hasta 4096 comandos, prefijos, `pCountBuffer` con pre-pass GPU, caché thread-local, `compacted+prefijos` -> FALLBACK legacy, `maxCount=0` no-op), auto-FAST (`MESH_HYBRID_AUTO_FAST` ON por defecto), FALLBACK perezoso (`fallback_deferred=1`), endurecimiento DXIL de la política NaN y cierre de observaciones M1/B1-B7. `shared/mesh_registry.h` y `tools/registry_schema.py` no cambiaron.
 - **Hito 5B (ABI 11, `cache/translated/v11/`):** índices FAST `R16_UINT` compactos (`INDEX_R16` + `COMPACTED`, `fast_flags=0x1c3`), primitivas vivas con argumentos `DRAW_INDEXED` por grupo (`ExecuteIndirect(DRAW_INDEXED)`).
-- **`cache/pso_cache.bin`:** el warmer persiste blobs compute (`GetCachedBlob()`) con identidad `adapter_luid + driver_version`; el proxy los consume vía `CachedPSO` solo si `layout_hash`, `bundle_crc32`, `stage` e identidad coinciden, con reintento sin blob si el driver lo rechaza.
+- **`cache/pso_cache.bin` v2:** el warmer persiste blobs compute y graphics (`GetCachedBlob()`) con identidad `adapter_luid + driver_version`; el proxy los consume vía `CachedPSO` solo si `layout_hash`, `bundle_crc32`, `aux_hash`, `stage` e identidad coinciden, con reintento sin blob si el driver lo rechaza.
 
 Limitaciones abiertas documentadas:
 
-- `pso_cache.bin` solo persiste blobs compute (`CsFast`/`CsFallback`); los PSO gfx se calientan/compilan en el warmer pero no se persisten.
-- Sin hooks de `ID3D12PipelineLibrary`/subobjects; multi-cola en modo fail-safe (solo degrada si otra cola ejecuta realmente command lists emuladas).
+- `gfx_state.bin` se genera cuando el bundle proviene de una ejecución previa del proxy (pendiente integrarlo en `scripts/build_and_warm.ps1` para `D3D12MeshletRender`).
+- Multi-cola en modo fail-safe (solo degrada si otra cola ejecuta realmente command lists emuladas).
 - `ExecuteIndirect(DISPATCH_MESH)`: solo cola/grafo soportado; prefijos limitados a `ROOT_CONSTANT`/CBV/SRV/UAV validados contra la root signature; `pCountBuffer` requiere DXC COM (sin DXC se omite fail-safe); cualquier caso no soportado hace skip fail-safe.
-- El FALLBACK perezoso no reduce de forma apreciable `pso_create_ms` en el host de benchmark (~1 %): el coste dominante es el PSO stand-in + variante FAST; `mesh-hybrid` sigue ~7.6x más lento creando PSO que `MeshEmu` con `PsoCount=1` (~6.5x con `PsoCount=2`).
+- En `ColdStart`, `mh_prewarmed` sigue ~1.7×–2.2× más lento que `MeshEmu` (`2.041 / 2.834 / 4.705 ms` vs `0.909 / 1.575 / 2.693 ms` en `PsoCount=1/2/4`) por `pso_cache_init`, lectura del bundle v11 en disco y creación dual (`stand-in` + `CS` + `GFX`).
 - Samples `MeshletCull`/`DynamicLOD` se rechazan por contrato (Amplification Shader / topología de salida no triangular; fallos esperados en `logs/failed/` con `E_INVALIDARG` y `hresult` vacío o `0x80070057`); `MeshletInstancing` emula 24/24.
 - Varianza del iGPU/host en benchmarks: usar medianas y deltas intra-pasada.
 
 ## Benchmarks
 
-Resultados reales frente a `MeshEmu` original (misma GPU, mismo harness y shaders): ver [`docs/BENCHMARK.md`](docs/BENCHMARK.md) y [`docs/benchmark_results.json`](docs/benchmark_results.json). Incluye cinco modos reproducibles (Standard, Large, Indirect, ColdStart y ColdStart multi-PSO):
+Resultados reales frente a `MeshEmu` original (misma GPU, mismo harness y shaders): ver [`docs/BENCHMARK.md`](docs/BENCHMARK.md) y [`docs/benchmark_results.json`](docs/benchmark_results.json). Incluye 7 configuraciones reproducibles (Standard, Large, Indirect, IndirectLarge y ColdStart `PsoCount=1/2/4`):
 
 ```powershell
 # Escena clásica 9x9 (81 grupos)
 scripts/run_benchmark.ps1 -Mode Standard -Frames 1000 -Repeats 5 -Warmup 200
 # Escena grande 27x30 (810 grupos, ~10x)
 scripts/run_benchmark.ps1 -Mode Large -Frames 1000 -Repeats 5 -Warmup 200
-# ExecuteIndirect(DISPATCH_MESH) 9x9 (mh_fallback vs mh_fast)
+# ExecuteIndirect(DISPATCH_MESH) 9x9 y 27x30 (mh_fallback vs mh_fast)
 scripts/run_benchmark.ps1 -Mode Indirect -Frames 1000 -Repeats 5 -Warmup 200
-# Creación de PSO + primer frame en procesos frescos (CachedPSO/pso_cache.bin)
+scripts/run_benchmark.ps1 -Mode IndirectLarge -Frames 1000 -Repeats 5 -Warmup 200
+# Creación de PSO + primer frame en procesos frescos (CachedPSO/pso_cache.bin v2)
 scripts/run_benchmark.ps1 -Mode ColdStart -Repeats 5
-# Creación multi-PSO (2 PSOs por proceso fresco)
-scripts/run_benchmark.ps1 -Mode ColdStart -Repeats 3 -PsoCount 2
+scripts/run_benchmark.ps1 -Mode ColdStart -Repeats 5 -PsoCount 2
+scripts/run_benchmark.ps1 -Mode ColdStart -Repeats 5 -PsoCount 4
 ```
 
 ## Licencia

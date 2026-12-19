@@ -1,11 +1,15 @@
-// shared/pso_cache.h — Contrato binario cache/pso_cache.bin (Hito 5B).
+// shared/pso_cache.h — Contrato binario cache/pso_cache.bin (Hito 5B / Hito 6.1 v2).
 // Cabecera autónoma C++20 (salvo MoveFileExW en Windows), little-endian,
 // structs empaquetados, CRC-32 IEEE. Namespace: mh::pso_cache.
 //
-// Formato:
+// Formato v2 (Hito 6.1):
+//   Mismo layout binario empaquetado que v1 (FileHeader 64 B + Entry 48 B x N
+//   + blobs alineados a 8 B), subiendo version=2 para invalidar limpiamente
+//   caches v1 sin blobs graficos y adoptar aux_hash = ComputeGfxAuxHash(gfx_state, ps)
+//   en stages GfxFast(2)/GfxFallback(3).
 //   FileHeader (64 B):
 //     u32 magic @0 = 0x4350484D ("MHPC" LE)
-//     u16 version @4 = 1
+//     u16 version @4 = 2
 //     u16 header_size @6 = 64
 //     u32 entry_count @8
 //     u32 entry_size @12 = 48
@@ -26,7 +30,7 @@
 //     u32 blob_size @20 (1..16 MiB)
 //     u32 blob_crc32 @24
 //     u32 reserved0 @28 = 0
-//     u64 aux_hash @32 (gfx = SHA-256[:8] LE del PS usado, 0 si no hay PS; cs = 0)
+//     u64 aux_hash @32 (gfx = ComputeGfxAuxHash(pod_gfx_state, ps); cs = 0)
 //     u32 reserved[2] @40 = 0
 //   Blobs contiguos tras la tabla, cada uno alineado a 8 bytes y padding a cero.
 //   total_size = fin alineado a 8 (incluyendo padding final).
@@ -57,7 +61,7 @@ namespace mh::pso_cache {
 // Constantes
 // ---------------------------------------------------------------------------
 inline constexpr uint32_t kMagic = 0x4350484Du;  // "MHPC" LE
-inline constexpr uint16_t kVersion = 1u;
+inline constexpr uint16_t kVersion = 2u;
 inline constexpr uint32_t kHeaderSize = 64u;
 inline constexpr uint32_t kEntrySize = 48u;
 inline constexpr uint32_t kMaxEntries = 4096u;
@@ -75,6 +79,65 @@ enum class PsoStage : uint32_t {
 
 inline constexpr bool IsValidStage(uint32_t stage) noexcept {
     return stage <= static_cast<uint32_t>(PsoStage::GfxFallback);
+}
+
+// Hito 6.1: subobjetos POD sin punteros del stream grafico que se pueden
+// serializar tal cual en gfx_state.bin y reproducir en mesh_warmer.exe para
+// generar blobs CachedPSO de GfxFast/GfxFallback sin rechazos del driver.
+// Valores numericos tomados de D3D12_PIPELINE_STATE_SUBOBJECT_TYPE (sin exigir
+// incluir d3d12.h en esta cabecera autonoma).
+inline constexpr bool IsSafePodGfxSubobject(uint32_t subobjType) noexcept {
+    switch (subobjType) {
+        case 8u:   // BLEND
+        case 9u:   // SAMPLE_MASK
+        case 10u:  // RASTERIZER
+        case 11u:  // DEPTH_STENCIL
+        case 13u:  // IB_STRIP_CUT_VALUE
+        case 15u:  // RENDER_TARGET_FORMATS
+        case 16u:  // DEPTH_STENCIL_FORMAT
+        case 17u:  // SAMPLE_DESC
+        case 18u:  // NODE_MASK
+        case 20u:  // FLAGS
+        case 21u:  // DEPTH_STENCIL1
+        case 26u:  // DEPTH_STENCIL2
+        case 27u:  // RASTERIZER1
+        case 28u:  // RASTERIZER2
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Hito 6.1: aux_hash determinista de 64 bits para entradas GfxFast/GfxFallback.
+// Combina el estado POD grafico (gfx_state.bin) y el bytecode PS usado (si hay)
+// con FNV-1a 64 + separador de longitud + finalizador SplitMix64.
+inline uint64_t ComputeGfxAuxHash(const void* podState, size_t podStateLen,
+                                  const void* psBytes, size_t psLen) noexcept {
+    constexpr uint64_t kFnvOffset = 0xCBF29CE484222325ull;
+    constexpr uint64_t kFnvPrime = 0x00000100000001B3ull;
+    auto feed = [&](uint64_t& h, const void* data, size_t len) noexcept {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h ^= p[i];
+            h *= kFnvPrime;
+        }
+    };
+    auto feedU64 = [&](uint64_t& h, uint64_t v) noexcept {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (8 * i)) & 0xFFull;
+            h *= kFnvPrime;
+        }
+    };
+    uint64_t h = kFnvOffset;
+    feedU64(h, static_cast<uint64_t>(podStateLen));
+    if (podState && podStateLen > 0) feed(h, podState, podStateLen);
+    feedU64(h, static_cast<uint64_t>(psLen));
+    if (psBytes && psLen > 0) feed(h, psBytes, psLen);
+    // Finalizador SplitMix64
+    h += 0x9E3779B97F4A7C15ull;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+    return h ^ (h >> 31);
 }
 
 // ---------------------------------------------------------------------------
@@ -232,12 +295,12 @@ inline bool LoadPsoCache(const std::wstring& path, uint64_t& adapter_luid, uint6
         if (len > kMaxFileBytes) return detail::SetErr(err, "file too large");
 
         in.seekg(0, std::ios::beg);
-        uint8_t hdrBytes[kHeaderSize];
-        if (!in.read(reinterpret_cast<char*>(hdrBytes), static_cast<std::streamsize>(kHeaderSize)))
-            return detail::SetErr(err, "header read failed");
+        std::vector<uint8_t> fileBuf(static_cast<size_t>(len));
+        if (!in.read(reinterpret_cast<char*>(fileBuf.data()), static_cast<std::streamsize>(len)))
+            return detail::SetErr(err, "body read failed");
 
         FileHeader h{};
-        std::memcpy(&h, hdrBytes, sizeof(h));
+        std::memcpy(&h, fileBuf.data(), sizeof(h));
         if (h.magic != kMagic) return detail::SetErr(err, "bad magic");
         if (h.version != kVersion) return detail::SetErr(err, "unsupported version");
         if (h.header_size != kHeaderSize) return detail::SetErr(err, "bad header_size");
@@ -254,36 +317,27 @@ inline bool LoadPsoCache(const std::wstring& path, uint64_t& adapter_luid, uint6
                                   static_cast<uint64_t>(h.entry_count) * static_cast<uint64_t>(kEntrySize);
         if (tableEnd > len) return detail::SetErr(err, "entry table out of range");
 
-        // CRC global con el campo crc32 a cero.
+        // CRC global con el campo crc32 a cero (una sola lectura en RAM).
         uint32_t crcState = 0xFFFFFFFFu;
         {
             uint8_t hdrZero[kHeaderSize];
-            std::memcpy(hdrZero, hdrBytes, kHeaderSize);
+            std::memcpy(hdrZero, fileBuf.data(), kHeaderSize);
             const size_t crcOff = offsetof(FileHeader, crc32);
             std::memset(hdrZero + crcOff, 0, sizeof(uint32_t));
             crcState = detail::Crc32Update(crcState, hdrZero, kHeaderSize);
-        }
-        {
-            std::vector<uint8_t> buf(64u * 1024u);
-            uint64_t remaining = len - kHeaderSize;
-            while (remaining > 0) {
-                const size_t chunk = static_cast<size_t>((std::min)(remaining, static_cast<uint64_t>(buf.size())));
-                if (!in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunk)))
-                    return detail::SetErr(err, "body read failed");
-                crcState = detail::Crc32Update(crcState, buf.data(), chunk);
-                remaining -= chunk;
+            if (len > kHeaderSize) {
+                crcState = detail::Crc32Update(crcState, fileBuf.data() + kHeaderSize,
+                                               static_cast<size_t>(len - kHeaderSize));
             }
         }
         const uint32_t globalCrc = crcState ^ 0xFFFFFFFFu;
         if (globalCrc != h.crc32) return detail::SetErr(err, "global crc mismatch");
 
         // Tabla de entradas.
-        in.seekg(static_cast<std::streamoff>(kHeaderSize), std::ios::beg);
         std::vector<Entry> rawEntries(static_cast<size_t>(h.entry_count));
         if (!rawEntries.empty()) {
             const size_t tableBytes = rawEntries.size() * sizeof(Entry);
-            if (!in.read(reinterpret_cast<char*>(rawEntries.data()), static_cast<std::streamsize>(tableBytes)))
-                return detail::SetErr(err, "entry table read failed");
+            std::memcpy(rawEntries.data(), fileBuf.data() + kHeaderSize, tableBytes);
         }
 
         for (const Entry& e : rawEntries) {
@@ -312,21 +366,14 @@ inline bool LoadPsoCache(const std::wstring& path, uint64_t& adapter_luid, uint6
             const uint64_t blobEnd = static_cast<uint64_t>(e.blob_offset) + static_cast<uint64_t>(e.blob_size);
             const uint64_t alignedEnd = (blobEnd + 7ull) & ~7ull;
             if (alignedEnd > len) return detail::SetErr(err, "blob padding out of range");
-            if (alignedEnd > blobEnd) {
-                uint8_t pad[8] = {};
-                const size_t padLen = static_cast<size_t>(alignedEnd - blobEnd);
-                in.seekg(static_cast<std::streamoff>(blobEnd), std::ios::beg);
-                if (!in.read(reinterpret_cast<char*>(pad), static_cast<std::streamsize>(padLen)))
-                    return detail::SetErr(err, "padding read failed");
-                for (size_t j = 0; j < padLen; ++j) {
-                    if (pad[j] != 0u) return detail::SetErr(err, "padding not zero");
-                }
+            for (uint64_t j = blobEnd; j < alignedEnd; ++j) {
+                if (fileBuf[static_cast<size_t>(j)] != 0u) return detail::SetErr(err, "padding not zero");
             }
             expected = alignedEnd;
         }
         if (expected != len) return detail::SetErr(err, "trailing bytes after blobs");
 
-        // Leer y verificar cada blob (se conserva el orden de la tabla).
+        // Extraer y verificar cada blob (se conserva el orden de la tabla).
         std::vector<PsoCacheEntry> out;
         out.reserve(rawEntries.size());
         for (const Entry& e : rawEntries) {
@@ -335,12 +382,10 @@ inline bool LoadPsoCache(const std::wstring& path, uint64_t& adapter_luid, uint6
             pe.bundle_crc32 = e.bundle_crc32;
             pe.stage = e.stage;
             pe.aux_hash = e.aux_hash;
-            pe.blob.resize(static_cast<size_t>(e.blob_size));
-            in.seekg(static_cast<std::streamoff>(e.blob_offset), std::ios::beg);
-            if (!in.read(reinterpret_cast<char*>(pe.blob.data()), static_cast<std::streamsize>(e.blob_size)))
-                return detail::SetErr(err, "blob read failed");
-            if (Crc32Ieee(pe.blob.data(), pe.blob.size()) != e.blob_crc32)
+            const uint8_t* src = fileBuf.data() + e.blob_offset;
+            if (Crc32Ieee(src, static_cast<size_t>(e.blob_size)) != e.blob_crc32)
                 return detail::SetErr(err, "blob crc mismatch");
+            pe.blob.assign(src, src + static_cast<size_t>(e.blob_size));
             out.push_back(std::move(pe));
         }
 

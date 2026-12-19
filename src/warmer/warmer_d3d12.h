@@ -12,6 +12,7 @@ namespace mh::warmer {
 
 struct BundleArtifacts {
     mh::dxil::MetaFile meta{};
+    std::wstring dir;  // Hito 6.1: directorio del bundle para leer gfx_state.bin si existe
     std::vector<uint8_t> fastCs;
     std::vector<uint8_t> fastVs;
     std::vector<uint8_t> fallbackCs;

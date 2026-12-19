@@ -922,6 +922,62 @@ void TestPsoCacheHeader() {
                   "Load total_size > kMaxFileBytes rechazado");
             Check(entries.empty() && luid == 0 && dv == 0, "Load total_size > limite limpia salidas");
         }
+
+        // Hito 6.1: regresiones pso_cache.bin v2 (version=2, rechazo v1, stages 0..3,
+        // ComputeGfxAuxHash e IsSafePodGfxSubobject).
+        {
+            Check(kVersion == 2u, "pso_cache kVersion == 2");
+            // Rechazo fail-safe de fichero con version 1.
+            std::vector<uint8_t> v1 = good;
+            FileHeader vh{};
+            std::memcpy(&vh, v1.data(), sizeof(vh));
+            vh.version = 1u;
+            vh.crc32 = 0u;
+            std::memcpy(v1.data(), &vh, sizeof(vh));
+            vh.crc32 = Crc32Ieee(v1.data(), v1.size());
+            std::memcpy(v1.data(), &vh, sizeof(vh));
+            writeAll(badPath, v1);
+            err.clear();
+            Check(!LoadPsoCache(badPath.wstring(), luid, dv, entries, &err) && err == "unsupported version",
+                  "pso_cache v1 rechazado limpiamente");
+
+            // ComputeGfxAuxHash determinista y sensible a gfx_state y PS.
+            const uint8_t s1[] = {1, 2, 3, 4, 5, 6, 7, 8};
+            const uint8_t s2[] = {1, 2, 3, 4, 5, 6, 7, 9};
+            const uint8_t ps1[] = {0xAA, 0xBB};
+            const uint8_t ps2[] = {0xAA, 0xBC};
+            const uint64_t h1 = ComputeGfxAuxHash(s1, sizeof(s1), ps1, sizeof(ps1));
+            const uint64_t h1b = ComputeGfxAuxHash(s1, sizeof(s1), ps1, sizeof(ps1));
+            const uint64_t h2 = ComputeGfxAuxHash(s2, sizeof(s2), ps1, sizeof(ps1));
+            const uint64_t h3 = ComputeGfxAuxHash(s1, sizeof(s1), ps2, sizeof(ps2));
+            const uint64_t h4 = ComputeGfxAuxHash(s1, sizeof(s1), nullptr, 0);
+            Check(h1 == h1b && h1 != 0, "ComputeGfxAuxHash determinista");
+            Check(h1 != h2 && h1 != h3 && h1 != h4, "ComputeGfxAuxHash sensible a estado/PS");
+
+            // Roundtrip con los 4 stages (CsFast, CsFallback, GfxFast, GfxFallback).
+            const fs::path v2Path = root / "v2_all_stages.bin";
+            std::vector<PsoCacheEntry> all4 = {
+                {0xCAFEull, 0x1234u, static_cast<uint32_t>(PsoStage::CsFast), 0ull, {10, 11}},
+                {0xCAFEull, 0x1234u, static_cast<uint32_t>(PsoStage::CsFallback), 0ull, {12, 13}},
+                {0xCAFEull, 0x1234u, static_cast<uint32_t>(PsoStage::GfxFast), h1, {14, 15, 16}},
+                {0xCAFEull, 0x1234u, static_cast<uint32_t>(PsoStage::GfxFallback), h1, {17, 18, 19, 20}},
+            };
+            std::string serr2, lerr2;
+            Check(SavePsoCache(v2Path.wstring(), 0x1111ull, 0x2222ull, all4, &serr2), "pso_cache v2 Save 4 stages");
+            std::vector<PsoCacheEntry> loaded4;
+            Check(LoadPsoCache(v2Path.wstring(), luid, dv, loaded4, &lerr2) && loaded4.size() == 4,
+                  "pso_cache v2 Load 4 stages");
+            Check(FindPsoCacheEntry(loaded4, 0xCAFEull, 0x1234u, 2u, h1) != nullptr,
+                  "pso_cache v2 Find GfxFast");
+            Check(FindPsoCacheEntry(loaded4, 0xCAFEull, 0x1234u, 3u, h1) != nullptr,
+                  "pso_cache v2 Find GfxFallback");
+
+            // IsSafePodGfxSubobject (valores verificados contra d3d12.h 10.0.26100.0).
+            const uint32_t safe[] = {8u, 9u, 10u, 11u, 13u, 15u, 16u, 17u, 18u, 20u, 21u, 26u, 27u, 28u};
+            for (uint32_t t : safe) Check(IsSafePodGfxSubobject(t), "IsSafePodGfxSubobject acepta POD");
+            const uint32_t unsafe[] = {0u, 1u, 2u, 7u, 12u, 14u, 19u, 22u, 24u, 25u};
+            for (uint32_t t : unsafe) Check(!IsSafePodGfxSubobject(t), "IsSafePodGfxSubobject rechaza no-POD");
+        }
     }
 
     fs::remove_all(root, ec);
