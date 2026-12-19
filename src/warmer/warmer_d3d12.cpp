@@ -18,6 +18,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 // Carga dinamica del d3d12.dll REAL de System32 (patron refs/SCSKiller): aunque
@@ -64,6 +65,8 @@ const D3D12RealApi& RealD3D12() {
 
 }  // namespace
 
+#include "pso_cache.h"
+#include "pso_cache_identity.h"
 #include "sha256.h"
 
 namespace mh::warmer {
@@ -155,6 +158,17 @@ void EnsureDir(const std::wstring& dir) {
 
 std::string HrHex(HRESULT hr) {
     return "0x" + FormatHex32(static_cast<uint32_t>(hr));
+}
+
+// Mapeo JobStage -> stage del contrato pso_cache.bin (0..3).
+uint32_t PsoStageForJob(JobStage s) noexcept {
+    switch (s) {
+        case JobStage::CsFast: return static_cast<uint32_t>(mh::pso_cache::PsoStage::CsFast);
+        case JobStage::CsFallback: return static_cast<uint32_t>(mh::pso_cache::PsoStage::CsFallback);
+        case JobStage::VsFast: return static_cast<uint32_t>(mh::pso_cache::PsoStage::GfxFast);
+        case JobStage::VsFallback: return static_cast<uint32_t>(mh::pso_cache::PsoStage::GfxFallback);
+    }
+    return static_cast<uint32_t>(mh::pso_cache::PsoStage::CsFast);
 }
 
 // ---------------------------------------------------------------------------
@@ -664,6 +678,15 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
         }
         res.adapter = devInfo.adapter;
 
+        // Identidad para pso_cache.bin (adapter_luid + driver_version). No fatal
+        // si falla: el warm continua sin cache de blobs.
+        {
+            std::string idErr;
+            res.identityOk = mh::pso_cache::QueryPsoCacheIdentity(
+                devInfo.dev.Get(), res.adapterLuid, res.driverVersion, &idErr);
+            res.identityError = res.identityOk ? std::string() : idErr;
+        }
+
         // Root signatures minimas (4 params emu space999).
         std::vector<uint8_t> minimalBlob;
         std::string rerr;
@@ -751,6 +774,32 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
         const std::vector<std::wstring> psDirs = BuildSidecarDirCandidates(
             SidecarDirKind::Shaders, explicitPsDirs, registryPath, cacheRoot, logDir, exeDir, cwd);
         const auto psMap = IndexPsSidecars(psDirs);
+
+        std::mutex cachedMu;
+        std::vector<CachedPsoBlobResult> cached;
+        auto collectBlob = [&](ID3D12PipelineState* pso, uint32_t stage, uint64_t layoutHash,
+                               uint32_t bundleCrc32, uint64_t auxHash) {
+            try {
+                if (!pso) return;
+                Com<ID3DBlob> cb;
+                const HRESULT ghr = pso->GetCachedBlob(cb.Put());
+                if (FAILED(ghr) || !cb) return;
+                const SIZE_T sz = cb->GetBufferSize();
+                const void* ptr = cb->GetBufferPointer();
+                if (sz == 0 || !ptr) return;
+                CachedPsoBlobResult r;
+                r.stage = stage;
+                r.layoutHash = layoutHash;
+                r.bundleCrc32 = bundleCrc32;
+                r.auxHash = auxHash;
+                const uint8_t* b = static_cast<const uint8_t*>(ptr);
+                r.blob.assign(b, b + static_cast<size_t>(sz));
+                std::lock_guard<std::mutex> lk(cachedMu);
+                cached.push_back(std::move(r));
+            } catch (...) {
+                // La recogida de blobs nunca debe tumbar el warm.
+            }
+        };
 
         res.outcomes = RunJobsParallel(
             jobs, threads,
@@ -840,6 +889,13 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                         }
                     }
                     if (o.ok && pso) {
+                        // Los PSO gfx se crean para calentar/validar, pero NO se
+                        // persiste su GetCachedBlob: el stream gfx sintetico del
+                        // warmer no reproduce todos los subobjetos del stream real
+                        // del juego/proxy (DSV_FORMAT, DEPTH_STENCIL1, FLAGS,
+                        // NODE_MASK, SAMPLE_MASK, VIEW_INSTANCING...), por lo que
+                        // el proxy rechazaria el blob gfx con 0x80070057. Solo se
+                        // persisten blobs COMPUTE (stage 0/1).
                         try {
                             std::lock_guard<std::mutex> lk(createdMu);
                             createdPsos.push_back(pso);
@@ -865,15 +921,24 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                     o.ok = true;
                     o.hresult = 0;
                     o.reason = "ok";
+                    bool retained = false;
                     try {
-                        std::lock_guard<std::mutex> lk(createdMu);
-                        createdPsos.push_back(pso);
+                        {
+                            std::lock_guard<std::mutex> lk(createdMu);
+                            createdPsos.push_back(pso);
+                        }
+                        retained = true;
                     } catch (...) {
                         pso->Release();
                         pso = nullptr;
                         o.ok = false;
                         o.hresult = static_cast<int32_t>(E_OUTOFMEMORY);
                         o.reason = "retain_pso_failed";
+                    }
+                    if (retained) {
+                        // Solo jobs COMPUTE: CsFast -> stage 0, CsFallback -> stage 1,
+                        // aux_hash = 0 para CS.
+                        collectBlob(pso, PsoStageForJob(job.stage), job.layoutHash, a.meta.bundle_crc32, 0);
                     }
                 } else {
                     if (pso) pso->Release();
@@ -886,6 +951,88 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
             &res.schedulerTimeMs);
 
         res.commitStatus = CommitDriverCache(devInfo.dev6.Get(), opts.commitTimeoutMs);
+
+        // Persistencia pso_cache.bin: solo si identityOk y hay blobs COMPUTE
+        // (CsFast/CsFallback; 2 entradas por bundle FAST+FALLBACK).
+        const std::wstring psoCachePath =
+            opts.psoCache.empty() ? mh::pso_cache::DefaultPsoCachePath(cacheRoot) : opts.psoCache;
+        res.psoCachePath = psoCachePath;
+        res.cachedBlobs = std::move(cached);
+        if (!res.identityOk) {
+            res.psoCacheWritten = false;
+            res.psoCacheEntries = 0;
+            res.psoCacheError =
+                res.identityError.empty() ? std::string("identity_unavailable") : res.identityError;
+        } else if (!res.cachedBlobs.empty()) {
+            try {
+                // Orden determinista antes de fusionar (ultimo gana por clave).
+                std::sort(res.cachedBlobs.begin(), res.cachedBlobs.end(),
+                          [](const CachedPsoBlobResult& a, const CachedPsoBlobResult& b) {
+                              if (a.layoutHash != b.layoutHash) return a.layoutHash < b.layoutHash;
+                              if (a.stage != b.stage) return a.stage < b.stage;
+                              if (a.bundleCrc32 != b.bundleCrc32) return a.bundleCrc32 < b.bundleCrc32;
+                              return a.auxHash < b.auxHash;
+                          });
+                using EntryKey = std::tuple<uint64_t, uint32_t, uint32_t, uint64_t>;  // layout,stage,bundle,aux
+                using LayoutStageKey = std::tuple<uint64_t, uint32_t>;                 // layout,stage
+                std::map<EntryKey, mh::pso_cache::PsoCacheEntry> byKey;
+                // Pares (layout_hash, stage) que esta pasada regenera: cualquier
+                // entrada previa del mismo par se descarta aunque tenga otro
+                // bundle_crc32/aux_hash (p.ej. bundle sanitizado reconvertido a
+                // NanFree). Solo se persisten stages CS 0/1.
+                std::set<LayoutStageKey> incomingLayoutStages;
+                for (const CachedPsoBlobResult& cb : res.cachedBlobs) {
+                    if (cb.stage > 1u) continue;
+                    incomingLayoutStages.emplace(cb.layoutHash, cb.stage);
+                }
+                uint64_t oldLuid = 0;
+                uint64_t oldDv = 0;
+                std::vector<mh::pso_cache::PsoCacheEntry> existing;
+                std::string lerr;
+                if (mh::pso_cache::LoadPsoCache(psoCachePath, oldLuid, oldDv, existing, &lerr)) {
+                    if (oldLuid == res.adapterLuid && oldDv == res.driverVersion) {
+                        for (mh::pso_cache::PsoCacheEntry& e : existing) {
+                            // B1: podar gfx antiguos (stage 2/3); solo CS 0/1 vigentes.
+                            if (e.stage > 1u) continue;
+                            // B1: reemplazo por (layout_hash, stage) regenerado.
+                            if (incomingLayoutStages.count(LayoutStageKey{e.layout_hash, e.stage}) != 0) continue;
+                            EntryKey k{e.layout_hash, e.stage, e.bundle_crc32, e.aux_hash};
+                            byKey.insert_or_assign(k, std::move(e));
+                        }
+                    }
+                }
+                for (const CachedPsoBlobResult& cb : res.cachedBlobs) {
+                    if (cb.stage > 1u) continue;
+                    mh::pso_cache::PsoCacheEntry pe;
+                    pe.layout_hash = cb.layoutHash;
+                    pe.bundle_crc32 = cb.bundleCrc32;
+                    pe.stage = cb.stage;
+                    pe.aux_hash = cb.auxHash;
+                    pe.blob = cb.blob;  // copia: cachedBlobs se conserva en el resultado
+                    EntryKey k{pe.layout_hash, pe.stage, pe.bundle_crc32, pe.aux_hash};
+                    byKey.insert_or_assign(k, std::move(pe));
+                }
+                std::vector<mh::pso_cache::PsoCacheEntry> merged;
+                merged.reserve(byKey.size());
+                for (auto& kv : byKey) merged.push_back(std::move(kv.second));
+                const uint32_t entryCount = static_cast<uint32_t>(merged.size());
+                std::string serr;
+                const bool saved = mh::pso_cache::SavePsoCache(psoCachePath, res.adapterLuid,
+                                                               res.driverVersion, std::move(merged), &serr);
+                res.psoCacheWritten = saved;
+                res.psoCacheEntries = saved ? entryCount : 0u;
+                res.psoCacheError = saved ? std::string() : (serr.empty() ? std::string("save_failed") : serr);
+            } catch (...) {
+                res.psoCacheWritten = false;
+                res.psoCacheEntries = 0;
+                res.psoCacheError = "exception";
+            }
+        } else {
+            res.psoCacheWritten = false;
+            res.psoCacheEntries = 0;
+            res.psoCacheError.clear();
+        }
+
         releaseAll();
         return res;
     } catch (...) {

@@ -43,6 +43,7 @@ struct WarmerOptions {
     std::wstring shadersDir;     // --shaders-dir
     std::wstring rsDir;          // --rs-dir
     std::wstring psDir;          // --ps-dir
+    std::wstring psoCache;       // --pso-cache <path>
     int commitTimeoutMs = 30000; // --commit-timeout-ms
     bool dryRun = false;         // --dry-run
     bool quiet = false;          // --quiet
@@ -287,6 +288,10 @@ struct WarmerReport {
     uint32_t psosFailed = 0;
     uint32_t prepareConverted = 0;
     uint32_t prepareFailed = 0;
+    std::string psoCachePath;
+    bool psoCacheWritten = false;
+    uint32_t psoCacheEntries = 0;
+    std::string psoCacheError;
     uint64_t totalTimeMs = 0;
     std::vector<ReportFailedEntry> failed;
     std::vector<ReportJobEntry> jobs;

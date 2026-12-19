@@ -664,6 +664,10 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommittedResource(ID3D12Device* self, cons
 HRESULT STDMETHODCALLTYPE Hk_DevCreateRootSignature(ID3D12Device* self, UINT nodeMask,
                                                     const void* pBlobWithRootSignature, SIZE_T blobLengthInBytes,
                                                     REFIID riid, void** ppvRootSignature);
+HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandSignature(ID3D12Device* self,
+                                                       const D3D12_COMMAND_SIGNATURE_DESC* pDesc,
+                                                       ID3D12RootSignature* pRootSignature, REFIID riid,
+                                                       void** ppvCommandSignature);
 
 // El SDK 10.0.26100 no define D3D12_FEATURE_MESH_SHADER_TIER (el tier se
 // consulta por D3D12_FEATURE_D3D12_OPTIONS7); se soporta tambien el valor
@@ -804,6 +808,11 @@ HRESULT OrigEmuCreateBuffer(ID3D12Device* dev, D3D12_HEAP_TYPE heap, UINT64 size
     rd.Flags = flags;
     return o(dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(out));
 }
+HRESULT OrigEmuCreateCommandSignature(ID3D12Device* dev, const D3D12_COMMAND_SIGNATURE_DESC* desc,
+                                      ID3D12RootSignature* rootSig, REFIID riid, void** out) {
+    auto o = ORIG(t_devCreateCommandSignature, dev, decltype(&Hk_DevCreateCommandSignature));
+    return o ? o(dev, desc, rootSig, riid, out) : E_FAIL;
+}
 
 HRESULT STDMETHODCALLTYPE Hk_DevCreateGraphicsPipelineState(ID3D12Device* self,
                                                             const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc,
@@ -837,6 +846,7 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreatePipelineState(ID3D12Device2* self, const D
             eops.createGfxPso = &OrigEmuCreateGfxPso;
             eops.createBuffer = &OrigEmuCreateBuffer;
             eops.createRootSignature = &OrigEmuCreateRootSignature;
+            eops.createCommandSignature = &OrigEmuCreateCommandSignature;
             return mh::emu::HandleCreateMeshPipelineState(self, sv, pDesc, riid, ppPipelineState, eops);
         }
     } catch (...) {
@@ -959,7 +969,7 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandSignature(ID3D12Device* self,
     // M1: no leer *ppvCommandSignature si FAILED(hr).
     void* sig = (SUCCEEDED(hr) && ppvCommandSignature) ? *ppvCommandSignature : nullptr;
     try {
-        mh::emu::RegisterCommandSignature(sig, mesh && SUCCEEDED(hr));
+        mh::emu::RegisterCommandSignature(sig, pDesc, mesh && SUCCEEDED(hr));
     } catch (...) {
     }
     mh::track::OnCommandSignatureCreated(sig, pDesc, hr);
@@ -1415,7 +1425,10 @@ mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList6* self) {
         o.dispatch = (decltype(o.dispatch))((*(void***)self)[14]);
         o.drawIndexedInstanced = (decltype(o.drawIndexedInstanced))((*(void***)self)[13]);
     }
+    o.executeIndirect = ORIG(t_clExecuteIndirect, s, decltype(o.executeIndirect));
+    o.copyBufferRegion = ORIG(t_clCopyBufferRegion, s, decltype(o.copyBufferRegion));
     o.createBuffer = &OrigEmuCreateBuffer;
+    o.createCommandSignature = &OrigEmuCreateCommandSignature;
     return o;
 }
 
@@ -1438,12 +1451,34 @@ void STDMETHODCALLTYPE Hk_ClExecuteIndirect(ID3D12GraphicsCommandList* self, ID3
                                             UINT64 CountBufferOffset) {
     if (mh::emu::IsMeshCommandSignature(pCommandSignature)) {
         // Seguridad: nunca ejecutar un DISPATCH_MESH real en GPU sin mesh shaders.
+        // Hito 5B: se emula (compute via {DISPATCH} + draw via {DRAW_INDEXED});
+        // si no es posible, se salta el draw fail-safe sin llamar al original.
+        bool emulated = false;
         try {
-            static std::atomic<uint64_t> skipped{0};
-            const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (n <= 8 || (n % 1024ull) == 0) {
-                mh::DiagLog("warn", "ExecuteIndirect(DISPATCH_MESH) saltado (sin emulacion indirect), total=" +
-                                        std::to_string(n));
+            ID3D12GraphicsCommandList6* self6 = nullptr;
+            if (SUCCEEDED(static_cast<IUnknown*>(self)->QueryInterface(IID_PPV_ARGS(&self6))) && self6) {
+                const mh::emu::EmuClOps& ops = GetClOpsCached(self6);
+                emulated = mh::emu::HandleExecuteIndirectMesh(self6, pCommandSignature, MaxCommandCount,
+                                                              pArgumentBuffer, ArgumentBufferOffset, pCountBuffer,
+                                                              CountBufferOffset, ops);
+                self6->Release();
+            }
+        } catch (...) {
+        }
+        try {
+            if (emulated) {
+                static std::atomic<uint64_t> emulatedCount{0};
+                const uint64_t n = emulatedCount.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8 || (n % 1024ull) == 0) {
+                    mh::DiagLog("info", "ExecuteIndirect(DISPATCH_MESH) emulado total=" + std::to_string(n));
+                }
+            } else {
+                static std::atomic<uint64_t> skipped{0};
+                const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8 || (n % 1024ull) == 0) {
+                    mh::DiagLog("warn", "ExecuteIndirect(DISPATCH_MESH) saltado (fail-safe), total=" +
+                                            std::to_string(n));
+                }
             }
         } catch (...) {
         }

@@ -18,6 +18,7 @@
 
 #include "dxil_converter.h"
 #include "mesh_registry.h"
+#include "pso_cache.h"
 #include "registry_loader.h"
 #include "sha256.h"
 #include "warmer_d3d12.h"
@@ -129,6 +130,89 @@ bool CopyIfExists(const std::wstring& src, const std::wstring& dstDir) {
     return CopyFileW(src.c_str(), JoinPathW(dstDir, FileNameOfPathW(src)).c_str(), FALSE) != 0;
 }
 
+// Clave absoluta normalizada case-insensitive para detectar si una ruta esta
+// dentro de otra (evita bucles al copiar si stageDir cuelga de exeDir).
+std::wstring PathKeyAbs(const std::filesystem::path& p) {
+    std::error_code ec;
+    std::filesystem::path a = std::filesystem::weakly_canonical(p, ec);
+    if (ec) {
+        ec.clear();
+        a = std::filesystem::absolute(p, ec);
+        if (ec) a = p;
+    }
+    std::wstring s = a.lexically_normal().wstring();
+    for (wchar_t& c : s) {
+        if (c == L'/') c = L'\\';
+    }
+    while (s.size() > 1 && s.back() == L'\\') {
+        if (s.size() == 3 && s[1] == L':') break;
+        s.pop_back();
+    }
+    return s;
+}
+
+bool IsSameOrInsidePath(const std::filesystem::path& child, const std::filesystem::path& parent) {
+    const std::wstring c = PathKeyAbs(child);
+    const std::wstring p = PathKeyAbs(parent);
+    if (p.empty()) return true;
+    if (c.size() < p.size()) return false;
+    if (_wcsnicmp(c.c_str(), p.c_str(), p.size()) != 0) return false;
+    if (c.size() == p.size()) return true;
+    if (p.back() == L'\\') return true;
+    return c[p.size()] == L'\\';
+}
+
+// Copia recursiva robusta (std::filesystem::copy_file, overwrite_existing) sin
+// entrar nunca en skipRoot (stageDir) aunque el origen lo contenga.
+bool CopyDirectoryTreeSafe(const std::filesystem::path& src, const std::filesystem::path& dst,
+                           const std::filesystem::path& skipRoot, std::wstring& err) {
+    if (IsSameOrInsidePath(src, skipRoot)) return true;
+    std::error_code ec;
+    std::filesystem::create_directories(dst, ec);
+    if (ec) {
+        err = L"create_directories failed for " + dst.wstring();
+        return false;
+    }
+    std::filesystem::directory_iterator it(src, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::directory_iterator end;
+    if (ec) {
+        err = L"directory_iterator failed for " + src.wstring();
+        return false;
+    }
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            err = L"directory_iterator increment failed for " + src.wstring();
+            return false;
+        }
+        const std::filesystem::path sp = it->path();
+        if (IsSameOrInsidePath(sp, skipRoot)) continue;
+        const std::filesystem::path dp = dst / sp.filename();
+        std::error_code sec;
+        const std::filesystem::file_status st = it->symlink_status(sec);
+        if (sec) {
+            err = L"symlink_status failed for " + sp.wstring();
+            return false;
+        }
+        if (std::filesystem::is_directory(st)) {
+            if (!CopyDirectoryTreeSafe(sp, dp, skipRoot, err)) return false;
+        } else {
+            std::error_code dec;
+            if (dp.has_parent_path()) std::filesystem::create_directories(dp.parent_path(), dec);
+            if (dec) {
+                err = L"create parent failed for " + dp.wstring();
+                return false;
+            }
+            std::error_code cec;
+            std::filesystem::copy_file(sp, dp, std::filesystem::copy_options::overwrite_existing, cec);
+            if (cec) {
+                err = L"copy_file failed for " + sp.wstring();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Staging por nombre de proceso (--exe-name <game.exe>)
 // ---------------------------------------------------------------------------
@@ -167,6 +251,52 @@ int RunStagedChild(const std::wstring& exePath, const std::wstring& exeDir, cons
         // Copiar DXC junto al hijo (no d3d12.dll: el hijo usa el real de System32).
         (void)CopyIfExists(JoinPathW(exeDir, L"dxcompiler.dll"), stageDir);
         (void)CopyIfExists(JoinPathW(exeDir, L"dxil.dll"), stageDir);
+
+        // Agility SDK: SetSDKVersion del hijo resuelve --sdk-path relativo al
+        // directorio del exe hijo (stageDir), asi que copiar recursivamente
+        // <exeDir>\<sdkPath>\ (p.ej. .\D3D12\) junto al exe staged.
+        const bool agilityRequested = (opts.sdkVersion != 0 || !opts.sdkPath.empty());
+        if (agilityRequested) {
+            const std::wstring sdkRel = opts.sdkPath.empty() ? L".\\D3D12\\" : opts.sdkPath;
+            std::filesystem::path relPath = std::filesystem::path(sdkRel).lexically_normal();
+            if (relPath == std::filesystem::path(L".")) relPath = std::filesystem::path();
+            bool badRel = relPath.is_absolute() || relPath.has_root_name() || relPath.has_root_directory();
+            if (!badRel) {
+                for (const auto& part : relPath) {
+                    if (part == L"..") {
+                        badRel = true;
+                        break;
+                    }
+                }
+            }
+            if (badRel) {
+                std::fprintf(stderr, "mesh_warmer: invalid --sdk-path for staging: %s\n",
+                             WideToUtf8(sdkRel).c_str());
+                std::error_code re;
+                std::filesystem::remove_all(std::filesystem::path(stageDir), re);
+                return 1;
+            }
+            const std::filesystem::path srcSdkDir = std::filesystem::path(exeDir) / relPath;
+            const std::filesystem::path srcCore = srcSdkDir / L"D3D12Core.dll";
+            std::error_code fec;
+            if (!std::filesystem::is_regular_file(srcCore, fec) || fec) {
+                std::fprintf(stderr,
+                             "mesh_warmer: Agility SDK requested but D3D12Core.dll not found at '%s' (sdk-path='%s')\n",
+                             WideToUtf8(srcCore.wstring()).c_str(), WideToUtf8(sdkRel).c_str());
+                std::error_code re;
+                std::filesystem::remove_all(std::filesystem::path(stageDir), re);
+                return 1;
+            }
+            const std::filesystem::path dstSdkDir = std::filesystem::path(stageDir) / relPath;
+            std::wstring copyErr;
+            if (!CopyDirectoryTreeSafe(srcSdkDir, dstSdkDir, std::filesystem::path(stageDir), copyErr)) {
+                std::fprintf(stderr, "mesh_warmer: failed to stage Agility SDK: %s\n",
+                             WideToUtf8(copyErr).c_str());
+                std::error_code re;
+                std::filesystem::remove_all(std::filesystem::path(stageDir), re);
+                return 1;
+            }
+        }
 
         std::wstring cmd = QuoteArg(stagedExe);
         for (int i = 1; i < argc; ++i) {
@@ -333,6 +463,9 @@ void PrintSummary(const WarmerReport& r, const std::string& reportPath, bool qui
     std::printf("psos: total=%u compiled=%u failed=%u time_ms=%llu threads=%u\n", r.psosTotal, r.psosCompiled,
                 r.psosFailed, static_cast<unsigned long long>(r.totalTimeMs), r.threads);
     std::printf("device: adapter=%s commit=%s\n", r.adapter.c_str(), r.commitStatus.c_str());
+    std::printf("pso_cache: path=%s entries=%u written=%s\n", r.psoCachePath.c_str(), r.psoCacheEntries,
+                r.psoCacheWritten ? "1" : "0");
+    if (!r.psoCacheError.empty()) std::printf("pso_cache_error: %s\n", r.psoCacheError.c_str());
     if (!r.priorityError.empty())
         std::printf("priority: %s applied=%s error=%s\n", r.priority.c_str(), r.priorityApplied ? "1" : "0",
                     r.priorityError.c_str());
@@ -614,6 +747,19 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
             std::fprintf(stderr, "mesh_warmer: warning: no_bundles (cache_root por defecto %s)\n",
                          WideToUtf8(cacheRoot).c_str());
     }
+    // Resolucion pso_cache: --pso-cache -> MESH_HYBRID_PSO_CACHE ->
+    // DefaultPsoCachePath(cacheRoot) (<padre de translated>\pso_cache.bin).
+    std::wstring psoCachePath;
+    if (!opts.psoCache.empty()) {
+        psoCachePath = opts.psoCache;
+    } else {
+        const std::wstring envPsoCache = EnvVar(L"MESH_HYBRID_PSO_CACHE");
+        if (!envPsoCache.empty()) {
+            psoCachePath = envPsoCache;
+        } else {
+            psoCachePath = mh::pso_cache::DefaultPsoCachePath(cacheRoot);
+        }
+    }
     const std::wstring failedDir = !opts.failedDir.empty() ? opts.failedDir : JoinPathW(logDir, L"failed");
     const std::wstring reportPath = !opts.report.empty() ? opts.report : JoinPathW(logDir, L"warmer_report.json");
     const int threads = ClampThreadCount(opts.threads, std::thread::hardware_concurrency());
@@ -646,6 +792,7 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
     for (const std::wstring& d : psDirs) report.psDirs.push_back(WideToUtf8(d));
     report.cacheRoot = WideToUtf8(cacheRoot);
     report.failedDir = WideToUtf8(failedDir);
+    report.psoCachePath = WideToUtf8(psoCachePath);
     report.priority = PriorityName(opts.priority);
     report.dryRun = opts.dryRun;
     report.threads = static_cast<uint32_t>(threads);
@@ -906,10 +1053,16 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
     }
 
     if (!jobs.empty()) {
+        WarmerOptions warmOpts = opts;
+        warmOpts.psoCache = psoCachePath;
         const D3DWarmResult wr =
-            RunD3D12Warm(opts, registryPath, logDir, cacheRoot, defaultExeDir, cwd, jobs, artifacts, threads);
+            RunD3D12Warm(warmOpts, registryPath, logDir, cacheRoot, defaultExeDir, cwd, jobs, artifacts, threads);
         report.adapter = wr.adapter;
         report.commitStatus = wr.commitStatus;
+        if (!wr.psoCachePath.empty()) report.psoCachePath = WideToUtf8(wr.psoCachePath);
+        report.psoCacheWritten = wr.psoCacheWritten;
+        report.psoCacheEntries = wr.psoCacheEntries;
+        report.psoCacheError = wr.psoCacheError;
         if (wr.fatal) {
             report.fatalError = wr.fatalError;
             if (!opts.quiet)

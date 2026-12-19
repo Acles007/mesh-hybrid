@@ -1382,8 +1382,21 @@ VARIANT_FLAG_REJECTED = 1 << 5
 # (STATIC_FAST_PATH|ASSET_VERIFIED) y nunca en la variante fallback. No cambia
 # el esquema binario del registro (MregFlags no incorpora ningún bit nuevo).
 VARIANT_FLAG_NAN_FREE_FAST = 1 << 6
-# Bits 0..6 definidos; 7..31 reservados y rechazados al parsear meta.bin.
-VARIANT_FLAGS_KNOWN = (1 << 7) - 1  # 0x7F
+# Hito 5B ABI 11: índice de salida en scratch R16 (uint16) para la variante
+# FAST. Exige AVAILABLE|INDEX_ONLY y fast.index_size == 2 (si y solo si activo).
+VARIANT_FLAG_INDEX_R16 = 1 << 7
+# Hito 5B ABI 11: variante FAST compactada (ruta indexada compacta).
+# Exige AVAILABLE|INDEX_ONLY; max_groups <= COMPACTED_MAX_GROUPS (3264).
+VARIANT_FLAG_COMPACTED = 1 << 8
+# Bits 0..8 definidos; 9..31 reservados y rechazados al parsear meta.bin.
+VARIANT_FLAGS_KNOWN = (1 << 9) - 1  # 0x1FF
+# Layout de scratch del contrato ABI 11 (espejo de src/dxil/dxil_converter.h).
+KSCRATCH_CAP = 256 << 20
+KMAX_FAST_GROUPS = 3264
+KDRAW_ARGS_OFFSET = 256 << 20
+KTRASH_OFFSET = (256 << 20) + (64 << 10)
+# Alias conservado para consumidores existentes (scripts/bench_make_registry.py).
+COMPACTED_MAX_GROUPS = KMAX_FAST_GROUPS
 
 BUNDLE_ARTIFACT_NAMES = (
     "fast_cs.dxil",
@@ -1479,9 +1492,12 @@ def _unpack_variant(data: bytes, offset: int) -> MetaVariant:
 def validate_variant_flags(name: str, variant: MetaVariant, is_fast: bool) -> None:
     """Valida VariantMeta.flags replicando la política C++ ValidateVariantBasic.
 
-    * Bits 0..6 definidos (VARIANT_FLAGS_KNOWN); 7..31 reservados => rechazo.
-    * NAN_FREE_FAST solo en FAST, nunca junto a NAN_SANITIZED y exige
-      AVAILABLE|INDEX_ONLY.
+    * Bits 0..8 definidos (VARIANT_FLAGS_KNOWN = 0x1FF); 9..31 reservados
+      => rechazo.
+    * NAN_FREE_FAST, INDEX_R16 y COMPACTED solo se permiten en FAST, nunca en
+      la variante fallback, y exigen AVAILABLE|INDEX_ONLY.
+    * INDEX_R16 solo es válido junto a COMPACTED (FAST no compacted es R32).
+    * NAN_FREE_FAST además entra en conflicto con NAN_SANITIZED.
     * flags == 0 (variante no disponible) y el resto de combinaciones válidas
       existentes se aceptan sin cambios.
     """
@@ -1491,22 +1507,173 @@ def validate_variant_flags(name: str, variant: MetaVariant, is_fast: bool) -> No
             f"meta.{name}.flags 0x{flags:x}: bits desconocidos/reservados "
             f"(máscara conocida 0x{VARIANT_FLAGS_KNOWN:x})"
         )
-    if not (flags & VARIANT_FLAG_NAN_FREE_FAST):
-        return
-    if not is_fast:
-        raise BundleError(
-            f"meta.{name}.flags: NAN_FREE_FAST no está permitido en la "
-            "variante fallback"
-        )
-    if flags & VARIANT_FLAG_NAN_SANITIZED:
-        raise BundleError(
-            f"meta.{name}.flags: NAN_FREE_FAST entra en conflicto con "
-            "NAN_SANITIZED"
-        )
+    fast_only = (
+        ("NAN_FREE_FAST", VARIANT_FLAG_NAN_FREE_FAST),
+        ("INDEX_R16", VARIANT_FLAG_INDEX_R16),
+        ("COMPACTED", VARIANT_FLAG_COMPACTED),
+    )
     need = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_INDEX_ONLY
-    if (flags & need) != need:
+    for fname, bit in fast_only:
+        if not (flags & bit):
+            continue
+        if not is_fast:
+            raise BundleError(
+                f"meta.{name}.flags: {fname} no está permitido en la "
+                "variante fallback"
+            )
+        if fname == "NAN_FREE_FAST" and (flags & VARIANT_FLAG_NAN_SANITIZED):
+            raise BundleError(
+                f"meta.{name}.flags: NAN_FREE_FAST entra en conflicto con "
+                "NAN_SANITIZED"
+            )
+        if (flags & need) != need:
+            raise BundleError(
+                f"meta.{name}.flags: {fname} requiere AVAILABLE|INDEX_ONLY"
+            )
+        if fname == "INDEX_R16" and not (flags & VARIANT_FLAG_COMPACTED):
+            raise BundleError(
+                f"meta.{name}.flags: INDEX_R16 solo está permitido junto a "
+                "COMPACTED (FAST no compacted exige índice R32)"
+            )
+
+
+def validate_variant_index_size(
+    name: str, variant: MetaVariant, is_fast: bool
+) -> None:
+    """Valida la semántica ABI 11 de VariantMeta.index_size.
+
+    * fallback: tamaño del índice de SALIDA en scratch siempre 4.
+    * fast: en {2,4}; index_size == 2 si y solo si INDEX_R16 está activo,
+      y FAST no compacted (R32 legacy) exige index_size == 4 sin INDEX_R16.
+    No se compara contra MregGeometry.index_size (ese es el tamaño de índice
+    de ENTRADA del asset).
+    """
+    if not is_fast:
+        if variant.index_size != 4:
+            raise BundleError(
+                f"meta.{name}.index_size {variant.index_size} != 4 "
+                "(fallback siempre usa índice de salida de 4 bytes)"
+            )
+        return
+    if variant.index_size not in (2, 4):
         raise BundleError(
-            f"meta.{name}.flags: NAN_FREE_FAST requiere AVAILABLE|INDEX_ONLY"
+            f"meta.{name}.index_size {variant.index_size} fuera de {{2,4}}"
+        )
+    r16 = bool(variant.flags & VARIANT_FLAG_INDEX_R16)
+    if (variant.index_size == 2) != r16:
+        raise BundleError(
+            f"meta.{name}.index_size {variant.index_size} incoherente con "
+            f"INDEX_R16={'activo' if r16 else 'inactivo'} "
+            "(index_size==2 si y solo si INDEX_R16)"
+        )
+    if not (variant.flags & VARIANT_FLAG_COMPACTED):
+        if r16:
+            raise BundleError(
+                f"meta.{name}.flags: INDEX_R16 solo está permitido junto a "
+                "COMPACTED (FAST no compacted exige índice R32)"
+            )
+        if variant.index_size != 4:
+            raise BundleError(
+                f"meta.{name}.index_size {variant.index_size} != 4 "
+                "(FAST no compacted exige índice R32)"
+            )
+
+
+def _align_up_256(v: int) -> int:
+    return ((v + 255) // 256) * 256
+
+
+def validate_variant_scratch_offsets(name: str, variant: MetaVariant) -> None:
+    """Exige offsets fijos de scratch en variantes disponibles (ABI 11)."""
+    if not (variant.flags & VARIANT_FLAG_AVAILABLE):
+        return
+    if variant.draw_args_offset != KDRAW_ARGS_OFFSET:
+        raise BundleError(
+            f"meta.{name}.draw_args_offset {variant.draw_args_offset} != "
+            f"{KDRAW_ARGS_OFFSET}"
+        )
+    if variant.trash_offset != KTRASH_OFFSET:
+        raise BundleError(
+            f"meta.{name}.trash_offset {variant.trash_offset} != {KTRASH_OFFSET}"
+        )
+
+
+def validate_fast_scratch_layout(name: str, variant: MetaVariant) -> None:
+    """Valida la fórmula exacta de scratch de la variante FAST disponible.
+
+    Replica C++ ValidateVariantBasic/ValidateFastVariant:
+    * COMPACTED: idx_bytes = max_prims*3*index_size; limit = 3264, o
+      min(3264, 65536 // max_verts) si index_size == 2 (INDEX_R16).
+      expected_groups = min(cap // idx_bytes, limit);
+      expected_region = align256(expected_groups * idx_bytes).
+    * Legacy non-compacted: idx_bytes = max_prims*12 (R32);
+      expected_groups = cap // idx_bytes;
+      expected_region = align256(expected_groups * idx_bytes).
+    * Bucle while de ajuste para garantizar expected_region <= cap y
+      comparación exacta de max_groups e idx_region.
+    """
+    if not (variant.flags & VARIANT_FLAG_AVAILABLE):
+        return
+    if variant.vertex_bytes != 0:
+        raise BundleError(
+            f"meta.{name}.vertex_bytes {variant.vertex_bytes} != 0 (FAST exige 0)"
+        )
+    if not (1 <= variant.max_verts <= 256):
+        raise BundleError(
+            f"meta.{name}.max_verts {variant.max_verts} fuera de [1,256]"
+        )
+    if not (1 <= variant.max_prims <= 256):
+        raise BundleError(
+            f"meta.{name}.max_prims {variant.max_prims} fuera de [1,256]"
+        )
+    if variant.index_size not in (2, 4):
+        raise BundleError(
+            f"meta.{name}.index_size {variant.index_size} fuera de {{2,4}}"
+        )
+    if variant.flags & VARIANT_FLAG_COMPACTED:
+        idx_bytes = variant.max_prims * 3 * variant.index_size
+        if idx_bytes <= 0:
+            raise BundleError(f"meta.{name}.idx_bytes inválido: {idx_bytes}")
+        limit = KMAX_FAST_GROUPS
+        if variant.index_size == 2:
+            if variant.max_verts == 0 or variant.max_verts > 65536:
+                raise BundleError(
+                    f"meta.{name}.max_verts {variant.max_verts} fuera de rango "
+                    "uint16 para COMPACTED R16"
+                )
+            limit = min(limit, 65536 // variant.max_verts)
+        exp_groups = min(KSCRATCH_CAP // idx_bytes, limit)
+    else:
+        # Legacy non-compacted R32 (fórmula antigua con índice de 12 B/prims).
+        idx_bytes = variant.max_prims * 12
+        if idx_bytes <= 0:
+            raise BundleError(f"meta.{name}.idx_bytes inválido: {idx_bytes}")
+        exp_groups = KSCRATCH_CAP // idx_bytes
+    if exp_groups == 0:
+        raise BundleError(f"meta.{name}: max_groups esperado == 0")
+    exp_region = _align_up_256(exp_groups * idx_bytes)
+    while exp_groups > 0 and exp_region > KSCRATCH_CAP:
+        exp_groups -= 1
+        exp_region = _align_up_256(exp_groups * idx_bytes)
+    if exp_groups == 0:
+        raise BundleError(
+            f"meta.{name}: max_groups cero tras ajustar layout de scratch"
+        )
+    if exp_region > KSCRATCH_CAP:
+        raise BundleError(
+            f"meta.{name}.idx_region esperado {exp_region} > cap {KSCRATCH_CAP}"
+        )
+    if variant.max_groups != exp_groups:
+        raise BundleError(
+            f"meta.{name}.max_groups {variant.max_groups} != esperado {exp_groups} "
+            f"(idx_bytes={idx_bytes}, compacted="
+            f"{bool(variant.flags & VARIANT_FLAG_COMPACTED)}, "
+            f"index_size={variant.index_size})"
+        )
+    if variant.idx_region != exp_region:
+        raise BundleError(
+            f"meta.{name}.idx_region {variant.idx_region} != esperado "
+            f"{exp_region} (max_groups={exp_groups}, idx_bytes={idx_bytes})"
         )
 
 
@@ -1553,6 +1720,11 @@ def parse_meta_file(data: bytes) -> MetaFile:
         raise BundleError("meta.bin: VariantMeta.reserved != 0")
     validate_variant_flags("fast", meta.fast, True)
     validate_variant_flags("fallback", meta.fallback, False)
+    validate_variant_index_size("fast", meta.fast, True)
+    validate_variant_index_size("fallback", meta.fallback, False)
+    validate_variant_scratch_offsets("fast", meta.fast)
+    validate_variant_scratch_offsets("fallback", meta.fallback)
+    validate_fast_scratch_layout("fast", meta.fast)
     return meta
 
 
@@ -1713,10 +1885,26 @@ def validate_meta_against_entry(meta: MetaFile, entry: rs.RegistryEntry) -> None
                 f"{v.numthreads_z}) != entrada ({geo.numthreads_x},"
                 f"{geo.numthreads_y},{geo.numthreads_z})"
             )
-        if v.index_size != geo.index_size:
-            raise BundleError(
-                f"meta.{vname}.index_size {v.index_size} != {geo.index_size}"
-            )
+        # ABI 11: VariantMeta.index_size es el tamaño del índice de SALIDA en
+        # scratch; no se compara con geo.index_size (índice de ENTRADA del
+        # asset). fallback siempre 4; fast en {2,4} con coherencia INDEX_R16.
+        if vname == "fallback":
+            if v.index_size != 4:
+                raise BundleError(
+                    f"meta.{vname}.index_size {v.index_size} != 4 "
+                    "(fallback siempre usa índice de salida de 4 bytes)"
+                )
+        else:
+            if v.index_size not in (2, 4):
+                raise BundleError(
+                    f"meta.{vname}.index_size {v.index_size} fuera de {{2,4}}"
+                )
+            r16 = bool(v.flags & VARIANT_FLAG_INDEX_R16)
+            if (v.index_size == 2) != r16:
+                raise BundleError(
+                    f"meta.{vname}.index_size {v.index_size} incoherente con "
+                    f"INDEX_R16={'activo' if r16 else 'inactivo'}"
+                )
     fast_available = bool(meta.fast.flags & VARIANT_FLAG_AVAILABLE)
     fast_index_only = fast_available and bool(
         meta.fast.flags & VARIANT_FLAG_INDEX_ONLY

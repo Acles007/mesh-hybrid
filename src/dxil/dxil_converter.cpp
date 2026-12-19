@@ -414,15 +414,18 @@ bool ValidateVariantBasic(const VariantMeta& v, bool isFast, std::string* err) {
         if (err) *err = "variant reserved field non-zero";
         return false;
     }
-    // Hito 5A Fase 2: bits 0..6 definidos (kVariantFlagNanFreeFast = bit 6);
-    // 7..31 reservados y rechazados.
-    constexpr uint32_t kKnownVariantFlags = 0x7Fu;
-    if ((v.flags & ~kKnownVariantFlags) != 0u) {
+    // Hito 5B (ABI 11): bits 0..8 definidos (NAN_FREE_FAST, INDEX_R16 y
+    // COMPACTED); 9..31 reservados y rechazados.
+    if ((v.flags & ~kKnownVariantFlagsMask) != 0u) {
         if (err) *err = "variant flags have unknown bits";
         return false;
     }
     const bool nanFree = (v.flags & kVariantFlagNanFreeFast) != 0u;
     const bool nanSanitized = (v.flags & kVariantFlagNanSanitized) != 0u;
+    const bool indexR16 = (v.flags & kVariantFlagIndexR16) != 0u;
+    const bool compactedFlag = (v.flags & kVariantFlagCompacted) != 0u;
+    const bool avail = (v.flags & kVariantFlagAvailable) != 0u;
+    const bool indexOnly = (v.flags & kVariantFlagIndexOnly) != 0u;
     if (nanFree) {
         if (!isFast) {
             if (err) *err = "NAN_FREE_FAST flag invalid on fallback variant";
@@ -438,9 +441,38 @@ bool ValidateVariantBasic(const VariantMeta& v, bool isFast, std::string* err) {
             return false;
         }
     }
-    const bool avail = (v.flags & kVariantFlagAvailable) != 0u;
+    if (indexR16) {
+        if (!isFast) {
+            if (err) *err = "INDEX_R16 flag invalid on fallback variant";
+            return false;
+        }
+        constexpr uint32_t needFast = kVariantFlagAvailable | kVariantFlagIndexOnly;
+        if ((v.flags & needFast) != needFast) {
+            if (err) *err = "INDEX_R16 requires AVAILABLE|INDEX_ONLY";
+            return false;
+        }
+        // M3: el emisor legacy non-compacted escribe indices R32
+        // (idx_bytes=max_prims*12, rawBufferStore.i32); el proxy elegiria
+        // R16_UINT si INDEX_R16 estuviera activo => incoherencia. R16 solo
+        // es valido en la ruta compacted.
+        if (!compactedFlag) {
+            if (err) *err = "INDEX_R16 requires COMPACTED";
+            return false;
+        }
+    }
+    if (compactedFlag) {
+        if (!isFast) {
+            if (err) *err = "COMPACTED flag invalid on fallback variant";
+            return false;
+        }
+        constexpr uint32_t needFast = kVariantFlagAvailable | kVariantFlagIndexOnly;
+        if ((v.flags & needFast) != needFast) {
+            if (err) *err = "COMPACTED requires AVAILABLE|INDEX_ONLY";
+            return false;
+        }
+    }
     if (isFast) {
-        if (avail != ((v.flags & kVariantFlagIndexOnly) != 0u)) {
+        if (avail != indexOnly) {
             if (err) *err = "fast variant AVAILABLE/INDEX_ONLY incoherent";
             return false;
         }
@@ -449,10 +481,31 @@ bool ValidateVariantBasic(const VariantMeta& v, bool isFast, std::string* err) {
                 if (err) *err = "unavailable fast variant has artifact sizes";
                 return false;
             }
+            // Tolerancia: variante no disponible puede venir con index_size
+            // 0 (default VariantMeta{}), 2 o 4.
+            if (v.index_size != 0u && v.index_size != 2u && v.index_size != 4u) {
+                if (err) *err = "variant index_size must be 0, 2 or 4";
+                return false;
+            }
             return true;
         }
         if (v.vertex_bytes != 0u || v.cs_size == 0u || v.vs_size == 0u) {
             if (err) *err = "fast variant missing artifacts or vertex_bytes != 0";
+            return false;
+        }
+        if (v.index_size != 2u && v.index_size != 4u) {
+            if (err) *err = "variant index_size must be 2 or 4";
+            return false;
+        }
+        // ABI 11: index_size == 2 si y solo si INDEX_R16 (R16 solo FAST y
+        // solo con COMPACTED; sin COMPACTED siempre index_size == 4 sin R16).
+        if (indexR16) {
+            if (v.index_size != 2u) {
+                if (err) *err = "INDEX_R16 requires index_size == 2";
+                return false;
+            }
+        } else if (v.index_size != 4u) {
+            if (err) *err = "fast non-R16 variant requires index_size == 4";
             return false;
         }
     } else {
@@ -466,6 +519,10 @@ bool ValidateVariantBasic(const VariantMeta& v, bool isFast, std::string* err) {
         }
         if (v.vertex_bytes == 0u) {
             if (err) *err = "fallback variant vertex_bytes == 0";
+            return false;
+        }
+        if (v.index_size != 4u) {
+            if (err) *err = "fallback variant index_size must be 4";
             return false;
         }
     }
@@ -482,10 +539,6 @@ bool ValidateVariantBasic(const VariantMeta& v, bool isFast, std::string* err) {
         if (err) *err = "variant max_prims out of range";
         return false;
     }
-    if (v.index_size != 2u && v.index_size != 4u) {
-        if (err) *err = "variant index_size must be 2 or 4";
-        return false;
-    }
     if (v.numthreads_x == 0u || v.numthreads_y == 0u || v.numthreads_z == 0u) {
         if (err) *err = "variant numthreads must be > 0";
         return false;
@@ -494,27 +547,79 @@ bool ValidateVariantBasic(const VariantMeta& v, bool isFast, std::string* err) {
     const uint64_t maxVerts = v.max_verts;
     const uint64_t maxPrims = v.max_prims;
     const uint64_t vertexBytes = v.vertex_bytes;
-    const uint64_t idxBytes = maxPrims * 12ull;  // <= 3072
-    if (vertexBytes > cap || (vertexBytes != 0ull && maxVerts > cap / vertexBytes)) {
-        if (err) *err = "variant vertex scratch size out of range";
-        return false;
-    }
-    const uint64_t vtxBytes = maxVerts * vertexBytes;  // <= cap
-    const uint64_t denom = idxBytes + vtxBytes;
-    if (denom == 0ull || denom > cap) {
-        if (err) *err = "variant scratch layout exceeds capacity";
-        return false;
-    }
-    uint64_t expGroups = cap / denom;
-    if (expGroups == 0ull) {
-        if (err) *err = "variant max_groups zero";
-        return false;
-    }
-    const uint64_t expRegion = (expGroups * idxBytes + 255ull) & ~255ull;  // formula contrato
-    while (expGroups > 0ull && expRegion + expGroups * vtxBytes > cap) --expGroups;
-    if (expGroups == 0ull) {
-        if (err) *err = "variant max_groups zero after layout adjust";
-        return false;
+    const bool fastCompacted = isFast && compactedFlag;
+    uint64_t idxBytes = 0;
+    uint64_t expGroups = 0;
+    uint64_t expRegion = 0;
+    if (fastCompacted) {
+        // ABI 11: bloque fijo de 3*index_size B por primitiva; cap de grupos
+        // por la region de argumentos indirectos (kMaxFastGroups) y, en R16,
+        // cota adicional por rango uint16 del indice global g*max_verts+v
+        // (no por BaseVertexLocation: SV_VertexID no lo incorpora).
+        if (vertexBytes != 0ull) {
+            if (err) *err = "compacted variant requires vertex_bytes == 0";
+            return false;
+        }
+        const uint64_t idxProduct = static_cast<uint64_t>(v.max_groups) * maxVerts;
+        if (idxProduct > 0x7FFFFFFFull) {
+            if (err) *err = "compacted max_groups*max_verts overflows i32 index";
+            return false;
+        }
+        if (v.index_size == 2u) {
+            if (maxVerts == 0ull || maxVerts > 65536ull) {
+                if (err) *err = "compacted R16 max_verts out of uint16 range";
+                return false;
+            }
+            if (idxProduct > 65536ull) {
+                if (err) *err = "compacted R16 max_groups*max_verts exceeds uint16 index range";
+                return false;
+            }
+        }
+        idxBytes = maxPrims * 3ull * static_cast<uint64_t>(v.index_size);  // <= 3072
+        uint64_t groupLimit = static_cast<uint64_t>(kMaxFastGroups);
+        if (v.index_size == 2u) {
+            const uint64_t lim16 = 65536ull / maxVerts;
+            if (lim16 < groupLimit) groupLimit = lim16;
+        }
+        expGroups = cap / idxBytes;
+        if (expGroups > groupLimit) expGroups = groupLimit;
+        if (expGroups == 0ull) {
+            if (err) *err = "variant max_groups zero";
+            return false;
+        }
+        expRegion = (expGroups * idxBytes + 255ull) & ~255ull;
+        while (expGroups > 0ull && expRegion > cap) {
+            --expGroups;
+            expRegion = (expGroups * idxBytes + 255ull) & ~255ull;
+        }
+        if (expGroups == 0ull) {
+            if (err) *err = "variant max_groups zero after layout adjust";
+            return false;
+        }
+    } else {
+        // ABI 10 (no compacted: FAST legacy R32 y FALLBACK): formula antigua.
+        idxBytes = maxPrims * 12ull;  // <= 3072
+        if (vertexBytes > cap || (vertexBytes != 0ull && maxVerts > cap / vertexBytes)) {
+            if (err) *err = "variant vertex scratch size out of range";
+            return false;
+        }
+        const uint64_t vtxBytes = maxVerts * vertexBytes;  // <= cap
+        const uint64_t denom = idxBytes + vtxBytes;
+        if (denom == 0ull || denom > cap) {
+            if (err) *err = "variant scratch layout exceeds capacity";
+            return false;
+        }
+        expGroups = cap / denom;
+        if (expGroups == 0ull) {
+            if (err) *err = "variant max_groups zero";
+            return false;
+        }
+        expRegion = (expGroups * idxBytes + 255ull) & ~255ull;  // formula contrato
+        while (expGroups > 0ull && expRegion + expGroups * vtxBytes > cap) --expGroups;
+        if (expGroups == 0ull) {
+            if (err) *err = "variant max_groups zero after layout adjust";
+            return false;
+        }
     }
     if (static_cast<uint64_t>(v.max_groups) != expGroups) {
         if (err) *err = "variant max_groups incoherent with scratch layout";
@@ -525,12 +630,13 @@ bool ValidateVariantBasic(const VariantMeta& v, bool isFast, std::string* err) {
         return false;
     }
     // max_groups * max_verts * vertex_bytes = max_groups * vtx_bytes <= cap (sin overflow).
+    const uint64_t vtxBytesCheck = maxVerts * vertexBytes;
     uint64_t prod = static_cast<uint64_t>(v.max_groups) * maxVerts;
     if (vertexBytes != 0ull && prod > UINT64_MAX / vertexBytes) {
         if (err) *err = "variant scratch product overflow";
         return false;
     }
-    if (vertexBytes != 0ull && static_cast<uint64_t>(v.max_groups) * vtxBytes > cap) {
+    if (vertexBytes != 0ull && static_cast<uint64_t>(v.max_groups) * vtxBytesCheck > cap) {
         if (err) *err = "variant scratch layout overflow";
         return false;
     }
@@ -951,6 +1057,7 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
         std::vector<uint8_t> fast_cs, fast_vs;
         bool fastOk = false;
         std::string fastWhy;
+        std::string fastLegacyNote;
         // Hito 5A Fase 2: FAST verificado (asset finito offline, sin strict)
         // omite el clamping NaN/Inf por vertice; en cualquier otro caso se
         // mantiene el saneamiento. FALLBACK se sanea SIEMPRE.
@@ -1007,39 +1114,82 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
                                 }
                             }
                             if (vsOk) {
-                                // VS OK: generar CS index-only acotado.
-                                auto csres = ir::ConvertMs(ms_ll, psiPtr, true, bound, !allowNanFree);
-                                std::vector<uint8_t> csBlob;
-                                std::string cerr;
-                                int32_t chr = dxc::Assemble(csres.ll, &csBlob, &cerr);
-                                if (chr != 0) {
-                                    fastWhy = "CS assemble: " + cerr;
-                                } else {
-                                    fastOk = true;
-                                    fast_cs = std::move(csBlob);
-                                    fast_vs = std::move(vsBlob);
-                                    fastMeta = VariantMeta{};
-                                    fastMeta.max_verts = static_cast<uint32_t>(csres.meta.max_verts);
-                                    fastMeta.max_prims = static_cast<uint32_t>(bound);
-                                    fastMeta.vertex_bytes = 0;
-                                    fastMeta.max_groups = static_cast<uint32_t>(csres.meta.max_groups);
-                                    fastMeta.idx_region = static_cast<uint32_t>(csres.meta.idx_region);
-                                    fastMeta.draw_args_offset = kDrawArgsOffset;
-                                    fastMeta.trash_offset = kTrashOffset;
-                                    fastMeta.numthreads_x = static_cast<uint16_t>(msInfo.ntx);
-                                    fastMeta.numthreads_y = static_cast<uint16_t>(msInfo.nty);
-                                    fastMeta.numthreads_z = static_cast<uint16_t>(msInfo.ntz);
-                                    fastMeta.index_size = 4;
-                                    fastMeta.flags = kVariantFlagAvailable | kVariantFlagIndexOnly | commonFlags;
-                                    if (allowNanFree) {
-                                        fastMeta.flags |= kVariantFlagNanFreeFast;
-                                    } else if (vsres.nan_sanitized) {
-                                        fastMeta.flags |= kVariantFlagNanSanitized;
+                                // VS OK: generar CS index-only. Hito 5B: primero
+                                // ABI 11 compacted R16; si falla la generacion o
+                                // el ensamblado/validacion DXC se reintenta la ruta
+                                // FAST legacy non-compacted R32 (ABI 10).
+                                auto tryBuildFastCs = [&](bool compacted, int idxSize, VariantMeta& outMeta,
+                                                          std::vector<uint8_t>& outBlob,
+                                                          std::string& errOut) -> bool {
+                                    try {
+                                        auto csres =
+                                            ir::ConvertMs(ms_ll, psiPtr, true, bound, !allowNanFree, compacted,
+                                                          idxSize);
+                                        std::vector<uint8_t> csBlob;
+                                        std::string cerr;
+                                        int32_t chr = dxc::Assemble(csres.ll, &csBlob, &cerr);
+                                        if (chr != 0) {
+                                            errOut = std::string(compacted ? "compacted R16 CS assemble: "
+                                                                           : "legacy CS assemble: ") +
+                                                     cerr;
+                                            return false;
+                                        }
+                                        outBlob = std::move(csBlob);
+                                        outMeta = VariantMeta{};
+                                        outMeta.max_verts = static_cast<uint32_t>(csres.meta.max_verts);
+                                        outMeta.max_prims = static_cast<uint32_t>(bound);
+                                        outMeta.vertex_bytes = 0;
+                                        outMeta.max_groups = static_cast<uint32_t>(csres.meta.max_groups);
+                                        outMeta.idx_region = static_cast<uint32_t>(csres.meta.idx_region);
+                                        outMeta.draw_args_offset = kDrawArgsOffset;
+                                        outMeta.trash_offset = kTrashOffset;
+                                        outMeta.numthreads_x = static_cast<uint16_t>(msInfo.ntx);
+                                        outMeta.numthreads_y = static_cast<uint16_t>(msInfo.nty);
+                                        outMeta.numthreads_z = static_cast<uint16_t>(msInfo.ntz);
+                                        outMeta.index_size = static_cast<uint16_t>(compacted ? idxSize : 4);
+                                        outMeta.flags =
+                                            kVariantFlagAvailable | kVariantFlagIndexOnly | commonFlags;
+                                        if (compacted) {
+                                            outMeta.flags |= kVariantFlagCompacted;
+                                            if (idxSize == 2) outMeta.flags |= kVariantFlagIndexR16;
+                                        }
+                                        if (allowNanFree) {
+                                            outMeta.flags |= kVariantFlagNanFreeFast;
+                                        } else if (vsres.nan_sanitized) {
+                                            outMeta.flags |= kVariantFlagNanSanitized;
+                                        }
+                                        outMeta.cs_size = static_cast<uint32_t>(outBlob.size());
+                                        outMeta.vs_size = static_cast<uint32_t>(vsBlob.size());
+                                        outMeta.cs_crc32 = Crc32Ieee(outBlob.data(), outBlob.size());
+                                        outMeta.vs_crc32 = Crc32Ieee(vsBlob.data(), vsBlob.size());
+                                        return true;
+                                    } catch (const std::exception& e) {
+                                        errOut = std::string(compacted ? "compacted R16: " : "legacy CS: ") +
+                                                 e.what();
+                                        return false;
                                     }
-                                    fastMeta.cs_size = static_cast<uint32_t>(fast_cs.size());
-                                    fastMeta.vs_size = static_cast<uint32_t>(fast_vs.size());
-                                    fastMeta.cs_crc32 = Crc32Ieee(fast_cs.data(), fast_cs.size());
-                                    fastMeta.vs_crc32 = Crc32Ieee(fast_vs.data(), fast_vs.size());
+                                };
+                                VariantMeta compactMeta{};
+                                std::vector<uint8_t> compactCs;
+                                std::string compactErr;
+                                if (tryBuildFastCs(true, 2, compactMeta, compactCs, compactErr)) {
+                                    fastOk = true;
+                                    fast_cs = std::move(compactCs);
+                                    fast_vs = std::move(vsBlob);
+                                    fastMeta = compactMeta;
+                                } else {
+                                    VariantMeta legacyMeta{};
+                                    std::vector<uint8_t> legacyCs;
+                                    std::string legacyErr;
+                                    if (tryBuildFastCs(false, 4, legacyMeta, legacyCs, legacyErr)) {
+                                        fastOk = true;
+                                        fast_cs = std::move(legacyCs);
+                                        fast_vs = std::move(vsBlob);
+                                        fastMeta = legacyMeta;
+                                        fastLegacyNote = compactErr;
+                                    } else {
+                                        fastWhy = compactErr + "; " + legacyErr;
+                                    }
                                 }
                             }
                         }
@@ -1202,7 +1352,12 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
         res.fallback_vs = std::move(fb_vs);
         res.artifact_crc32 = meta.bundle_crc32;
         res.flags = (meta.fast.flags | meta.fallback.flags) | req.flags_hint;
-        res.reason = fastOk ? "fast+fallback" : ("fallback" + (fastWhy.empty() ? std::string() : ": " + fastWhy));
+        if (fastOk) {
+            res.reason = "fast+fallback";
+            if (!fastLegacyNote.empty()) res.reason += " (legacy fallback: " + fastLegacyNote + ")";
+        } else {
+            res.reason = "fallback" + (fastWhy.empty() ? std::string() : ": " + fastWhy);
+        }
         return res;
     } catch (const std::exception& e) {
         return failWith(kHrFail, std::string("exception: ") + e.what(), kVariantFlagRejected);

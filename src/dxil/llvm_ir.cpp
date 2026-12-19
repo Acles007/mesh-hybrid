@@ -26,7 +26,14 @@ namespace {
 constexpr long long EMU_SPACE = 999;
 constexpr long long SCRATCH_CAP = 256LL << 20;
 constexpr long long DRAW_ARGS = SCRATCH_CAP;
-constexpr long long TRASH = SCRATCH_CAP + 256;
+// Hito 5B (ABI 11): region de argumentos indirectos por grupo.
+constexpr long long DRAW_ARGS_REGION_BYTES = 64LL * 1024;
+constexpr long long INDIRECT_DRAW_ARG_STRIDE = 20;
+constexpr long long INDIRECT_COUNT_RESERVE_BYTES = 256;
+constexpr long long MAX_FAST_GROUPS =
+    (DRAW_ARGS_REGION_BYTES - INDIRECT_COUNT_RESERVE_BYTES) / INDIRECT_DRAW_ARG_STRIDE;  // 3264
+constexpr long long INDIRECT_COUNT_OFFSET = DRAW_ARGS + DRAW_ARGS_REGION_BYTES - 16;
+constexpr long long TRASH = SCRATCH_CAP + DRAW_ARGS_REGION_BYTES;
 
 const char* const kSystemGeneratedPsInputs[8] = {
     "SV_PrimitiveID", "SV_SampleIndex", "SV_IsFrontFace", "SV_Coverage",
@@ -1293,13 +1300,16 @@ bool CountsCanExceedPrims(const std::string& ms_ll_raw, long long bound_prims, l
 }
 
 MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigElem>* ps_inputs, bool index_only,
-                          long long max_prims_override, bool sanitize_nan) {
+                          long long max_prims_override, bool sanitize_nan, bool compacted, int index_size) {
     const std::string ms_ll = StripDebugInfo(ms_ll_raw);
     Module m(ms_ll);
     ShaderKind sk = ShaderKindOf(m);
     if (sk.kind != "ms") throw IrError("not a mesh shader (" + sk.kind + ")");
     if (sk.major < 6 || (sk.major == 6 && sk.minor < 5))
         throw IrError("mesh shaders below SM 6.5 not supported yet");
+    if (compacted && !index_only) throw IrError("compacted mode requires index_only");
+    if (compacted && index_size != 2 && index_size != 4)
+        throw IrError("compacted index_size must be 2 or 4");
     // SM 6.5 no admite createHandleFromBinding/annotateHandle (introducidos en
     // 6.6): se usa el createHandle legacy con el id de rango de dx.resources.
     const bool legacyHandles = (sk.major < 6) || (sk.major == 6 && sk.minor < 6);
@@ -1359,13 +1369,41 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     while (tdims.size() < 3) tdims.push_back(1);
     long long nthreads = tdims[0] * tdims[1] * tdims[2];
     if (nthreads <= 0) throw IrError("invalid numthreads");
-    long long idx_bytes = max_prims * 12;
+    long long idx_bytes = compacted ? (max_prims * 3 * static_cast<long long>(index_size)) : (max_prims * 12);
     long long vtx_bytes = max_verts * vertex_bytes;
-    long long max_groups = SCRATCH_CAP / (idx_bytes + vtx_bytes);
-    if (max_groups <= 0) throw IrError("scratch layout: max_groups <= 0");
-    long long idx_region = (max_groups * idx_bytes + 255) & ~255LL;
-    while (idx_region + max_groups * vtx_bytes > SCRATCH_CAP) --max_groups;
-    if (max_groups <= 0) throw IrError("scratch layout: max_groups <= 0");
+    long long max_groups = 0;
+    long long idx_region = 0;
+    if (compacted) {
+        if (vtx_bytes != 0) throw IrError("compacted mode requires vertex_bytes == 0");
+        // Cota por rango de indice de salida uint16 (no por BaseVertexLocation:
+        // el indice escrito ya es g_local*max_verts + v).
+        uint64_t groupLimit = static_cast<uint64_t>(MAX_FAST_GROUPS);
+        if (index_size == 2) {
+            if (max_verts <= 0 || max_verts > 65536)
+                throw IrError("compacted R16: max_verts out of uint16 index range");
+            const uint64_t lim16 = 65536ull / static_cast<uint64_t>(max_verts);
+            if (lim16 < groupLimit) groupLimit = lim16;
+        }
+        uint64_t groups = static_cast<uint64_t>(SCRATCH_CAP) / static_cast<uint64_t>(idx_bytes);
+        if (groups > groupLimit) groups = groupLimit;
+        if (groups == 0) throw IrError("scratch layout: max_groups <= 0");
+        max_groups = static_cast<long long>(groups);
+        idx_region = (max_groups * idx_bytes + 255) & ~255LL;
+        while (max_groups > 0 && idx_region > SCRATCH_CAP) {
+            --max_groups;
+            idx_region = (max_groups * idx_bytes + 255) & ~255LL;
+        }
+        if (max_groups <= 0) throw IrError("scratch layout: max_groups <= 0");
+        // El indice global g*max_verts+v se escribe como i32 (o i16 si R16).
+        if (static_cast<uint64_t>(max_groups) * static_cast<uint64_t>(max_verts) > 0x7FFFFFFFull)
+            throw IrError("compacted index product overflows i32");
+    } else {
+        max_groups = SCRATCH_CAP / (idx_bytes + vtx_bytes);
+        if (max_groups <= 0) throw IrError("scratch layout: max_groups <= 0");
+        idx_region = (max_groups * idx_bytes + 255) & ~255LL;
+        while (idx_region + max_groups * vtx_bytes > SCRATCH_CAP) --max_groups;
+        if (max_groups <= 0) throw IrError("scratch layout: max_groups <= 0");
+    }
 
     // Metadata: shader model, entry (sin firmas ni MS state), resources (+UAV, +CBV).
     auto sm_name = m.named_md("dx.shaderModel");
@@ -1373,9 +1411,16 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     auto sm_id = MdRef(*sm_name);
     if (!sm_id) throw IrError("dx.shaderModel reference invalido");
     m.set_md(*sm_id, "!{!\"cs\", i32 " + std::to_string(sk.major) + ", i32 " + std::to_string(sk.minor) + "}");
+    long long out_flags = flags | 0x10LL;
+    if (compacted) {
+        // Wave ops (WavePrefixCountBits/WaveActiveCountBits/WaveReadLaneFirst)
+        // y, para R16, UseNativeLowPrecision exigido por rawBufferStore.i16.
+        out_flags |= 0x80000LL;
+        if (index_size == 2) out_flags |= 0x20LL;
+    }
     std::vector<std::string> new_props;
     new_props.push_back("i32 0");
-    new_props.push_back("i64 " + std::to_string(flags | 0x10LL));
+    new_props.push_back("i64 " + std::to_string(out_flags));
     new_props.push_back("i32 4");
     new_props.push_back((*ms_state)[0]);
     for (const std::string& p : other_props) new_props.push_back(p);
@@ -1458,7 +1503,7 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     std::vector<std::string> body_slice(m.lines.begin() + static_cast<std::ptrdiff_t>(start + 1),
                                         m.lines.begin() + static_cast<std::ptrdiff_t>(end));
     static const std::regex re_counts(R"(@dx\.op\.setMeshOutputCounts\()");
-    bool tail_fill = CallPostDominates(body_slice, re_counts);
+    bool tail_fill = compacted ? false : CallPostDominates(body_slice, re_counts);
 
     // Declaraciones.
     long long nounwind = AttrGroup(m, "nounwind");
@@ -1476,7 +1521,23 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     EnsureDecl(m, "dx.op.groupId.i32", "declare i32 @dx.op.groupId.i32(i32, i32) #" + std::to_string(readnone));
     EnsureDecl(m, "dx.op.flattenedThreadIdInGroup.i32",
                "declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #" + std::to_string(readnone));
-    if (!tail_fill) {
+    if (compacted) {
+        EnsureDecl(m, "dx.op.waveAllOp", "declare i32 @dx.op.waveAllOp(i32, i1) #" + std::to_string(nounwind));
+        EnsureDecl(m, "dx.op.wavePrefixOp",
+                   "declare i32 @dx.op.wavePrefixOp(i32, i1) #" + std::to_string(nounwind));
+        EnsureDecl(m, "dx.op.waveReadLaneFirst.i32",
+                   "declare i32 @dx.op.waveReadLaneFirst.i32(i32, i32) #" + std::to_string(nounwind));
+        EnsureDecl(m, "dx.op.atomicBinOp.i32",
+                   "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) #" +
+                       std::to_string(nounwind));
+        if (index_size == 2) {
+            EnsureDecl(m, "dx.op.rawBufferStore.i16",
+                       "declare void @dx.op.rawBufferStore.i16(i32, %dx.types.Handle, i32, i32, i16, i16, i16, "
+                       "i16, i8, i32) #" +
+                           std::to_string(nounwind));
+        }
+    }
+    if (compacted || !tail_fill) {
         long long nodup = AttrGroup(m, "noduplicate nounwind");
         EnsureDecl(m, "dx.op.barrier", "declare void @dx.op.barrier(i32, i32) #" + std::to_string(nodup));
     }
@@ -1721,6 +1782,14 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     bool in_main = false;
     std::string cur_block = "%emu.cont";
     std::optional<std::string> split_block;
+    int compact_emit_seq = 0;
+    std::map<std::string, std::string> block_redirect;
+    std::set<size_t> protected_phi_lines;
+    auto redirect_block = [&](const std::string& oldLabel, const std::string& newLabel) {
+        for (auto& kv : block_redirect)
+            if (kv.second == oldLabel) kv.second = newLabel;
+        block_redirect[oldLabel] = newLabel;
+    };
     const std::string defineLine = define;
     for (const std::string& origLn : m.lines) {
         if (StartsWith(origLn, defineLine)) {
@@ -1771,6 +1840,48 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
             for (size_t i = 0; i < tdims.size() && i < 3; ++i) {
                 out.push_back(std::string("  %emu.t") + xyz[i] + " = mul i32 %emu.o" + xyz[i] + ", " +
                               std::to_string(tdims[i]));
+            }
+            if (compacted) {
+                // ABI 11 FAST compacted: argumentos DrawIndexed por grupo y
+                // contador de grupos del dispatch (lo usa ExecuteIndirect).
+                out.push_back("  %emu.aa0 = mul i32 %emu.g, " +
+                              std::to_string(INDIRECT_DRAW_ARG_STRIDE));
+                out.push_back("  %emu.aa1 = add i32 %emu.aa0, " + std::to_string(DRAW_ARGS));
+                out.push_back("  %emu.aa = select i1 %emu.ok, i32 %emu.aa1, i32 " + std::to_string(TRASH));
+                out.push_back("  %emu.at0 = icmp eq i32 %emu.tid, 0");
+                out.push_back("  br i1 %emu.at0, label %emu.aw, label %emu.ac");
+                out.push_back("emu.aw:");
+                out.push_back("  %emu.iv2 = mul i32 %emu.g, " + std::to_string(max_prims * 3));
+                // BaseVertexLocation = 0: SV_VertexID en D3D12 no incorpora
+                // BaseVertexLocation, asi que el indice ya codifica
+                // g_local*max_verts + v (como en la ruta legacy).
+                out.push_back(
+                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %emu.aa, "
+                    "i32 undef, i32 0, i32 1, i32 %emu.iv2, i32 0, i8 15, i32 4)");
+                out.push_back("  %emu.a16 = add i32 %emu.aa, 16");
+                out.push_back(
+                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %emu.a16, "
+                    "i32 undef, i32 0, i32 undef, i32 undef, i32 undef, i8 1, i32 4)");
+                out.push_back("  %emu.ig0 = icmp eq i32 %emu.g, 0");
+                out.push_back("  br i1 %emu.ig0, label %emu.cw, label %emu.cc");
+                out.push_back("emu.cw:");
+                out.push_back("  %emu.n0 = mul i32 %emu.dimx, %emu.dimy");
+                out.push_back("  %emu.n1 = mul i32 %emu.n0, %emu.dimz");
+                out.push_back("  %emu.n2 = icmp ult i32 %emu.n1, " + std::to_string(max_groups));
+                out.push_back("  %emu.n3 = select i1 %emu.n2, i32 %emu.n1, i32 " +
+                              std::to_string(max_groups));
+                out.push_back(
+                    "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " +
+                    std::to_string(INDIRECT_COUNT_OFFSET) +
+                    ", i32 undef, i32 %emu.n3, i32 undef, i32 undef, i32 undef, i8 1, i32 4)");
+                out.push_back("  br label %emu.cc");
+                out.push_back("emu.cc:");
+                out.push_back("  br label %emu.ac");
+                out.push_back("emu.ac:");
+                out.push_back("  call void @dx.op.barrier(i32 80, i32 3)");
+                out.push_back("  br label %emu.cont");
+                out.push_back("emu.cont:");
+                continue;
             }
             if (!tail_fill) {
                 auto pf = degenerate_fill("pf", std::nullopt);
@@ -1873,6 +1984,85 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
             std::string v0 = em[2].str();
             std::string v1 = em[3].str();
             std::string v2 = em[4].str();
+            if (compacted) {
+                (void)p;
+                // ABI 11 compaction: cada lane activo reserva un slot denso
+                // dentro del bloque fijo del grupo usando wave ops y un unico
+                // atomicAdd por wave sobre IndexCountPerInstance (%emu.aa).
+                std::string nlanes = tmp();
+                out.push_back("  " + nlanes + " = call i32 @dx.op.waveAllOp(i32 135, i1 true)");
+                std::string pref = tmp();
+                out.push_back("  " + pref + " = call i32 @dx.op.wavePrefixOp(i32 136, i1 true)");
+                std::string isLead = tmp();
+                out.push_back("  " + isLead + " = icmp eq i32 " + pref + ", 0");
+                const int eid = ++compact_emit_seq;
+                const std::string leadLbl = "emu.el" + std::to_string(eid);
+                const std::string afterLbl = "emu.ea" + std::to_string(eid);
+                out.push_back("  br i1 " + isLead + ", label %" + leadLbl + ", label %" + afterLbl);
+                out.push_back(leadLbl + ":");
+                std::string inc = tmp();
+                out.push_back("  " + inc + " = mul i32 " + nlanes + ", 3");
+                std::string oldRaw = tmp();
+                // Operandos canonicos AtomicBinOp(handle, atomicOp=0 Add,
+                // offset0=%emu.aa (byte offset del IndexCountPerInstance),
+                // offset1/2 undef, newValue).
+                out.push_back("  " + oldRaw +
+                              " = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %emu.uav, i32 0, "
+                              "i32 %emu.aa, i32 undef, i32 undef, i32 " +
+                              inc + ")");
+                out.push_back("  br label %" + afterLbl);
+                out.push_back(afterLbl + ":");
+                std::string old = tmp();
+                const std::string curBlkLabel = cur_block;
+                protected_phi_lines.insert(out.size());
+                out.push_back("  " + old + " = phi i32 [ " + oldRaw + ", %" + leadLbl + " ], [ 0, " +
+                              curBlkLabel + " ]");
+                std::string baseIdx = tmp();
+                out.push_back("  " + baseIdx + " = udiv i32 " + old + ", 3");
+                std::string basePrim = tmp();
+                out.push_back("  " + basePrim + " = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 " +
+                              baseIdx + ")");
+                std::string slot = tmp();
+                out.push_back("  " + slot + " = add i32 " + basePrim + ", " + pref);
+                std::string slotCond = tmp();
+                out.push_back("  " + slotCond + " = icmp ult i32 " + slot + ", " +
+                              std::to_string(max_prims));
+                std::string slotOk = tmp();
+                out.push_back("  " + slotOk + " = and i1 %emu.ok, " + slotCond);
+                const long long stride = 3LL * index_size;
+                std::string off = tmp();
+                out.push_back("  " + off + " = mul i32 " + slot + ", " + std::to_string(stride));
+                std::string a0 = tmp();
+                out.push_back("  " + a0 + " = add i32 %emu.ib, " + off);
+                std::string addr = tmp();
+                out.push_back("  " + addr + " = select i1 " + slotOk + ", i32 " + a0 + ", i32 " +
+                              std::to_string(TRASH));
+                // Indice global de vertice g_local*max_verts + v (%emu.gv ya
+                // se calculo en el prologo): el VS FAST deriva g=vid/max_verts
+                // y t=vid%max_verts; SV_VertexID no suma BaseVertexLocation.
+                std::vector<std::string> gvs;
+                for (const std::string& v : {v0, v1, v2}) {
+                    std::string g = tmp();
+                    out.push_back("  " + g + " = add i32 " + v + ", %emu.gv");
+                    gvs.push_back(g);
+                }
+                if (index_size == 2) {
+                    std::string t0 = tmp(), t1 = tmp(), t2 = tmp();
+                    out.push_back("  " + t0 + " = trunc i32 " + gvs[0] + " to i16");
+                    out.push_back("  " + t1 + " = trunc i32 " + gvs[1] + " to i16");
+                    out.push_back("  " + t2 + " = trunc i32 " + gvs[2] + " to i16");
+                    out.push_back("  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 " +
+                                  addr + ", i32 undef, i16 " + t0 + ", i16 " + t1 + ", i16 " + t2 +
+                                  ", i16 undef, i8 7, i32 2)");
+                } else {
+                    out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " +
+                                  addr + ", i32 undef, i32 " + gvs[0] + ", i32 " + gvs[1] + ", i32 " + gvs[2] +
+                                  ", i32 undef, i8 7, i32 4)");
+                }
+                redirect_block(cur_block, "%" + afterLbl);
+                cur_block = "%" + afterLbl;
+                continue;
+            }
             std::string t = tmp();
             out.push_back("  " + t + " = mul i32 " + p + ", 12");
             std::string a = addr_expr(out, "%emu.ib", 0, {t});
@@ -1902,6 +2092,35 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 ln = std::regex_replace(ln, phi_re, "$1" + cont + " ]");
         }
     }
+    // Hito 5B: los emits compactados parten el bloque original en el punto de
+    // insercion; las phis aguas abajo que venian del bloque original pasan a
+    // venir de su ultima continuacion (las phis generadas tienen su arista
+    // correcta y se protegen del reemplazo).
+    if (!block_redirect.empty()) {
+        auto replacePhiIncoming = [](std::string& line, const std::string& oldL, const std::string& newL) {
+            size_t pos = 0;
+            while ((pos = line.find(oldL, pos)) != std::string::npos) {
+                size_t j = pos + oldL.size();
+                while (j < line.size() && (line[j] == ' ' || line[j] == '\t')) ++j;
+                const bool afterOk = (j < line.size() && line[j] == ']');
+                size_t k = pos;
+                while (k > 0 && (line[k - 1] == ' ' || line[k - 1] == '\t')) --k;
+                const bool beforeOk = (k > 0 && line[k - 1] == ',');
+                if (afterOk && beforeOk) {
+                    line.replace(pos, oldL.size(), newL);
+                    pos += newL.size();
+                } else {
+                    pos += oldL.size();
+                }
+            }
+        };
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (protected_phi_lines.count(i)) continue;
+            if (out[i].find(" = phi ") == std::string::npos) continue;
+            for (const auto& [oldL, newL] : block_redirect)
+                replacePhiIncoming(out[i], oldL, newL);
+        }
+    }
     m.lines = DropUnusedDecls(out);
     MsConvertResult outRes;
     outRes.ll = m.text();
@@ -1912,6 +2131,8 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     outRes.meta.idx_region = idx_region;
     outRes.meta.layout = std::move(layout);
     outRes.meta.tail_fill = tail_fill;
+    outRes.meta.compacted = compacted;
+    outRes.meta.index_size = compacted ? index_size : 4;
     outRes.outputs = std::move(outputs);
     outRes.nan_sanitized = nan_sanitized;
     return outRes;

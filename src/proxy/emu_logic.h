@@ -83,6 +83,14 @@ enum class FastReject : uint32_t {
     kParsedMetaMismatch,
     kVariantSizeMismatch,
     kFlagsFallbackRequired,
+    // Hito 5B (ABI 11): layout FAST compacted / indices R16.
+    kFastIndexSizeInvalid,
+    kFastIndexR16Mismatch,
+    kFastCompactedInvalid,
+    kFastLayoutMismatch,
+    kMetaOffsetsMismatch,
+    kFallbackIndexSizeInvalid,
+    kFallbackFlagsInvalid,
 };
 
 const char* FastRejectName(FastReject r) noexcept;
@@ -156,6 +164,13 @@ struct FastCheckInput {
     uint32_t fastVsSize = 0;
     uint32_t actualCsSize = 0;
     uint32_t actualVsSize = 0;
+    // Hito 5B (ABI 11): VariantMeta.fast.index_size (tamano del indice de SALIDA
+    // en scratch: 2=R16, 4=R32), flags INDEX_R16/COMPACTED y offsets de meta.
+    uint16_t fastIndexSize = 4;
+    bool fastIndexR16 = false;
+    bool fastCompacted = false;
+    uint32_t fastDrawArgsOffset = 256u << 20;
+    uint32_t fastTrashOffset = (256u << 20) + (64u * 1024u);
 };
 
 FastReject ValidateFastVariant(const FastCheckInput& in) noexcept;
@@ -202,6 +217,12 @@ struct FallbackCheckInput {
     uint16_t entryNumThreadsZ = 0;
     uint16_t entryOutputTopology = 0;
     uint32_t scratchCap = 0;
+    // Hito 5B (ABI 11): el FALLBACK siempre es R32 sin compactar.
+    uint16_t fallbackIndexSize = 4;
+    bool fallbackIndexR16 = false;
+    bool fallbackCompacted = false;
+    uint32_t fallbackDrawArgsOffset = 256u << 20;
+    uint32_t fallbackTrashOffset = (256u << 20) + (64u * 1024u);
 };
 
 FastReject ValidateFallbackVariant(const FallbackCheckInput& in) noexcept;

@@ -51,7 +51,7 @@ function Invoke-SampleProcess {
     $psi.WorkingDirectory = $WorkingDir
     $psi.UseShellExecute = $false
     $psi.EnvironmentVariables['MESH_HYBRID_LOG_DIR'] = $LogDir
-    foreach ($k in @('MESH_HYBRID_CACHE_DIR', 'MESH_HYBRID_REGISTRY', 'MESH_HYBRID_NO_CRASH_HANDLER', 'MESH_HYBRID_CAPTURE')) {
+    foreach ($k in @('MESH_HYBRID_CACHE_DIR', 'MESH_HYBRID_REGISTRY', 'MESH_HYBRID_NO_CRASH_HANDLER', 'MESH_HYBRID_CAPTURE', 'MESH_HYBRID_PSO_CACHE')) {
         if ($psi.EnvironmentVariables.ContainsKey($k)) { $psi.EnvironmentVariables.Remove($k) }
     }
     if ($CacheDir) { $psi.EnvironmentVariables['MESH_HYBRID_CACHE_DIR'] = $CacheDir }
@@ -302,6 +302,21 @@ try {
         }
     }
 
+    # Hito 5B (M-1): Agility 1.618.3 junto a mesh_warmer.exe para
+    # --sdk-version 618 --sdk-path .\D3D12\ (mismo runtime que sample/proxy).
+    if (-not $sampleCoreDll -or -not (Test-Path $sampleCoreDll)) {
+        $sampleCoreDll = Find-D3D12CoreDll -PackagesDir $packagesDir
+    }
+    if (-not $sampleCoreDll -or -not (Test-Path $sampleCoreDll)) {
+        throw "no hay D3D12Core.dll de Agility 1.618.3 para mesh_warmer"
+    }
+    $warmerAgilityDir = Join-Path (Split-Path -Parent $warmer) 'D3D12'
+    New-Item -ItemType Directory -Force -Path $warmerAgilityDir | Out-Null
+    $warmerAgilityCore = Join-Path $warmerAgilityDir 'D3D12Core.dll'
+    Copy-Item $sampleCoreDll $warmerAgilityCore -Force
+    if (-not (Test-Path $warmerAgilityCore)) { throw "no se copio D3D12Core.dll a $warmerAgilityCore" }
+    Write-Host ("  Agility D3D12Core junto a mesh_warmer: {0}" -f $warmerAgilityCore)
+
     $msHlsl = Join-Path $copyMr 'MeshletMS.hlsl'
     $psHlsl = Join-Path $copyMr 'MeshletPS.hlsl'
     $dxcExe = Join-Path $dxcBin 'dxc.exe'
@@ -357,6 +372,11 @@ try {
     # antiguos (root_sig_hash/layout pueden cambiar con las fuentes del sample).
     $cacheRootAbs = Join-Path $RepoRoot $cacheRootRel
     if (Test-Path $cacheRootAbs) { Remove-Item $cacheRootAbs -Recurse -Force }
+    $psoCacheRepo = Join-Path $RepoRoot 'cache\pso_cache.bin'
+    if (Test-Path $psoCacheRepo) {
+        Remove-Item $psoCacheRepo -Force
+        Write-Host "  cache\pso_cache.bin previo eliminado"
+    }
 
     Write-Host "  mesh_warmer --prepare..."
     Invoke-Native -FilePath $warmer -Arguments @('--prepare', '--log-dir', $warmSample, '--registry', $registry,
@@ -374,14 +394,23 @@ try {
         '--rs-dir', $rsDir,
         '--shaders-dir', $shadersDir,
         '--report', $report,
-        '--exe-name', 'D3D12MeshletRender.exe'
+        '--exe-name', 'D3D12MeshletRender.exe',
+        '--pso-cache', 'cache\pso_cache.bin',
+        '--sdk-version', '618',
+        '--sdk-path', '.\D3D12\'
     )
     if ($Threads -gt 0) { $warmArgs += @('--threads', [string]$Threads) }
     if ($DryRun) { $warmArgs += '--dry-run' }
     if ($KeepStage) { $warmArgs += '--keep-stage' }
 
     Write-Host "  mesh_warmer --exe-name D3D12MeshletRender.exe..."
-    Invoke-Native -FilePath $warmer -Arguments $warmArgs
+    $oldPsoCacheEnv = $env:MESH_HYBRID_PSO_CACHE
+    try {
+        Remove-Item Env:MESH_HYBRID_PSO_CACHE -ErrorAction SilentlyContinue
+        Invoke-Native -FilePath $warmer -Arguments $warmArgs
+    } finally {
+        if ($null -ne $oldPsoCacheEnv) { $env:MESH_HYBRID_PSO_CACHE = $oldPsoCacheEnv }
+    }
 
     if (-not (Test-Path $report)) { throw "no existe el reporte $report" }
     $rep = Get-Content -Raw -Path $report | ConvertFrom-Json
@@ -391,6 +420,35 @@ try {
     } else {
         if ([int]$rep.psos_compiled -lt 1) { throw "psos_compiled=$($rep.psos_compiled) < 1" }
         if ([int]$rep.psos_failed -ne 0) { throw "psos_failed=$($rep.psos_failed)" }
+    }
+    $psoCacheRepo = Join-Path $RepoRoot 'cache\pso_cache.bin'
+    $psoCacheInfo = $null
+    if (-not $DryRun) {
+        $repNames = @($rep.PSObject.Properties.Name)
+        if (-not ($repNames -contains 'pso_cache_written')) {
+            throw 'warmer_report.json sin pso_cache_written (mesh_warmer sin soporte CachedPSO)'
+        }
+        if (-not [bool]$rep.pso_cache_written) {
+            throw ("mesh_warmer no escribio cache/pso_cache.bin (pso_cache_written={0}, error={1})" -f $rep.pso_cache_written, $rep.pso_cache_error)
+        }
+        if (-not ($repNames -contains 'pso_cache_entries')) {
+            throw 'warmer_report.json sin pso_cache_entries'
+        }
+        if ([int]$rep.pso_cache_entries -lt 1) {
+            throw ("pso_cache_entries={0} < 1" -f $rep.pso_cache_entries)
+        }
+        if (-not (Test-Path $psoCacheRepo)) { throw "no se genero $psoCacheRepo" }
+        $psoCacheItem = Get-Item $psoCacheRepo
+        $psoCacheInfo = [ordered]@{
+            path = $psoCacheRepo
+            entries = [int]$rep.pso_cache_entries
+            bytes = $psoCacheItem.Length
+            last_write_utc = $psoCacheItem.LastWriteTimeUtc
+            sha256 = (Get-Sha256Hex $psoCacheRepo)
+        }
+        Write-Host ("OK: pso_cache.bin entries={0} bytes={1} sha256={2}" -f $psoCacheInfo.entries, $psoCacheInfo.bytes, $psoCacheInfo.sha256)
+    } else {
+        Write-Host 'dry-run: pso_cache.bin no requerido'
     }
     Write-Host ("OK: psos_total={0} compiled={1} failed={2} bundles_valid={3} commit={4} adapter={5}" -f `
         $rep.psos_total, $rep.psos_compiled, $rep.psos_failed, $rep.bundles_valid, $rep.commit_status, $rep.adapter)
@@ -469,6 +527,56 @@ try {
     if (-not $expectFastVariant) { throw 'el registro NanFree regenerado no tiene entradas STATIC_FAST_PATH' }
     if (-not (Test-Path $registry)) { throw "no se regenero $registry (NanFree)" }
 
+    # Hito 5B (M-2): el bundle NanFree final tiene otro bundle_crc32 que el
+    # sanitizado inicial; regenerar cache/pso_cache.bin con mesh_warmer sobre el
+    # bundle+registro NanFree definitivos antes de copiarlo a sample_run.
+    Write-Host "  mesh_warmer --exe-name D3D12MeshletRender.exe (NanFree final, pso_cache)..."
+    $psoCacheInfoPreNanFree = $psoCacheInfo
+    if (Test-Path $psoCacheRepo) { Remove-Item $psoCacheRepo -Force }
+    $oldPsoCacheEnvFinal = $env:MESH_HYBRID_PSO_CACHE
+    try {
+        Remove-Item Env:MESH_HYBRID_PSO_CACHE -ErrorAction SilentlyContinue
+        Invoke-Native -FilePath $warmer -Arguments $warmArgs
+    } finally {
+        if ($null -ne $oldPsoCacheEnvFinal) { $env:MESH_HYBRID_PSO_CACHE = $oldPsoCacheEnvFinal }
+    }
+    if (-not (Test-Path $report)) { throw "no existe el reporte $report tras regenerar pso_cache NanFree" }
+    $repFinal = Get-Content -Raw -Path $report | ConvertFrom-Json
+    if ($DryRun) {
+        if ([int]$repFinal.psos_total -lt 1) { throw "dry-run: psos_total=$($repFinal.psos_total) < 1 (final)" }
+        if ([int]$repFinal.psos_failed -ne 0) { throw "dry-run: psos_failed=$($repFinal.psos_failed) (final)" }
+    } else {
+        if ([int]$repFinal.psos_compiled -lt 1) { throw "psos_compiled=$($repFinal.psos_compiled) < 1 (final)" }
+        if ([int]$repFinal.psos_failed -ne 0) { throw "psos_failed=$($repFinal.psos_failed) (final)" }
+        if ([int]$repFinal.bundles_valid -lt 1) { throw "bundles_valid=$($repFinal.bundles_valid) < 1 (final)" }
+        $repFinalNames = @($repFinal.PSObject.Properties.Name)
+        if (-not ($repFinalNames -contains 'pso_cache_written')) { throw 'warmer_report.json final sin pso_cache_written' }
+        if (-not [bool]$repFinal.pso_cache_written) {
+            throw ("mesh_warmer final no escribio cache/pso_cache.bin (pso_cache_written={0}, error={1})" -f $repFinal.pso_cache_written, $repFinal.pso_cache_error)
+        }
+        if (-not ($repFinalNames -contains 'pso_cache_entries')) { throw 'warmer_report.json final sin pso_cache_entries' }
+        if ([int]$repFinal.pso_cache_entries -lt 1) { throw ("pso_cache_entries final={0} < 1" -f $repFinal.pso_cache_entries) }
+        if (-not (Test-Path $psoCacheRepo)) { throw "no se genero $psoCacheRepo tras regenerar NanFree" }
+        $psoCacheItemFinal = Get-Item $psoCacheRepo
+        $psoCacheInfoFinal = [ordered]@{
+            path = $psoCacheRepo
+            entries = [int]$repFinal.pso_cache_entries
+            bytes = $psoCacheItemFinal.Length
+            last_write_utc = $psoCacheItemFinal.LastWriteTimeUtc
+            sha256 = (Get-Sha256Hex $psoCacheRepo)
+        }
+        if ($null -ne $psoCacheInfoPreNanFree) {
+            $sameBytes = ($psoCacheInfoFinal.bytes -eq $psoCacheInfoPreNanFree.bytes)
+            $sameHash = ($psoCacheInfoFinal.sha256 -eq $psoCacheInfoPreNanFree.sha256)
+            $notNewer = ($psoCacheInfoFinal.last_write_utc -le $psoCacheInfoPreNanFree.last_write_utc)
+            if ($sameHash -and $sameBytes -and $notNewer) {
+                throw "cache/pso_cache.bin no se actualizo tras regenerar el bundle/registro NanFree"
+            }
+        }
+        $psoCacheInfo = $psoCacheInfoFinal
+        Write-Host ("OK: pso_cache.bin NanFree entries={0} bytes={1} sha256={2}" -f $psoCacheInfo.entries, $psoCacheInfo.bytes, $psoCacheInfo.sha256)
+    }
+
     Write-Host "[6/6] Ejecutando sample real con proxy en build/warm_sample/sample_run ..."
     $sampleRun = Join-Path $warmSample 'sample_run'
     if (Test-Path $sampleRun) { Remove-Item $sampleRun -Recurse -Force }
@@ -491,6 +599,11 @@ try {
     Copy-Item (Join-Path $dxcBin 'dxil.dll') (Join-Path $sampleRun 'dxil.dll') -Force
     Copy-Item $registry (Join-Path $sampleRunLogs 'mesh_registry.bin') -Force
     Copy-Item $cacheRootAbs (Join-Path $sampleRunCache 'translated') -Recurse -Force
+    if (-not $DryRun -and $psoCacheInfo) {
+        $sampleRunPsoCache = Join-Path $sampleRunCache 'pso_cache.bin'
+        Copy-Item $psoCacheRepo $sampleRunPsoCache -Force
+        if (-not (Test-Path $sampleRunPsoCache)) { throw "no se copio pso_cache.bin a $sampleRunPsoCache" }
+    }
 
     $sampleProc = Invoke-SampleProcess -RunExe $runExe -WorkingDir $sampleRunCwd -LogDir $sampleRunLogs `
         -TimeoutSec $SampleTimeoutSec
@@ -513,6 +626,10 @@ try {
     $convertFromCacheNanFree = 0
     $variantFastCount = 0
     $variantFallbackCount = 0
+    $psoCacheLoadedCount = 0
+    $psoCacheHitCount = 0
+    $psoCacheRejectedCount = 0
+    $psoCacheIgnoredCount = 0
     if (Test-Path $captureFile) {
         foreach ($ln in @(Get-Content -Path $captureFile)) {
             if (-not $ln -or $ln.Trim().Length -eq 0) { continue }
@@ -539,6 +656,12 @@ try {
                     }
                     if ($ev.msg -match 'DispatchMesh emulado variant=FAST') { ++$variantFastCount }
                     elseif ($ev.msg -match 'DispatchMesh emulado variant=FALLBACK') { ++$variantFallbackCount }
+                    if ($ev.msg -match 'emu: pso_cache') {
+                        if ($ev.msg -match 'emu: pso_cache cargado') { ++$psoCacheLoadedCount }
+                        if ($ev.msg -match 'emu: pso_cache hit') { ++$psoCacheHitCount }
+                        if ($ev.msg -match 'emu: pso_cache rechazado') { ++$psoCacheRejectedCount }
+                        if ($ev.msg -match 'emu: pso_cache ignorado') { ++$psoCacheIgnoredCount }
+                    }
                 }
             }
         }
@@ -552,6 +675,8 @@ try {
         $runExe, $samplePid, $sampleExit, $closedByScript, $killedByScript)
     Write-Host ("[6/6] capture: PROXY_ATTACH={0} SESSION_START={1} PSO={2} DISPATCH_MESH={3} emulated={4} skipped={5} log_warn_err={6} parse_errors={7}" -f `
         $attachCount, $sessionCount, $psoCount, $dispatchCount, $emulatedDispatches, $skippedDispatches, $logErrorCount, $parseErrors)
+    Write-Host ("[6/6] pso_cache: cargado={0} hit={1} rechazado={2} ignorado={3}" -f `
+        $psoCacheLoadedCount, $psoCacheHitCount, $psoCacheRejectedCount, $psoCacheIgnoredCount)
 
     if ($crashJsons.Count -gt 0 -or $crashDmps.Count -gt 0) {
         Write-Host "ERROR: crash detectado durante el sample:"
@@ -611,6 +736,33 @@ try {
     if ($expectFastVariant) {
         if ($variantFastCount -lt 1) { throw "sample final no registro DispatchMesh emulado variant=FAST" }
         if ($variantFallbackCount -ne 0) { throw "sample final registro DispatchMesh emulado variant=FALLBACK inesperado" }
+    }
+    if (-not $DryRun) {
+        if ($psoCacheLoadedCount -lt 1) {
+            throw "sample final: capture.jsonl sin 'emu: pso_cache cargado' (CachedPSO no cargado)"
+        }
+        if ($psoCacheHitCount -lt 1) {
+            throw "sample final: capture.jsonl sin 'emu: pso_cache hit' (CachedPSO no reutilizado)"
+        }
+        if ($psoCacheRejectedCount -ne 0) {
+            throw ("sample final: capture.jsonl con {0} 'emu: pso_cache rechazado'" -f $psoCacheRejectedCount)
+        }
+        if ($psoCacheIgnoredCount -ne 0) {
+            throw ("sample final: capture.jsonl con {0} 'emu: pso_cache ignorado'" -f $psoCacheIgnoredCount)
+        }
+    }
+    if ($convertFromCacheNanFree -eq $convertCount -and $convertCount -ge 1 -and $failJsons.Count -eq 0) {
+        Write-Host ("[6/6] soft-check OK: sample final from_cache=1 nan_free=1 (eventos={0}) y failed/ vacio" -f $convertCount)
+    } else {
+        Write-Warning ("soft-check: sample final from_cache=1 nan_free=1 eventos={0}/{1}, failed={2}" -f $convertFromCacheNanFree, $convertCount, $failJsons.Count)
+    }
+    if ($psoCacheInfo) {
+        $sampleRunPsoCacheCheck = Join-Path $sampleRunCache 'pso_cache.bin'
+        if (Test-Path $sampleRunPsoCacheCheck) {
+            Write-Host ("[6/6] soft-check OK: pso_cache.bin presente en {0}" -f $sampleRunPsoCacheCheck)
+        } else {
+            Write-Warning ("soft-check: falta pso_cache.bin en {0}" -f $sampleRunCache)
+        }
     }
     Write-Host ("[6/6] SAMPLE OK: exe={0} pid={1} exit={2} pso={3} dispatch_mesh={4}" -f `
         $runExe, $samplePid, $sampleExit, $psoCount, $dispatchCount)

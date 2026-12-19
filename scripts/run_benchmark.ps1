@@ -12,13 +12,19 @@ direct DispatchMesh x N in one command list, D3D12 timestamp queries):
 Everything is built/copied under build/bench/ (gitignored); refs/ is never modified.
 The script writes build/bench/results.json + readable logs and prints a summary table.
 
-Parameters: -Frames 1000, -Repeats 5, -Warmup 200, -SkipBuild
+Parameters: -Mode Standard|ColdStart|Large, -Frames 1000, -Repeats 5, -Warmup 200, -SkipBuild
+  -Mode Standard  : benchmark actual 9x9 (default).
+  -Mode Large     : escena 27x30 (810 grupos, ~10x vs 9x9), misma metodologia directa.
+  -Mode ColdStart : PSO creation + primer frame en proceso fresco (MeshEmu vs mesh-hybrid
+                    FAST con/sin cache/pso_cache.bin generado por mesh_warmer.exe).
 (harness itself defaults to warmup 20; the script passes 200 warmup dispatches and 5
 interleaved repetitions to reduce timer noise on the iGPU; both stay within the 4096-slot
 upload ring: 200 + 1000 dispatches.)
 #>
 [CmdletBinding()]
 param(
+    [ValidateSet('Standard', 'ColdStart', 'Large')]
+    [string]$Mode = 'Standard',
     [int]$Frames = 1000,
     [int]$Repeats = 5,
     [int]$Warmup = 200,
@@ -40,6 +46,13 @@ $ScriptBenchHarness = Join-Path $RepoRoot 'scripts\bench_harness.cpp'
 $ScriptMakeRegistry = Join-Path $RepoRoot 'scripts\bench_make_registry.py'
 $ScriptReference = Join-Path $RepoRoot 'scripts\bench_reference.py'
 $ResultsPath = Join-Path $BenchRoot 'results.json'
+
+$gridX = 9
+$gridY = 9
+if ($Mode -eq 'Large') { $gridX = 27; $gridY = 30 }
+$sceneDesc = $(if ($Mode -eq 'Large') { '27x30 mesh groups (810; ~10x vs 9x9) / 256x256 RGBA8' } else { '9x9 mesh groups / 256x256 RGBA8' })
+$workloadSummary = $(if ($Mode -eq 'Large') { '27x30 groups (810; ~10x vs 9x9) / 256x256 RGBA8' } else { '9x9 groups / 256x256 RGBA8' })
+$cpuRefName = $(if ($Mode -eq 'Large') { 'cpu_reference_large.rgba' } else { 'cpu_reference.rgba' })
 
 $script:CommandHistory = New-Object System.Collections.ArrayList
 
@@ -285,10 +298,13 @@ function Get-CaptureSummary {
         pso_failed_events = 0
         proxy_attach_events = 0
         session_start_events = 0
+        session_registry_path = $null
         registry_loaded = $false
         registry_missing = $false
         variant_fast_count = 0
         variant_fallback_count = 0
+        fast_abi11_evidence = $false
+        fast_lines = @()
         variant_group_ids = @()
         convert_events = @()
         mesh_pso_events = @()
@@ -298,6 +314,7 @@ function Get-CaptureSummary {
     if (-not $res.exists) { return $res }
     $lines = Get-Content -Path $Path -ErrorAction Stop
     $groupIds = New-Object System.Collections.Generic.List[string]
+    $fastLines = New-Object System.Collections.Generic.List[string]
     $converts = New-Object System.Collections.Generic.List[string]
     $psoLines = New-Object System.Collections.Generic.List[string]
     $regLines = New-Object System.Collections.Generic.List[string]
@@ -314,7 +331,18 @@ function Get-CaptureSummary {
             if ($ev.level -eq 'error') { $res.error_events++; if ($warns.Count -lt 10) { $warns.Add([string]$ev.msg) } }
             $msg = [string]$ev.msg
             if ($msg -match 'variant=(FAST|FALLBACK)') {
-                if ($Matches[1] -eq 'FAST') { $res.variant_fast_count++ } else { $res.variant_fallback_count++ }
+                if ($Matches[1] -eq 'FAST') {
+                    $res.variant_fast_count++
+                    $fastLines.Add($msg)
+                    if ($msg -match 'DispatchMesh emulado variant=FAST' -and
+                        $msg -match '\bcompacted=1\b' -and
+                        $msg -match '\bindex_r16=1\b' -and
+                        $msg -match '\bidx_size=2\b') {
+                        $res.fast_abi11_evidence = $true
+                    }
+                } else {
+                    $res.variant_fallback_count++
+                }
                 if ($msg -match 'mesh_group_id=(\d+)') { $groupIds.Add($Matches[1]) }
             }
             if ($msg -match 'ConvertMeshShader') { $converts.Add($msg) }
@@ -334,9 +362,13 @@ function Get-CaptureSummary {
             $res.proxy_attach_events++
         } elseif ($t -eq 'session_start') {
             $res.session_start_events++
+            if ($ev.PSObject.Properties.Name -contains 'registry_path' -and $ev.registry_path) {
+                $res.session_registry_path = [string]$ev.registry_path
+            }
         }
     }
     $res.variant_group_ids = @($groupIds | Select-Object -Unique)
+    $res.fast_lines = @($fastLines)
     $res.convert_events = @($converts)
     $res.mesh_pso_events = @($psoLines)
     $res.registry_events = @($regLines)
@@ -399,6 +431,68 @@ function Get-Stats {
         min = [Math]::Round([double]$m.Minimum, 6)
         max = [Math]::Round([double]$m.Maximum, 6)
     }
+}
+
+function Assert-RegistryFastAbi11 {
+    param($RegJson, [string]$What = 'registry')
+    if ($null -eq $RegJson) { return }
+    $names = @($RegJson.PSObject.Properties.Name)
+    if ($names -contains 'fast_index_r16') {
+        Assert-True ([bool]$RegJson.fast_index_r16) ("mesh-hybrid fast ({0}): fast_index_r16 no es true ({1})" -f $What, $RegJson.fast_index_r16)
+    }
+    if ($names -contains 'fast_compacted') {
+        Assert-True ([bool]$RegJson.fast_compacted) ("mesh-hybrid fast ({0}): fast_compacted no es true ({1})" -f $What, $RegJson.fast_compacted)
+    }
+}
+
+function Get-PsoCacheLogInfo {
+    param([string]$Path)
+    $res = [ordered]@{
+        path = $Path
+        exists = (Test-Path $Path)
+        seen = $false
+        loaded = $false
+        hit_count = 0
+        rejected_count = 0
+        ignored_count = 0
+        lines = @()
+        loaded_lines = @()
+        hit_lines = @()
+        rejected_lines = @()
+        ignored_lines = @()
+        error_lines = @()
+    }
+    if (-not $res.exists) { return $res }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $loadedLines = New-Object System.Collections.Generic.List[string]
+    $hitLines = New-Object System.Collections.Generic.List[string]
+    $rejectedLines = New-Object System.Collections.Generic.List[string]
+    $ignoredLines = New-Object System.Collections.Generic.List[string]
+    $errs = New-Object System.Collections.Generic.List[string]
+    foreach ($ln in @(Get-Content -Path $Path -ErrorAction SilentlyContinue)) {
+        if (-not $ln -or $ln.Trim().Length -eq 0) { continue }
+        $ev = $null
+        try { $ev = $ln | ConvertFrom-Json } catch { continue }
+        if ($ev.type -ne 'log') { continue }
+        $msg = [string]$ev.msg
+        if ($msg -match '(?i)pso[_-]?cache') {
+            $res.seen = $true
+            $lines.Add($msg)
+            if ($msg -match 'emu: pso_cache cargado') { $res.loaded = $true; $loadedLines.Add($msg) }
+            if ($msg -match 'emu: pso_cache hit') { $res.hit_count++; $hitLines.Add($msg) }
+            if ($msg -match 'emu: pso_cache rechazado') { $res.rejected_count++; $rejectedLines.Add($msg) }
+            if ($msg -match 'emu: pso_cache ignorado') { $res.ignored_count++; $ignoredLines.Add($msg) }
+            $bad = ([string]$ev.level -eq 'error') -or ($msg -match '(?i)error|fail|fallo|inval|rechaz|corrupt|no encontrado|missing')
+            if ($bad) { $errs.Add($msg) }
+        }
+    }
+    $res.lines = @($lines)
+    $res.loaded_lines = @($loadedLines)
+    $res.hit_lines = @($hitLines)
+    $res.rejected_lines = @($rejectedLines)
+    $res.ignored_lines = @($ignoredLines)
+    $res.error_lines = @($errs)
+    return $res
 }
 
 # ---------------------------------------------------------------------------
@@ -496,7 +590,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $capsDir 'D3D12') | Out-Nul
 Copy-Item $HarnessExe $capsDir -Force
 Copy-Item $agilityCore (Join-Path $capsDir 'D3D12\D3D12Core.dll') -Force
 $sysD3d = Join-Path $env:WINDIR 'System32\d3d12.dll'
-$capsEnv = @{ HARNESS_MS_GAME = '1'; HARNESS_WARMUP = [string]$Warmup }
+$capsEnv = @{ HARNESS_MS_GAME = '1'; HARNESS_WARMUP = [string]$Warmup; HARNESS_GRID_X = [string]$gridX; HARNESS_GRID_Y = [string]$gridY }
 $gpuCapsRun = Invoke-HarnessRun -RunDir $capsDir -DllPath $sysD3d -Adapter 'gpu' -Mode 'caps' -FrameCount 0 -OutFile (Join-Path $capsDir 'dummy.rgba') -EnvVars $capsEnv -StdoutLog (Join-Path $LogsDir 'caps_gpu.log') -Name 'caps gpu real'
 $warpCapsRun = Invoke-HarnessRun -RunDir $capsDir -DllPath $sysD3d -Adapter 'warp' -Mode 'caps' -FrameCount 0 -OutFile (Join-Path $capsDir 'dummy.rgba') -EnvVars $capsEnv -StdoutLog (Join-Path $LogsDir 'caps_warp.log') -Name 'caps warp real'
 $gpuCaps = $gpuCapsRun.Json
@@ -512,8 +606,8 @@ Copy-Item $HarnessExe $refDirRun -Force
 Copy-Item (Join-Path $ShadersDir 'ms_game.dxil') $refDirRun -Force
 Copy-Item (Join-Path $ShadersDir 'ms_simple.dxil') $refDirRun -Force
 Copy-Item (Join-Path $ShadersDir 'ps_simple.dxil') $refDirRun -Force
-$cpuRefRgba = Join-Path $RefDir 'cpu_reference.rgba'
-$cpuRefRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --out "{1}"' -f $ScriptReference, $cpuRefRgba) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'cpu_reference.log') -Name 'cpu reference'
+$cpuRefRgba = Join-Path $RefDir $cpuRefName
+$cpuRefRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --out "{1}" --grid-x {2} --grid-y {3}' -f $ScriptReference, $cpuRefRgba, $gridX, $gridY) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'cpu_reference.log') -Name 'cpu reference' -TimeoutMs 600000
 $cpuRefJson = Get-JsonFromLine -Text $cpuRefRes.StdOut -What 'cpu reference'
 
 # WARP reference: only possible when WARP actually exposes native mesh shaders.
@@ -530,7 +624,7 @@ $warpRef = [ordered]@{
 if ($warpAvailable) {
     Write-Host "      WARP soporta mesh shaders; renderizando referencia WARP (frames=1) ..."
     $warpOut = Join-Path $RefDir 'warp_reference.rgba'
-    $warpCapsEnv = @{ HARNESS_MS_GAME = '1'; HARNESS_WARMUP = [string]$Warmup }
+    $warpCapsEnv = @{ HARNESS_MS_GAME = '1'; HARNESS_WARMUP = [string]$Warmup; HARNESS_GRID_X = [string]$gridX; HARNESS_GRID_Y = [string]$gridY }
     $warpRun = Invoke-HarnessRun -RunDir $refDirRun -DllPath $sysD3d -Adapter 'warp' -Mode 'direct' -FrameCount 1 -OutFile $warpOut -EnvVars $warpCapsEnv -StdoutLog (Join-Path $LogsDir 'warp_reference.log') -Name 'warp reference direct' -TimeoutMs 600000
     $warpRef.rgba = $warpOut
     $warpRef.pixel_hash = [string]$warpRun.Json.pixel_hash
@@ -553,15 +647,11 @@ if ($warpAvailable) {
     $refCovered = [int]$cpuRefJson.covered_pixels
 }
 
-# ---------------------------------------------------------------------------
-# 3) Prepare the 4 configurations (warmup/conversion/bundle/registry)
-# ---------------------------------------------------------------------------
-Write-Host "[5/7] Preparando configuraciones (conversion/bundle/registro) ..."
-$configOrder = @('meshemu_vs', 'meshemu_fallback', 'mh_fallback', 'mh_fast')
-$configStates = @{}
 $baseEnv = @{
     HARNESS_MS_GAME = '1'
     HARNESS_WARMUP = [string]$Warmup
+    HARNESS_GRID_X = [string]$gridX
+    HARNESS_GRID_Y = [string]$gridY
     MESHEMU_NO_VS_MODE = $null
     MESH_HYBRID_LOG_DIR = $null
     MESH_HYBRID_CACHE_DIR = $null
@@ -569,6 +659,7 @@ $baseEnv = @{
     MESH_HYBRID_CAPTURE = $null
     MESH_HYBRID_DUMP = $null
     MESH_HYBRID_STRICT_NAN = $null
+    MESH_HYBRID_PSO_CACHE = $null
 }
 
 function Merge-Env {
@@ -578,6 +669,640 @@ function Merge-Env {
     foreach ($k in $Overrides.Keys) { $out[$k] = $Overrides[$k] }
     return $out
 }
+
+# ---------------------------------------------------------------------------
+# ColdStart: PSO creation + first frame in fresh processes
+# ---------------------------------------------------------------------------
+if ($Mode -eq 'ColdStart') {
+    Write-Host "[5/7] ColdStart: preparando configuraciones (PSO creation + primer frame) ..."
+
+    function Copy-MhColdPayload {
+        param([string]$RunDir, [string]$CacheRoot, [string]$RegistryPath)
+        foreach ($f in @(@($mhDll, 'd3d12.dll'), @((Join-Path $mhOutDir 'dxcompiler.dll'), 'dxcompiler.dll'), @((Join-Path $mhOutDir 'dxil.dll'), 'dxil.dll'))) {
+            Copy-Item $f[0] (Join-Path $RunDir $f[1]) -Force
+        }
+        $dstCache = Join-Path $RunDir 'cache\translated'
+        $dstCacheParent = Split-Path -Parent $dstCache
+        New-Item -ItemType Directory -Force -Path $dstCacheParent | Out-Null
+        Copy-Item $CacheRoot $dstCache -Recurse -Force
+        $dstLogs = Join-Path $RunDir 'logs'
+        New-Item -ItemType Directory -Force -Path $dstLogs | Out-Null
+        $dstReg = Join-Path $dstLogs 'mesh_registry.bin'
+        Copy-Item $RegistryPath $dstReg -Force
+        return [pscustomobject]@{ CacheRoot = $dstCache; Registry = $dstReg }
+    }
+
+    # --- meshemu_cold: dump + convert.py una vez (cache de conversion), sin cache PSO ---
+    Write-Host '      [meshemu_cold] dump + convert.py (cache de conversion) ...'
+    $meRun = New-RunDirectory -Name 'meshemu_cold' -D3D12Core $agilityCore -Harness $HarnessExe
+    $meDll = Join-Path $meRun 'd3d12.dll'
+    Copy-Item $meshemuProxyDll $meDll -Force
+    $meGenEnv = Merge-Env -Base $baseEnv -Overrides @{ MESHEMU_NO_VS_MODE = $null }
+    [void](Invoke-HarnessRun -RunDir $meRun -DllPath $meDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $meRun 'gen.rgba') -EnvVars $meGenEnv -StdoutLog (Join-Path $LogsDir 'meshemu_cold_gen.log') -Name 'meshemu_cold gen dump')
+    Assert-True (Test-Path (Join-Path $meRun 'meshemu\meshemu.log')) 'MeshEmu meshemu_cold no creo meshemu\meshemu.log'
+    Copy-Item (Join-Path $meRun 'meshemu\meshemu.log') (Join-Path $LogsDir 'meshemu_cold_gen_preconvert.log') -Force
+    $meDumps = @(Get-ChildItem (Join-Path $meRun 'meshemu\dump') -Filter '*.pair' -ErrorAction SilentlyContinue)
+    Assert-True ($meDumps.Count -ge 1) 'MeshEmu meshemu_cold no volco ningun .pair en meshemu\dump'
+    $convPy = Join-Path $MeshemuSrc 'converter\convert.py'
+    $meConvLog = Join-Path $LogsDir 'meshemu_cold_convert.log'
+    $meConvRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('-I "{0}" "meshemu\dump" "meshemu\cache"' -f $convPy) -WorkingDirectory $meRun -EnvVars $meGenEnv -LogPath $meConvLog -Name 'meshemu_cold convert.py' -TimeoutMs 300000
+    $meConvText = $meConvRes.StdOut + "`n" + $meConvRes.StdErr
+    Assert-True ($meConvText -match '1 converted, 0 failed') "conversion MeshEmu meshemu_cold no reporto '1 converted, 0 failed' (ver $meConvLog)"
+    Assert-True ($meConvText -match 'VS mode \(mesh shader as vertex shader') "conversion MeshEmu meshemu_cold no eligio VS mode (ver $meConvLog)"
+    $meCacheFiles = @(Get-ChildItem (Join-Path $meRun 'meshemu\cache') -ErrorAction SilentlyContinue)
+    Assert-True ($meCacheFiles.Count -ge 3) 'MeshEmu meshemu_cold cache incompleto en meshemu\cache'
+    $meReps = New-Object System.Collections.ArrayList
+    $meLogPath = Join-Path $meRun 'meshemu\meshemu.log'
+    for ($rep = 1; $rep -le $Repeats; $rep++) {
+        $outRgba = Join-Path $meRun ("cold_rep{0}.rgba" -f $rep)
+        $stdoutLog = Join-Path $LogsDir ("meshemu_cold_rep{0}.harness.log" -f $rep)
+        $repEnv = Merge-Env -Base $baseEnv -Overrides @{ MESHEMU_NO_VS_MODE = $null }
+        $hres = Invoke-HarnessRun -RunDir $meRun -DllPath $meDll -Adapter 'gpu' -Mode 'cold' -FrameCount 1 -OutFile $outRgba -EnvVars $repEnv -StdoutLog $stdoutLog -Name ("meshemu_cold cold rep{0}" -f $rep) -TimeoutMs 600000
+        $hj = $hres.Json
+        Assert-True ([string]$hj.mode -eq 'cold') "meshemu_cold rep$rep no reporto mode=cold"
+        Assert-True ([int]$hj.grid_x -eq $gridX -and [int]$hj.grid_y -eq $gridY) "meshemu_cold rep$rep grid=$($hj.grid_x)x$($hj.grid_y) != ${gridX}x${gridY}"
+        Assert-True ([int]$hj.covered_pixels -eq $refCovered) "harness meshemu_cold rep$rep covered=$($hj.covered_pixels) != ref=$refCovered"
+        foreach ($k in @('pso_create_ms', 'record_ms', 'first_frame_ms', 'first_dispatch_gpu_ms', 'pixel_hash')) {
+            Assert-True ($hj.PSObject.Properties.Name -contains $k) "harness meshemu_cold rep$rep JSON sin $k"
+        }
+        $cmpLog = Join-Path $LogsDir ("meshemu_cold_rep{0}.compare.log" -f $rep)
+        $cmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptReference, $refRgba, $outRgba) -WorkingDirectory $RepoRoot -LogPath $cmpLog -Name ("meshemu_cold rep{0} compare" -f $rep)
+        $cmp = Get-JsonFromLine -Text $cmpRes.StdOut -What ("meshemu_cold rep{0} compare" -f $rep)
+        if (-not [bool]$cmp.pass) {
+            throw ("MISMATCH meshemu_cold rep{0}: big>2={1} diff={2} max_delta={3} cov={4}/{5} (ref={6}, raw={7}, log={8})" -f $rep, $cmp.big_pixels_gt2, $cmp.differing_pixels, $cmp.max_channel_delta, $cmp.coverage_test, $cmp.coverage_reference, $refKind, $outRgba, $cmpLog)
+        }
+        Copy-Item $meLogPath (Join-Path $LogsDir ("meshemu_cold_rep{0}.meshemu.log" -f $rep)) -Force
+        $mlog = Get-MeshemuLogSummary -Path $meLogPath
+        Assert-True ($mlog.emulated_pso) "MeshEmu meshemu_cold rep$rep no muestra 'mesh PSO ... -> emulated' (ver $meLogPath)"
+        Assert-True (-not $mlog.null_pso) "MeshEmu meshemu_cold rep$rep tiene 'mesh PSO ... -> null' (ver $meLogPath)"
+        $rec = [ordered]@{
+            rep = $rep
+            pso_create_ms = [double]$hj.pso_create_ms
+            record_ms = [double]$hj.record_ms
+            first_frame_ms = [double]$hj.first_frame_ms
+            first_dispatch_gpu_ms = [double]$hj.first_dispatch_gpu_ms
+            cpu_ms_total = [double]$hj.cpu_ms_total
+            wall_ms_total = [double]$hj.wall_ms_total
+            pixel_hash = [string]$hj.pixel_hash
+            covered_pixels = [int]$hj.covered_pixels
+            covered_pixels_total = [int]$hj.pixels_total
+            MeshShaderTier = [int]$hj.MeshShaderTier
+            HighestShaderModel = [string]$hj.HighestShaderModel
+            adapter = [string]$hj.adapter
+            adapter_name = [string]$hj.adapter_name
+            rgba = $outRgba
+            harness_log = $stdoutLog
+            harness_json = [System.IO.Path]::ChangeExtension($stdoutLog, '.json')
+            compare_log = $cmpLog
+            compare = $cmp
+            emulated_pso = [bool]$mlog.emulated_pso
+        }
+        [void]$meReps.Add($rec)
+        Write-Host ("      rep{0} {1,-14} pso_create={2,8:F2} ms record={3,7:F2} ms first_frame={4,8:F2} ms first_disp_gpu={5,7:F3} ms hash={6}" -f $rep, 'meshemu_cold', $hj.pso_create_ms, $hj.record_ms, $hj.first_frame_ms, $hj.first_dispatch_gpu_ms, $hj.pixel_hash)
+    }
+    $coldConfigs = @{}
+    $coldConfigs['meshemu_cold'] = [pscustomobject]@{
+        Name = 'meshemu_cold'
+        Label = 'MeshEmu v0.3.1 VS mode (proceso fresco, sin cache PSO)'
+        Kind = 'meshemu'
+        ExpectedVariant = 'VS mode (index-only CS + mesh-as-VS)'
+        RunDir = $meRun
+        Dll = $meDll
+        ConversionLog = $meConvLog
+        ConversionMode = 'VS mode'
+        Reps = $meReps
+    }
+    # --- mesh-hybrid FAST artifacts (bundle v11 + registry + verificacion, una vez) ---
+    Write-Host '      [mh_prep] generacion bundle v11 + mesh_registry.bin FAST + verificacion ...'
+    $prepRun = New-RunDirectory -Name 'mh_prep' -D3D12Core $agilityCore -Harness $HarnessExe
+    foreach ($f in @(@($mhDll, 'd3d12.dll'), @((Join-Path $mhOutDir 'dxcompiler.dll'), 'dxcompiler.dll'), @((Join-Path $mhOutDir 'dxil.dll'), 'dxil.dll'))) {
+        Copy-Item $f[0] (Join-Path $prepRun $f[1]) -Force
+    }
+    $prepDll = Join-Path $prepRun 'd3d12.dll'
+    $prepCache = Join-Path $prepRun 'cache\translated'
+    $prepGenLogDir = Join-Path $prepRun 'logs\gen_bundle'
+    New-Item -ItemType Directory -Force -Path $prepGenLogDir | Out-Null
+    $prepGenEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $prepCache; MESH_HYBRID_LOG_DIR = $prepGenLogDir; MESH_HYBRID_REGISTRY = $null; MESH_HYBRID_CAPTURE = '1' }
+    [void](Invoke-HarnessRun -RunDir $prepRun -DllPath $prepDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $prepRun 'gen.rgba') -EnvVars $prepGenEnv -StdoutLog (Join-Path $LogsDir 'cold_mh_gen.log') -Name 'mh_prep gen bundle')
+    $prepGenCap = Get-CaptureSummary -Path (Join-Path $prepGenLogDir 'capture.jsonl')
+    Assert-True ($prepGenCap.exists) 'mh_prep: no se creo capture.jsonl de generacion'
+    Assert-True ($prepGenCap.convert_events.Count -ge 1) 'mh_prep: no se registro ConvertMeshShader en generacion'
+    Assert-True ($prepGenCap.convert_events[0] -match 'ok=1') 'mh_prep: ConvertMeshShader no ok=1 en generacion'
+    Assert-True ($prepGenCap.convert_events[0] -match 'allow_fast=1') 'mh_prep: conversion no tuvo allow_fast=1'
+    Assert-True ($prepGenCap.pso_failed_events -eq 0) 'mh_prep: pso_failed durante generacion'
+
+    $prepRegistry = Join-Path $prepRun 'logs\mesh_registry.bin'
+    $mkRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --cache-root "{1}" --out "{2}" --mesh-group-id 1337' -f $ScriptMakeRegistry, $prepCache, $prepRegistry) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'cold_mh_make_registry.log') -Name 'bench_make_registry cold' -TimeoutMs 120000
+    $regJson = Get-JsonFromLine -Text $mkRes.StdOut -What 'bench_make_registry cold'
+    Assert-True ([string]$regJson.effective_decision -eq 'STATIC_FAST_PATH') 'registry no quedo STATIC_FAST_PATH'
+    Assert-True (Test-Path $prepRegistry) "no se genero $prepRegistry"
+    Assert-RegistryFastAbi11 -RegJson $regJson -What 'cold preparacion'
+
+    $prepPrewarmLog = Join-Path $prepRun 'logs\prewarm_nanfree'
+    New-Item -ItemType Directory -Force -Path $prepPrewarmLog | Out-Null
+    $prepPrewarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $prepCache; MESH_HYBRID_LOG_DIR = $prepPrewarmLog; MESH_HYBRID_REGISTRY = $prepRegistry; MESH_HYBRID_CAPTURE = '1' }
+    [void](Invoke-HarnessRun -RunDir $prepRun -DllPath $prepDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $prepRun 'prewarm.rgba') -EnvVars $prepPrewarmEnv -StdoutLog (Join-Path $LogsDir 'cold_mh_prewarm.log') -Name 'mh_prep prewarm nanfree')
+    $prepPrewarmCap = Get-CaptureSummary -Path (Join-Path $prepPrewarmLog 'capture.jsonl')
+    Assert-True ($prepPrewarmCap.exists) 'mh_prep prewarm: no se creo capture.jsonl'
+    Assert-True ($prepPrewarmCap.convert_events.Count -ge 1) 'mh_prep prewarm: no se registro ConvertMeshShader'
+    Assert-True ($prepPrewarmCap.convert_events[0] -match 'ok=1') 'mh_prep prewarm: ConvertMeshShader no ok=1'
+    Assert-True ($prepPrewarmCap.convert_events[0] -match 'nan_free=1') 'mh_prep prewarm: la reconversion no genero NanFreeFast (nan_free=0)'
+    Assert-True ($prepPrewarmCap.convert_events[0] -match 'allow_fast=1') 'mh_prep prewarm: conversion no tuvo allow_fast=1'
+    Assert-True ($prepPrewarmCap.convert_events[0] -match 'force_fallback=0') 'mh_prep prewarm: conversion no pidio FAST (force_fallback=1)'
+    Assert-True ($prepPrewarmCap.convert_events[0] -match 'from_cache=0') 'mh_prep prewarm: no se reconvirtio el bundle cacheado sanitizado (from_cache=1)'
+    Assert-True ($prepPrewarmCap.error_events -eq 0) 'mh_prep prewarm: registro error_events'
+
+    $mk2Res = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --cache-root "{1}" --out "{2}" --mesh-group-id 1337' -f $ScriptMakeRegistry, $prepCache, $prepRegistry) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'cold_mh_make_registry2.log') -Name 'bench_make_registry cold nanfree' -TimeoutMs 120000
+    $regJson2 = Get-JsonFromLine -Text $mk2Res.StdOut -What 'bench_make_registry cold nanfree'
+    Assert-True ([string]$regJson2.effective_decision -eq 'STATIC_FAST_PATH') 'registry NanFree no quedo STATIC_FAST_PATH'
+    Assert-True (Test-Path $prepRegistry) "no se genero $prepRegistry (nanfree)"
+    $ffRaw = [string]$regJson2.fast_flags
+    $ffHex = $ffRaw -replace '^0[xX]', ''
+    Assert-True ($ffHex -match '^[0-9a-fA-F]+$') "mesh-hybrid fast cold: fast_flags hex invalido: $ffRaw"
+    $ffVal = [Convert]::ToUInt32($ffHex, 16)
+    Assert-True (($ffVal -band 0x40) -ne 0) "mesh-hybrid fast cold: fast_flags no tiene bit NanFreeFast 0x40 ($ffRaw)"
+    if ($regJson2.PSObject.Properties.Name -contains 'fast_nan_free') {
+        Assert-True ([bool]$regJson2.fast_nan_free) "mesh-hybrid fast cold: fast_nan_free no es true ($($regJson2.fast_nan_free))"
+    }
+    Assert-RegistryFastAbi11 -RegJson $regJson2 -What 'cold nanfree'
+    Copy-Item $prepRegistry (Join-Path $LogsDir 'mesh_registry.bin') -Force
+    $prepWarmLog = Join-Path $prepRun 'logs\warmup_fast'
+    New-Item -ItemType Directory -Force -Path $prepWarmLog | Out-Null
+    $prepWarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $prepCache; MESH_HYBRID_LOG_DIR = $prepWarmLog; MESH_HYBRID_REGISTRY = $prepRegistry; MESH_HYBRID_CAPTURE = '1'; MESH_HYBRID_DUMP = '1' }
+    [void](Invoke-HarnessRun -RunDir $prepRun -DllPath $prepDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $prepRun 'warmup.rgba') -EnvVars $prepWarmEnv -StdoutLog (Join-Path $LogsDir 'cold_mh_warmup.log') -Name 'mh_prep warmup fast')
+    $prepWarmRsDir = Join-Path $prepWarmLog 'rs'
+    $prepWarmShadersDir = Join-Path $prepWarmLog 'shaders'
+    Assert-True (Test-Path $prepWarmRsDir) "mesh-hybrid fast cold warmup: falta directorio sidecars RS ($prepWarmRsDir)"
+    Assert-True (Test-Path $prepWarmShadersDir) "mesh-hybrid fast cold warmup: falta directorio sidecars shaders ($prepWarmShadersDir)"
+    $prepWarmPsFiles = @(Get-ChildItem $prepWarmShadersDir -Filter '*.ps.dxil' -File -ErrorAction SilentlyContinue)
+    Assert-True ($prepWarmPsFiles.Count -ge 1) "mesh-hybrid fast cold warmup: no se volco ningun *.ps.dxil en $prepWarmShadersDir"
+    $prepWarmRsFiles = @(Get-ChildItem $prepWarmRsDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.(compute|gfx|orig)\.bin$' })
+    Assert-True ($prepWarmRsFiles.Count -ge 1) "mesh-hybrid fast cold warmup: no se volco ningun *.orig/gfx/compute.bin en $prepWarmRsDir"
+    $prepWarmCap = Get-CaptureSummary -Path (Join-Path $prepWarmLog 'capture.jsonl')
+    Assert-True ($prepWarmCap.exists) 'mesh-hybrid fast cold: no se creo capture.jsonl de warmup'
+    Assert-True ($prepWarmCap.variant_fast_count -ge 1) 'mesh-hybrid fast cold warmup NO registro variant=FAST'
+    Assert-True ($prepWarmCap.variant_fallback_count -eq 0) 'mesh-hybrid fast cold warmup registro variant=FALLBACK inesperadamente'
+    Assert-True ($prepWarmCap.registry_loaded) 'mesh-hybrid fast cold warmup no cargo el registro'
+    Assert-True ($prepWarmCap.pso_failed_events -eq 0) 'mesh-hybrid fast cold warmup registro pso_failed'
+    Assert-True ($prepWarmCap.emulated_dispatches -ge 1) 'mesh-hybrid fast cold warmup no registro DispatchMesh emulado'
+    Assert-True ($prepWarmCap.convert_events.Count -ge 1) 'mesh-hybrid fast cold warmup no registro ConvertMeshShader'
+    Assert-True ($prepWarmCap.convert_events[0] -match 'ok=1') 'mesh-hybrid fast cold warmup: ConvertMeshShader no ok=1'
+    Assert-True ($prepWarmCap.convert_events[0] -match 'from_cache=1') 'mesh-hybrid fast cold warmup no reutilizo el bundle cacheado NanFree'
+    Assert-True ($prepWarmCap.convert_events[0] -match 'allow_fast=1' -and $prepWarmCap.convert_events[0] -match 'force_fallback=0') 'mesh-hybrid fast cold warmup no pidio FAST en ConvertMeshShader'
+    Assert-True ($prepWarmCap.convert_events[0] -match 'nan_free=1') 'mesh-hybrid fast cold warmup no uso bundle NanFreeFast (nan_free=0)'
+    Assert-True ($prepWarmCap.fast_abi11_evidence) ("mesh-hybrid fast cold warmup: falta evidencia ABI11 (compacted=1 index_r16=1 idx_size=2) en 'DispatchMesh emulado variant=FAST' (ver {0})" -f $prepWarmCap.path)
+    $prepWarmFailed = @(Get-ChildItem (Join-Path $prepWarmLog 'failed') -File -ErrorAction SilentlyContinue)
+    Assert-True ($prepWarmFailed.Count -eq 0) ("mesh-hybrid fast cold warmup tiene ficheros en failed/: {0}" -f (($prepWarmFailed | ForEach-Object { $_.Name }) -join ', '))
+    $prepWarmCmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptReference, $refRgba, (Join-Path $prepRun 'warmup.rgba')) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'cold_mh_warmup_compare.log') -Name 'mh_prep warmup compare'
+    $prepWarmCmp = Get-JsonFromLine -Text $prepWarmCmpRes.StdOut -What 'mh_prep warmup compare'
+    Assert-True ([bool]$prepWarmCmp.pass) ("mesh-hybrid fast cold warmup no coincide con referencia: big={0} cov={1}/{2}" -f $prepWarmCmp.big_pixels_gt2, $prepWarmCmp.coverage_test, $prepWarmCmp.coverage_reference)
+
+    # --- mh_cold: bundle+registro, sin pso_cache.bin ---
+    Write-Host '      [mh_cold] copiando bundle+registro (sin pso_cache.bin) ...'
+    $mhColdRun = New-RunDirectory -Name 'mh_cold' -D3D12Core $agilityCore -Harness $HarnessExe
+    $mhColdPayload = Copy-MhColdPayload -RunDir $mhColdRun -CacheRoot $prepCache -RegistryPath $prepRegistry
+    $mhColdCache = $mhColdPayload.CacheRoot
+    $mhColdRegistry = $mhColdPayload.Registry
+    $mhColdCacheParent = Split-Path -Parent $mhColdCache
+    $mhColdPsoCache = Join-Path $mhColdCacheParent 'pso_cache.bin'
+    if (Test-Path -LiteralPath $mhColdPsoCache) { Remove-Item -LiteralPath $mhColdPsoCache -Force }
+
+    # --- mh_prewarmed: mesh_warmer.exe -> pso_cache.bin ---
+    Write-Host '      [mh_prewarmed] mesh_warmer.exe -> pso_cache.bin ...'
+    $mhPreRun = New-RunDirectory -Name 'mh_prewarmed' -D3D12Core $agilityCore -Harness $HarnessExe
+    $mhPrePayload = Copy-MhColdPayload -RunDir $mhPreRun -CacheRoot $prepCache -RegistryPath $prepRegistry
+    $mhPreCache = $mhPrePayload.CacheRoot
+    $mhPreRegistry = $mhPrePayload.Registry
+    $mhPrePsoCache = Join-Path (Split-Path -Parent $mhPreCache) 'pso_cache.bin'
+    if (Test-Path -LiteralPath $mhPrePsoCache) { Remove-Item -LiteralPath $mhPrePsoCache -Force }
+
+    $warmerExe = Join-Path $mhOutDir 'mesh_warmer.exe'
+    if (-not (Test-Path $warmerExe)) {
+        Assert-True (-not $SkipBuild) "no existe $warmerExe y -SkipBuild esta activo"
+        Write-Host '      mesh_warmer.exe ausente: compilando target mesh_warmer ...'
+        if (-not (Test-Path (Join-Path $RepoRoot 'build\CMakeCache.txt'))) {
+            Invoke-ProcOrThrow -FileName 'cmake.exe' -ArgLine '-B build -A x64' -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'configure_mesh_warmer.log') -Name 'cmake configure warmer' | Out-Null
+        }
+        Invoke-ProcOrThrow -FileName 'cmake.exe' -ArgLine '--build build --config Release --target mesh_warmer' -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'build_mesh_warmer.log') -Name 'cmake build mesh_warmer' -TimeoutMs 600000 | Out-Null
+    }
+    Assert-True (Test-Path $warmerExe) "no existe $warmerExe"
+    foreach ($dep in @('dxcompiler.dll', 'dxil.dll')) {
+        $dest = Join-Path $mhOutDir $dep
+        if (-not (Test-Path $dest)) { Copy-Item (Join-Path $dxcBin $dep) $dest -Force }
+        Assert-True (Test-Path $dest) "falta $dest junto a mesh_warmer.exe"
+    }
+    # Hito 5B (M-1): Agility 1.618.3 junto a mesh_warmer.exe para que el
+    # CachedPSO use el mismo runtime que proxy/harness/sample.
+    $warmerAgilityDir = Join-Path (Split-Path -Parent $warmerExe) 'D3D12'
+    New-Item -ItemType Directory -Force -Path $warmerAgilityDir | Out-Null
+    $warmerAgilityCore = Join-Path $warmerAgilityDir 'D3D12Core.dll'
+    Copy-Item $agilityCore $warmerAgilityCore -Force
+    Assert-True (Test-Path $warmerAgilityCore) "no se copio D3D12Core.dll a $warmerAgilityCore"
+    $warmerLogDir = Join-Path $mhPreRun 'warmer_logs'
+    New-Item -ItemType Directory -Force -Path $warmerLogDir | Out-Null
+    $warmerReportPath = Join-Path $mhPreRun 'warmer_report.json'
+    $warmerArgLine = '--registry "{0}" --cache-root "{1}" --log-dir "{2}" --report "{3}" --pso-cache "{4}" --rs-dir "{5}" --shaders-dir "{6}" --sdk-version 618 --sdk-path .\D3D12\' -f $mhPreRegistry, $mhPreCache, $warmerLogDir, $warmerReportPath, $mhPrePsoCache, $prepWarmRsDir, $prepWarmShadersDir
+    [void](Invoke-ProcOrThrow -FileName $warmerExe -ArgLine $warmerArgLine -WorkingDirectory $mhPreRun -EnvVars @{ MESH_HYBRID_PSO_CACHE = $null } -LogPath (Join-Path $LogsDir 'cold_mesh_warmer.log') -Name 'mesh_warmer pso cache' -TimeoutMs 600000)
+    Assert-True (Test-Path $warmerReportPath) "mesh_warmer no genero reporte $warmerReportPath"
+    $warmerRep = Get-Content -Raw -Path $warmerReportPath | ConvertFrom-Json
+    $warmerNames = @($warmerRep.PSObject.Properties.Name)
+    Assert-True ($warmerNames -contains 'psos_failed') 'warmer_report.json sin psos_failed'
+    Assert-True ([int]$warmerRep.psos_failed -eq 0) ("mesh_warmer pso cache: psos_failed={0}" -f $warmerRep.psos_failed)
+    Assert-True ($warmerNames -contains 'psos_compiled') 'warmer_report.json sin psos_compiled'
+    Assert-True ([int]$warmerRep.psos_compiled -ge 1) ("mesh_warmer pso cache: psos_compiled={0} < 1" -f $warmerRep.psos_compiled)
+    Assert-True ($warmerNames -contains 'bundles_valid') 'warmer_report.json sin bundles_valid'
+    Assert-True ([int]$warmerRep.bundles_valid -ge 1) ("mesh_warmer pso cache: bundles_valid={0} < 1" -f $warmerRep.bundles_valid)
+    Assert-True ($warmerNames -contains 'pso_cache_written') 'warmer_report.json sin pso_cache_written (mesh_warmer sin soporte CachedPSO?)'
+    Assert-True ([bool]$warmerRep.pso_cache_written) ("mesh_warmer no escribio pso_cache.bin (written={0}, error={1})" -f $warmerRep.pso_cache_written, $warmerRep.pso_cache_error)
+    Assert-True ($warmerNames -contains 'pso_cache_entries') 'warmer_report.json sin pso_cache_entries'
+    Assert-True ([int]$warmerRep.pso_cache_entries -ge 1) ("pso_cache_entries={0} < 1" -f $warmerRep.pso_cache_entries)
+    $psoSrc = $null
+    if ($warmerNames -contains 'pso_cache_path' -and $warmerRep.pso_cache_path) {
+        $rp = [string]$warmerRep.pso_cache_path
+        $cands = @($rp)
+        if (-not [System.IO.Path]::IsPathRooted($rp)) {
+            $cands += @((Join-Path $mhPreRun $rp), (Join-Path $RepoRoot $rp))
+        }
+        foreach ($cand in $cands) {
+            if ($cand -and (Test-Path -LiteralPath $cand)) { $psoSrc = (Resolve-Path -LiteralPath $cand).Path; break }
+        }
+    }
+    if (-not $psoSrc -and (Test-Path -LiteralPath $mhPrePsoCache)) { $psoSrc = (Resolve-Path -LiteralPath $mhPrePsoCache).Path }
+    if (-not $psoSrc) {
+        $foundPso = @(Get-ChildItem -Path $mhPreRun -Recurse -Filter 'pso_cache.bin' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($foundPso.Count -ge 1) { $psoSrc = $foundPso[0].FullName }
+    }
+    Assert-True ($null -ne $psoSrc) "no se encontro pso_cache.bin generado por mesh_warmer (report=$warmerReportPath)"
+    if ($psoSrc -ine $mhPrePsoCache) {
+        Copy-Item -LiteralPath $psoSrc -Destination $mhPrePsoCache -Force
+    }
+    Assert-True (Test-Path -LiteralPath $mhPrePsoCache) "no existe $mhPrePsoCache tras copiar pso_cache.bin"
+    Write-Host ("      pso_cache.bin: {0} (entries={1})" -f $mhPrePsoCache, $warmerRep.pso_cache_entries)
+    $mhColdDefs = @(
+        [pscustomobject]@{
+            Name = 'mh_prewarmed'
+            Label = 'mesh-hybrid FAST ABI11 con CachedPSO (mesh_warmer pso_cache.bin)'
+            ExpectedVariant = 'FAST'
+            RunDir = $mhPreRun
+            CacheRoot = $mhPreCache
+            Registry = $mhPreRegistry
+            PsoCache = $mhPrePsoCache
+            UsePsoCache = $true
+        },
+        [pscustomobject]@{
+            Name = 'mh_cold'
+            Label = 'mesh-hybrid FAST ABI11 sin pso_cache.bin (referencia CachedPSO off)'
+            ExpectedVariant = 'FAST'
+            RunDir = $mhColdRun
+            CacheRoot = $mhColdCache
+            Registry = $mhColdRegistry
+            PsoCache = $null
+            UsePsoCache = $false
+        }
+    )
+    foreach ($cfg in $mhColdDefs) {
+        $name = $cfg.Name
+        Write-Host ("      [{0}] midiendo {1} repeticiones en procesos frescos (cold) ..." -f $name, $Repeats)
+        $run = $cfg.RunDir
+        $dll = Join-Path $run 'd3d12.dll'
+        $reps = New-Object System.Collections.ArrayList
+        $psoLogSeen = $false
+        $psoLogLoaded = $false
+        $psoLogHits = 0
+        $psoLogRejected = 0
+        $psoLogIgnored = 0
+        $psoLogLines = New-Object System.Collections.Generic.List[string]
+        $psoLogErrors = New-Object System.Collections.Generic.List[string]
+        for ($rep = 1; $rep -le $Repeats; $rep++) {
+            $outRgba = Join-Path $run ("cold_rep{0}.rgba" -f $rep)
+            $stdoutLog = Join-Path $LogsDir ("{0}_cold_rep{1}.harness.log" -f $name, $rep)
+            $repLogDir = Join-Path $run ("logs\cold_rep{0}" -f $rep)
+            if (Test-Path $repLogDir) { Remove-Item $repLogDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $repLogDir | Out-Null
+            $envOver = @{}
+            $envOver['MESH_HYBRID_CAPTURE'] = $null
+            $envOver['MESH_HYBRID_DUMP'] = $null
+            $envOver['MESH_HYBRID_CACHE_DIR'] = $cfg.CacheRoot
+            $envOver['MESH_HYBRID_LOG_DIR'] = $repLogDir
+            $envOver['MESH_HYBRID_REGISTRY'] = $cfg.Registry
+            if ($cfg.UsePsoCache) { $envOver['MESH_HYBRID_PSO_CACHE'] = $cfg.PsoCache } else { $envOver['MESH_HYBRID_PSO_CACHE'] = $null }
+            $runEnv = Merge-Env -Base $baseEnv -Overrides $envOver
+            $hres = Invoke-HarnessRun -RunDir $run -DllPath $dll -Adapter 'gpu' -Mode 'cold' -FrameCount 1 -OutFile $outRgba -EnvVars $runEnv -StdoutLog $stdoutLog -Name ("{0} cold rep{1}" -f $name, $rep) -TimeoutMs 600000
+            $hj = $hres.Json
+            Assert-True ([string]$hj.mode -eq 'cold') "$name rep$rep no reporto mode=cold"
+            Assert-True ([int]$hj.grid_x -eq $gridX -and [int]$hj.grid_y -eq $gridY) "$name rep$rep grid=$($hj.grid_x)x$($hj.grid_y) != ${gridX}x${gridY}"
+            Assert-True ([int]$hj.covered_pixels -eq $refCovered) "harness $name cold rep$rep covered=$($hj.covered_pixels) != ref=$refCovered"
+            foreach ($k in @('pso_create_ms', 'record_ms', 'first_frame_ms', 'first_dispatch_gpu_ms', 'pixel_hash')) {
+                Assert-True ($hj.PSObject.Properties.Name -contains $k) "harness $name cold rep$rep JSON sin $k"
+            }
+            $cmpLog = Join-Path $LogsDir ("{0}_cold_rep{1}.compare.log" -f $name, $rep)
+            $cmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptReference, $refRgba, $outRgba) -WorkingDirectory $RepoRoot -LogPath $cmpLog -Name ("{0} cold rep{1} compare" -f $name, $rep)
+            $cmp = Get-JsonFromLine -Text $cmpRes.StdOut -What ("{0} cold rep{1} compare" -f $name, $rep)
+            if (-not [bool]$cmp.pass) {
+                throw ("MISMATCH {0} cold rep{1}: big>2={2} diff={3} max_delta={4} cov={5}/{6} (ref={7}, raw={8}, log={9})" -f $name, $rep, $cmp.big_pixels_gt2, $cmp.differing_pixels, $cmp.max_channel_delta, $cmp.coverage_test, $cmp.coverage_reference, $refKind, $outRgba, $cmpLog)
+            }
+            $capPath = Join-Path $repLogDir 'capture.jsonl'
+            $cap = Get-CaptureSummary -Path $capPath
+            Assert-True ($cap.exists) "mesh-hybrid $name cold rep$rep no genero $capPath"
+            Assert-True ($cap.variant_fast_count -ge 1) "mesh-hybrid $name cold rep$rep NO registro variant=FAST"
+            Assert-True ($cap.variant_fallback_count -eq 0) "mesh-hybrid $name cold rep$rep registro variant=FALLBACK inesperado"
+            $regPathRep = [string]$cap.session_registry_path
+            $regPathExpected = [string]$cfg.Registry
+            Assert-True ($regPathRep -and ($regPathRep -ieq $regPathExpected)) "mesh-hybrid $name cold rep$rep no uso el mesh_registry.bin esperado (esperado=$regPathExpected, session=$regPathRep)"
+            Assert-True ($cap.variant_group_ids -contains '1337') "mesh-hybrid $name cold rep$rep no uso mesh_group_id=1337 (observados: $($cap.variant_group_ids -join ','))"
+            Assert-True ($cap.pso_failed_events -eq 0) "mesh-hybrid $name cold rep$rep registro pso_failed"
+            Assert-True ($cap.fast_abi11_evidence) ("mesh-hybrid {0} cold rep{1}: falta evidencia ABI11 (compacted=1 index_r16=1 idx_size=2) en 'DispatchMesh emulado variant=FAST' (ver {2})" -f $name, $rep, $capPath)
+            $failedFiles = @(Get-ChildItem (Join-Path $repLogDir 'failed') -File -ErrorAction SilentlyContinue)
+            Assert-True ($failedFiles.Count -eq 0) ("mesh-hybrid {0} cold rep{1} tiene ficheros en failed/: {2}" -f $name, $rep, (($failedFiles | ForEach-Object { $_.Name }) -join ', '))
+            $psoInfo = Get-PsoCacheLogInfo -Path $capPath
+            if ($psoInfo.seen) {
+                $psoLogSeen = $true
+                foreach ($pl in $psoInfo.lines) { if ($psoLogLines.Count -lt 40) { $psoLogLines.Add($pl) } }
+                foreach ($pe in $psoInfo.error_lines) { if ($psoLogErrors.Count -lt 20) { $psoLogErrors.Add($pe) } }
+            }
+            if ($psoInfo.loaded) { $psoLogLoaded = $true }
+            $psoLogHits += [int]$psoInfo.hit_count
+            $psoLogRejected += [int]$psoInfo.rejected_count
+            $psoLogIgnored += [int]$psoInfo.ignored_count
+            if ($cfg.UsePsoCache) {
+                Assert-True ($psoInfo.seen) ("{0} cold rep{1}: capture.jsonl sin diagnostico pso_cache (ver {2})" -f $name, $rep, $capPath)
+                Assert-True ($psoInfo.error_lines.Count -eq 0) ("{0} cold rep{1}: log diagnostico pso_cache indica error: {2}" -f $name, $rep, ($psoInfo.error_lines -join ' | '))
+                Assert-True ($psoInfo.loaded) ("{0} cold rep{1}: log pso_cache sin 'emu: pso_cache cargado' (ver {2})" -f $name, $rep, $capPath)
+                Assert-True ([int]$psoInfo.hit_count -ge 1) ("{0} cold rep{1}: log pso_cache sin 'emu: pso_cache hit' (ver {2})" -f $name, $rep, $capPath)
+                Assert-True ([int]$psoInfo.rejected_count -eq 0) ("{0} cold rep{1}: log pso_cache con {2} 'rechazado' (ver {3})" -f $name, $rep, $psoInfo.rejected_count, $capPath)
+                Assert-True ([int]$psoInfo.ignored_count -eq 0) ("{0} cold rep{1}: log pso_cache con {2} 'ignorado' (ver {3})" -f $name, $rep, $psoInfo.ignored_count, $capPath)
+            }
+            $rec = [ordered]@{
+                rep = $rep
+                pso_create_ms = [double]$hj.pso_create_ms
+                record_ms = [double]$hj.record_ms
+                first_frame_ms = [double]$hj.first_frame_ms
+                first_dispatch_gpu_ms = [double]$hj.first_dispatch_gpu_ms
+                cpu_ms_total = [double]$hj.cpu_ms_total
+                wall_ms_total = [double]$hj.wall_ms_total
+                pixel_hash = [string]$hj.pixel_hash
+                covered_pixels = [int]$hj.covered_pixels
+                covered_pixels_total = [int]$hj.pixels_total
+                MeshShaderTier = [int]$hj.MeshShaderTier
+                HighestShaderModel = [string]$hj.HighestShaderModel
+                adapter = [string]$hj.adapter
+                adapter_name = [string]$hj.adapter_name
+                rgba = $outRgba
+                harness_log = $stdoutLog
+                harness_json = [System.IO.Path]::ChangeExtension($stdoutLog, '.json')
+                compare_log = $cmpLog
+                compare = $cmp
+                pso_cache_log_seen = [bool]$psoInfo.seen
+                pso_cache_loaded = [bool]$psoInfo.loaded
+                pso_cache_hits = [int]$psoInfo.hit_count
+                pso_cache_rejected = [int]$psoInfo.rejected_count
+                pso_cache_ignored = [int]$psoInfo.ignored_count
+                variant_fast_count = [int]$cap.variant_fast_count
+                fast_abi11_evidence = [bool]$cap.fast_abi11_evidence
+            }
+            [void]$reps.Add($rec)
+            Write-Host ("      rep{0} {1,-14} pso_create={2,8:F2} ms record={3,7:F2} ms first_frame={4,8:F2} ms first_disp_gpu={5,7:F3} ms hash={6}" -f $rep, $name, $hj.pso_create_ms, $hj.record_ms, $hj.first_frame_ms, $hj.first_dispatch_gpu_ms, $hj.pixel_hash)
+        }
+        $coldConfigs[$name] = [pscustomobject]@{
+            Name = $name
+            Label = $cfg.Label
+            Kind = 'meshhybrid'
+            ExpectedVariant = $cfg.ExpectedVariant
+            RunDir = $run
+            Dll = $dll
+            CacheRoot = $cfg.CacheRoot
+            RegistryPath = $cfg.Registry
+            PsoCachePath = $cfg.PsoCache
+            PsoCacheLogSeen = $psoLogSeen
+            PsoCacheLogLoaded = [bool]$psoLogLoaded
+            PsoCacheLogHits = [int]$psoLogHits
+            PsoCacheLogRejected = [int]$psoLogRejected
+            PsoCacheLogIgnored = [int]$psoLogIgnored
+            PsoCacheLogLines = @($psoLogLines)
+            PsoCacheLogErrors = @($psoLogErrors)
+            RegistrySummary = $regJson2
+            WarmupCapture = $prepWarmCap
+            WarmerReport = $(if ($name -eq 'mh_prewarmed') { $warmerRep } else { $null })
+            PrewarmCapture = $prepPrewarmCap
+            Reps = $reps
+        }
+    }
+    Write-Host "[7/7] Agregando resultados ColdStart ..."
+    $coldOrder = @('meshemu_cold', 'mh_prewarmed', 'mh_cold')
+    $coldOut = [ordered]@{}
+    foreach ($name in $coldOrder) {
+        $st = $coldConfigs[$name]
+        $reps = @($st.Reps)
+        Assert-True ($reps.Count -eq $Repeats) "config $name tiene $($reps.Count) reps != $Repeats"
+        $psoVals = @($reps | ForEach-Object { [double]$_.pso_create_ms })
+        $recordVals = @($reps | ForEach-Object { [double]$_.record_ms })
+        $frameVals = @($reps | ForEach-Object { [double]$_.first_frame_ms })
+        $dispVals = @($reps | ForEach-Object { [double]$_.first_dispatch_gpu_ms })
+        $hashes = @($reps | ForEach-Object { [string]$_.pixel_hash } | Select-Object -Unique)
+        $allIdentical = @($reps | Where-Object { -not [bool]$_.compare.identical }).Count -eq 0
+        $allPass = @($reps | Where-Object { -not [bool]$_.compare.pass }).Count -eq 0
+        $maxDiff = 0
+        $maxDelta = 0
+        $maxBig = 0
+        foreach ($r in $reps) {
+            if ([int]$r.compare.differing_pixels -gt $maxDiff) { $maxDiff = [int]$r.compare.differing_pixels }
+            if ([int]$r.compare.max_channel_delta -gt $maxDelta) { $maxDelta = [int]$r.compare.max_channel_delta }
+            if ([int]$r.compare.big_pixels_gt2 -gt $maxBig) { $maxBig = [int]$r.compare.big_pixels_gt2 }
+        }
+        $variants = [ordered]@{}
+        if ($st.Kind -eq 'meshemu') {
+            $variants['conversion_mode'] = $st.ConversionMode
+            $variants['conversion_log'] = $st.ConversionLog
+        } else {
+            $variants['expected'] = $st.ExpectedVariant
+            $variants['warmup_capture'] = $st.WarmupCapture
+            $variants['registry'] = $st.RegistrySummary
+            $variants['prewarm_capture'] = $st.PrewarmCapture.path
+            $variants['pso_cache_path'] = $st.PsoCachePath
+            $variants['pso_cache_log_seen'] = [bool]$st.PsoCacheLogSeen
+            $variants['pso_cache_log_loaded'] = [bool]$st.PsoCacheLogLoaded
+            $variants['pso_cache_log_hits'] = [int]$st.PsoCacheLogHits
+            $variants['pso_cache_log_rejected'] = [int]$st.PsoCacheLogRejected
+            $variants['pso_cache_log_ignored'] = [int]$st.PsoCacheLogIgnored
+            $variants['pso_cache_log_lines'] = @($st.PsoCacheLogLines)
+            $variants['pso_cache_log_errors'] = @($st.PsoCacheLogErrors)
+            if ($null -ne $st.WarmerReport) { $variants['warmer_report'] = $st.WarmerReport }
+        }
+        $coldOut[$name] = [ordered]@{
+            label = $st.Label
+            proxy = $(if ($st.Kind -eq 'meshemu') { 'refs/MeshEmu ' + $meshemuVersion + ' (ABI v10)' } else { 'mesh-hybrid build/bin/Release/d3d12.dll' })
+            expected_variant = $st.ExpectedVariant
+            variant_verified = $true
+            variant_evidence = $variants
+            run_dir = $st.RunDir
+            repeats = $reps
+            aggregate = [ordered]@{
+                n = $Repeats
+                pso_create_ms = Get-Stats $psoVals
+                record_ms = Get-Stats $recordVals
+                first_frame_ms = Get-Stats $frameVals
+                first_dispatch_gpu_ms = Get-Stats $dispVals
+                delta_vs_meshemu_cold_pct = [ordered]@{ pso_create_ms = $null; record_ms = $null; first_frame_ms = $null; first_dispatch_gpu_ms = $null }
+                delta_vs_mh_cold_pct = [ordered]@{ pso_create_ms = $null; record_ms = $null; first_frame_ms = $null; first_dispatch_gpu_ms = $null }
+            }
+            pixel_match = [ordered]@{
+                reference_kind = $refKind
+                reference_rgba = $refRgba
+                reference_hash = $refHash
+                selected_reference_covered = $refCovered
+                pass_all = $allPass
+                identical_all = $allIdentical
+                differing_pixels_max = $maxDiff
+                max_channel_delta = $maxDelta
+                big_pixels_gt2_max = $maxBig
+                test_hashes = @($hashes)
+            }
+            logs = [ordered]@{
+                run_dir = $st.RunDir
+                per_rep_logs = @($reps | ForEach-Object { $_.harness_log })
+                per_rep_compare_logs = @($reps | ForEach-Object { $_.compare_log })
+            }
+        }
+    }
+    $coldMetrics = @('pso_create_ms', 'record_ms', 'first_frame_ms', 'first_dispatch_gpu_ms')
+    foreach ($m in $coldMetrics) {
+        $baseMe = [double]$coldOut['meshemu_cold'].aggregate[$m].median
+        $baseMh = [double]$coldOut['mh_cold'].aggregate[$m].median
+        foreach ($name in $coldOrder) {
+            $v = [double]$coldOut[$name].aggregate[$m].median
+            if ($baseMe -gt 0) { $coldOut[$name].aggregate.delta_vs_meshemu_cold_pct[$m] = [Math]::Round(($v - $baseMe) / $baseMe * 100.0, 3) }
+            if ($baseMh -gt 0) { $coldOut[$name].aggregate.delta_vs_mh_cold_pct[$m] = [Math]::Round(($v - $baseMh) / $baseMh * 100.0, 3) }
+        }
+    }
+    $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $results = [ordered]@{
+        schema = 'mesh-hybrid-bench-v1'
+        benchmark_mode = 'ColdStart'
+        grid_x = $gridX
+        grid_y = $gridY
+        generated_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        host = [ordered]@{
+            computer = $env:COMPUTERNAME
+            os_caption = $(if ($osInfo) { [string]$osInfo.Caption } else { '' })
+            os_version = $(if ($osInfo) { [string]$osInfo.Version } else { [System.Environment]::OSVersion.VersionString })
+            os_build = $(if ($osInfo) { [string]$osInfo.BuildNumber } else { '' })
+            powershell = $PSVersionTable.PSVersion.ToString()
+            gpu = $gpuCaps.adapter_name
+            gpu_caps_real = $gpuCaps
+            warp_caps_real = $warpCaps
+        }
+        environment = [ordered]@{
+            dxc_bin = $dxcBin
+            dxc_version = $dxcVersion
+            agility_d3d12core = [ordered]@{ path = $agilityCore; version = $agilityCoreVersion; sdk_version = 618 }
+            meshemu_version = $meshemuVersion
+            meshemu_proxy_sha256 = (Get-Sha256Hex $meshemuProxyDll)
+            mesh_hybrid_dll = $mhDll
+            mesh_hybrid_dll_sha256 = $mhDllSha
+            mesh_warmer = $warmerExe
+            mesh_warmer_sha256 = (Get-Sha256Hex $warmerExe)
+            bench_harness = $HarnessExe
+            bench_harness_sha256 = (Get-Sha256Hex $HarnessExe)
+            shader_ms_game_sha256 = (Get-Sha256Hex (Join-Path $ShadersDir 'ms_game.dxil'))
+            shader_ps_simple_sha256 = (Get-Sha256Hex (Join-Path $ShadersDir 'ps_simple.dxil'))
+            pso_cache = $mhPrePsoCache
+            pso_cache_sha256 = (Get-Sha256Hex $mhPrePsoCache)
+        }
+        workload = [ordered]@{
+            scene = $sceneDesc
+            grid_x = $gridX
+            grid_y = $gridY
+            shader = 'ms_game.hlsl (HARNESS_MS_GAME=1) + ps_simple.hlsl'
+            mode = 'cold: 1 frame per fresh process, no warmup; pso_create_ms + record_ms + first_frame_ms + first_dispatch_gpu_ms'
+            frames_per_process = 1
+            repeats = $Repeats
+            root_signature = 'b0: 5 dwords (MESH); b1: 1 dword index_size=4 (MESH); DENY_* flags'
+            metric_definitions = [ordered]@{
+                pso_create_ms = 'wall time of ID3D12Device::CreatePipelineState in the cold process (steady_clock, ms)'
+                record_ms = 'command list recording time from the first command through Close() (ms)'
+                first_frame_ms = 'wall time from ExecuteCommandLists until the fence completes the frame (submit + GPU wait, ms)'
+                first_dispatch_gpu_ms = 'D3D12 timestamp delta around the single DispatchMesh (0 if timestamps unavailable)'
+                delta_pct = '(config_median - baseline_median) / baseline_median * 100; negative = faster than baseline'
+            }
+        }
+        reference = [ordered]@{
+            selected_kind = $refKind
+            reference_rgba = $refRgba
+            reference_hash = $refHash
+            reference_covered_pixels = $refCovered
+            cpu_reference = $cpuRefJson
+            warp = $warpRef
+        }
+        configs = $coldOut
+        commands = @($script:CommandHistory)
+    }
+    $resultsJson = $results | ConvertTo-Json -Depth 20
+    Write-LogFile -Path $ResultsPath -Text $resultsJson
+    $summaryLines = New-Object System.Collections.Generic.List[string]
+    $summaryLines.Add('=== mesh-hybrid benchmark results (ColdStart) ===')
+    $summaryLines.Add(("GPU: {0} | real MeshShaderTier={1} | HighestShaderModel={2} | WARP MeshShaderTier={3}" -f $gpuCaps.adapter_name, $gpuCaps.MeshShaderTier, $gpuCaps.HighestShaderModel, $warpCaps.MeshShaderTier))
+    $summaryLines.Add(("Mode: ColdStart | Workload: {0} | ms_game.hlsl (HARNESS_MS_GAME=1) + ps_simple.hlsl | cold 1 frame/proceso fresco | repeats={1} (procesos frescos)" -f $workloadSummary, $Repeats))
+    $summaryLines.Add(("Reference pixels: {0} (hash={1}, covered={2})" -f $refKind, $refHash, $refCovered))
+    if (-not $warpAvailable) { $summaryLines.Add(("NOTE: WARP reference unavailable -> {0}" -f $warpRef.reason)) }
+    $summaryLines.Add('')
+    $header = '{0,-15} {1,-15} {2,11} {3,17} {4,11} {5,17} {6,11} {7,17} {8,11} {9}' -f 'config', 'variant', 'pso_med', 'pso_mean+-std', 'frame_med', 'frame_mean+-std', 'gpu_med', 'gpu_mean+-std', 'rec_med', 'pixel_match'
+    $summaryLines.Add($header)
+    $summaryLines.Add(('-' * 180))
+    foreach ($name in $coldOrder) {
+        $c = $coldOut[$name]
+        $agg = $c.aggregate
+        $pm = $c.pixel_match
+        $pixTxt = 'PASS'
+        if (-not $pm.pass_all) { $pixTxt = 'FAIL' }
+        elseif (-not $pm.identical_all) { $pixTxt = ('PASS(d={0},max={1})' -f $pm.differing_pixels_max, $pm.max_channel_delta) }
+        else { $pixTxt = 'PASS(exact)' }
+        $variantShort = $c.expected_variant
+        if ($name -eq 'meshemu_cold') { $variantShort = 'VS-mode' }
+        elseif ($name -eq 'mh_prewarmed') { $variantShort = 'FAST+CachedPSO' }
+        elseif ($name -eq 'mh_cold') { $variantShort = 'FAST' }
+        $psoS = $agg.pso_create_ms
+        $ffS = $agg.first_frame_ms
+        $gpuS = $agg.first_dispatch_gpu_ms
+        $recS = $agg.record_ms
+        $line = '{0,-15} {1,-15} {2,11:F3} {3,17} {4,11:F3} {5,17} {6,11:F3} {7,17} {8,11:F3} {9}' -f $name, $variantShort, [double]$psoS.median, ('{0:F3}+-{1:F3}' -f [double]$psoS.mean, [double]$psoS.std), [double]$ffS.median, ('{0:F3}+-{1:F3}' -f [double]$ffS.mean, [double]$ffS.std), [double]$gpuS.median, ('{0:F3}+-{1:F3}' -f [double]$gpuS.mean, [double]$gpuS.std), [double]$recS.median, $pixTxt
+        $summaryLines.Add($line)
+    }
+    $summaryLines.Add('')
+    $summaryLines.Add('Deltas vs meshemu_cold (median %, negative = faster than meshemu_cold):')
+    foreach ($name in $coldOrder) {
+        $d = $coldOut[$name].aggregate.delta_vs_meshemu_cold_pct
+        $summaryLines.Add(('  {0,-15} pso_create_ms={1}% record_ms={2}% first_frame_ms={3}% first_dispatch_gpu_ms={4}%' -f $name, $d['pso_create_ms'], $d['record_ms'], $d['first_frame_ms'], $d['first_dispatch_gpu_ms']))
+    }
+    $summaryLines.Add('CachedPSO gain: mh_prewarmed vs mh_cold (median %, negative = faster with pso_cache.bin):')
+    $dg = $coldOut['mh_prewarmed'].aggregate.delta_vs_mh_cold_pct
+    $summaryLines.Add(('  mh_prewarmed vs mh_cold: pso_create_ms={0}% record_ms={1}% first_frame_ms={2}% first_dispatch_gpu_ms={3}%' -f $dg['pso_create_ms'], $dg['record_ms'], $dg['first_frame_ms'], $dg['first_dispatch_gpu_ms']))
+    $summaryLines.Add('')
+    $summaryLines.Add(("Configs verified: " + (($coldOrder | ForEach-Object { '{0}({1})' -f $_, $coldOut[$_].expected_variant }) -join ', ')))
+    $summaryLines.Add(("Results JSON: {0}" -f $ResultsPath))
+    $summaryLines.Add(("Logs: {0}" -f $LogsDir))
+    $summaryLines.Add(("Artifacts: {0}" -f $BenchRoot))
+    $summaryText = $summaryLines -join "`r`n"
+    Write-LogFile -Path (Join-Path $BenchRoot 'summary.txt') -Text ($summaryText + "`r`n")
+    Write-Host ''
+    Write-Host $summaryText
+
+    Assert-True (Test-Path $ResultsPath) "no se escribio $ResultsPath"
+    $parsed = Get-Content -Raw $ResultsPath | ConvertFrom-Json
+    Assert-True ([string]$parsed.benchmark_mode -eq 'ColdStart') 'results.json sin benchmark_mode=ColdStart'
+    Assert-True ($null -ne $parsed.configs.meshemu_cold) 'results.json sin config meshemu_cold'
+    Assert-True ($null -ne $parsed.configs.mh_prewarmed) 'results.json sin config mh_prewarmed'
+    Assert-True ($null -ne $parsed.configs.mh_cold) 'results.json sin config mh_cold'
+    Write-Host ''
+    Write-Host 'run_benchmark.ps1: OK'
+    return
+}
+
+# ---------------------------------------------------------------------------
+# 3) Prepare the 4 configurations (warmup/conversion/bundle/registry)
+# ---------------------------------------------------------------------------
+Write-Host "[5/7] Preparando configuraciones (conversion/bundle/registro) ..."
+$configOrder = @('meshemu_vs', 'meshemu_fallback', 'mh_fallback', 'mh_fast')
+$configStates = @{}
 
 # --- MeshEmu configs (VS mode and forced fallback) ---
 foreach ($cfg in @(
@@ -659,8 +1384,8 @@ Assert-True ($mhFbWarmCap.emulated_dispatches -ge 1) 'mesh-hybrid fallback warmu
 $mhFbWarmCmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptReference, $refRgba, (Join-Path $mhFbRun 'warmup.rgba')) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'mh_fallback_warmup_compare.log') -Name 'mh_fallback warmup compare'
 $mhFbWarmCmp = Get-JsonFromLine -Text $mhFbWarmCmpRes.StdOut -What 'mh_fallback warmup compare'
 Assert-True ([bool]$mhFbWarmCmp.pass) ("mesh-hybrid fallback warmup no coincide con referencia: big={0} cov={1}/{2}" -f $mhFbWarmCmp.big_pixels_gt2, $mhFbWarmCmp.coverage_test, $mhFbWarmCmp.coverage_reference)
-$mhFbBundles = @(Get-ChildItem (Join-Path $mhFbCache 'v10') -Directory -ErrorAction SilentlyContinue)
-Assert-True ($mhFbBundles.Count -ge 1) "mesh-hybrid fallback no genero bundle en $mhFbCache\v10"
+$mhFbBundles = @(Get-ChildItem (Join-Path $mhFbCache 'v11') -Directory -ErrorAction SilentlyContinue)
+Assert-True ($mhFbBundles.Count -ge 1) "mesh-hybrid fallback no genero bundle en $mhFbCache\v11"
 
 $configStates['mh_fallback'] = [pscustomobject]@{
     Name = 'mh_fallback'
@@ -700,6 +1425,7 @@ $mkRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --cache-root
 $regJson = Get-JsonFromLine -Text $mkRes.StdOut -What 'bench_make_registry'
 Assert-True ([string]$regJson.effective_decision -eq 'STATIC_FAST_PATH') 'registry no quedo STATIC_FAST_PATH'
 Assert-True (Test-Path $mhFastRegistry) "no se genero $mhFastRegistry"
+Assert-RegistryFastAbi11 -RegJson $regJson -What 'generacion'
 Copy-Item $mhFastRegistry (Join-Path $LogsDir 'mesh_registry.bin') -Force
 
 # Pre-warmup con el registro antiguo (bundle cacheado sanitizado): debe forzar
@@ -732,6 +1458,7 @@ Assert-True (($ffVal -band 0x40) -ne 0) "mesh-hybrid fast: fast_flags no tiene b
 if ($regJson2.PSObject.Properties.Name -contains 'fast_nan_free') {
     Assert-True ([bool]$regJson2.fast_nan_free) "mesh-hybrid fast: fast_nan_free no es true ($($regJson2.fast_nan_free))"
 }
+Assert-RegistryFastAbi11 -RegJson $regJson2 -What 'nanfree'
 Copy-Item $mhFastRegistry (Join-Path $LogsDir 'mesh_registry.bin') -Force
 
 $mhFastWarmLog = Join-Path $mhFastRun 'logs\warmup_fast'
@@ -750,6 +1477,7 @@ Assert-True ($mhFastWarmCap.convert_events[0] -match 'ok=1') 'mesh-hybrid fast w
 Assert-True ($mhFastWarmCap.convert_events[0] -match 'from_cache=1') 'mesh-hybrid fast warmup no reutilizo el bundle cacheado NanFree'
 Assert-True ($mhFastWarmCap.convert_events[0] -match 'allow_fast=1' -and $mhFastWarmCap.convert_events[0] -match 'force_fallback=0') 'mesh-hybrid fast warmup no pidio FAST en ConvertMeshShader'
 Assert-True ($mhFastWarmCap.convert_events[0] -match 'nan_free=1') 'mesh-hybrid fast warmup no uso bundle NanFreeFast (nan_free=0)'
+Assert-True ($mhFastWarmCap.fast_abi11_evidence) ("mesh-hybrid fast warmup: falta evidencia ABI11 (compacted=1 index_r16=1 idx_size=2) en 'DispatchMesh emulado variant=FAST' (ver {0})" -f $mhFastWarmCap.path)
 $mhFastWarmFailedDir = Join-Path $mhFastWarmLog 'failed'
 $mhFastWarmFailedFiles = @(Get-ChildItem $mhFastWarmFailedDir -File -ErrorAction SilentlyContinue)
 Assert-True ($mhFastWarmFailedFiles.Count -eq 0) ("mesh-hybrid fast warmup tiene ficheros en failed/: {0}" -f (($mhFastWarmFailedFiles | ForEach-Object { $_.Name }) -join ', '))
@@ -855,6 +1583,7 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
                 Assert-True ($wcap.convert_events.Count -ge 1 -and $wcap.convert_events[0] -match 'from_cache=1') "mesh-hybrid FAST warmup no reutilizo el bundle cacheado (ver $($wcap.path))"
                 Assert-True ($wcap.convert_events[0] -match 'allow_fast=1' -and $wcap.convert_events[0] -match 'force_fallback=0') "mesh-hybrid FAST warmup no pidio FAST en ConvertMeshShader (ver $($wcap.path))"
                 Assert-True ($wcap.convert_events[0] -match 'nan_free=1') "mesh-hybrid FAST warmup no uso variante NanFreeFast (ver $($wcap.path))"
+                Assert-True ($wcap.fast_abi11_evidence) ("mesh-hybrid FAST warmup: falta evidencia ABI11 (compacted=1 index_r16=1 idx_size=2) en 'DispatchMesh emulado variant=FAST' (ver $($wcap.path))")
             } else {
                 Assert-True ($wcap.variant_fallback_count -ge 1) "mesh-hybrid FALLBACK warmup NO registro variant=FALLBACK (ver $($wcap.path))"
                 Assert-True ($wcap.variant_fast_count -eq 0) "mesh-hybrid FALLBACK warmup registro variant=FAST (ver $($wcap.path))"
@@ -870,6 +1599,8 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
                 warmup_capture = $wcap.path
                 variant_fast_count = $wcap.variant_fast_count
                 variant_fallback_count = $wcap.variant_fallback_count
+                fast_abi11_evidence = $wcap.fast_abi11_evidence
+                fast_lines = $wcap.fast_lines
                 variant_group_ids = $wcap.variant_group_ids
                 registry_loaded = $wcap.registry_loaded
                 registry_missing = $wcap.registry_missing
@@ -1016,6 +1747,9 @@ foreach ($name in $configOrder) {
 $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
 $results = [ordered]@{
     schema = 'mesh-hybrid-bench-v1'
+    benchmark_mode = $Mode
+    grid_x = $gridX
+    grid_y = $gridY
     generated_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     host = [ordered]@{
         computer = $env:COMPUTERNAME
@@ -1041,7 +1775,9 @@ $results = [ordered]@{
         shader_ps_simple_sha256 = (Get-Sha256Hex (Join-Path $ShadersDir 'ps_simple.dxil'))
     }
     workload = [ordered]@{
-        scene = '9x9 mesh groups / 256x256 RGBA8'
+        scene = $sceneDesc
+        grid_x = $gridX
+        grid_y = $gridY
         shader = 'ms_game.hlsl (HARNESS_MS_GAME=1) + ps_simple.hlsl'
         mode = 'direct DispatchMesh x N in one command list (D3D12 timestamp queries around loop)'
         dispatches = $Frames
@@ -1075,7 +1811,7 @@ Write-LogFile -Path $ResultsPath -Text $resultsJson
 $summaryLines = New-Object System.Collections.Generic.List[string]
 $summaryLines.Add('=== mesh-hybrid benchmark results ===')
 $summaryLines.Add(("GPU: {0} | real MeshShaderTier={1} | HighestShaderModel={2} | WARP MeshShaderTier={3}" -f $gpuCaps.adapter_name, $gpuCaps.MeshShaderTier, $gpuCaps.HighestShaderModel, $warpCaps.MeshShaderTier))
-$summaryLines.Add(("Workload: 9x9 groups / 256x256 | ms_game.hlsl (HARNESS_MS_GAME=1) + ps_simple.hlsl | direct | N={0} | warmup={1} | repeats={2}" -f $Frames, $Warmup, $Repeats))
+$summaryLines.Add(("Mode: {0} | Workload: {1} | ms_game.hlsl (HARNESS_MS_GAME=1) + ps_simple.hlsl | direct | N={2} | warmup={3} | repeats={4}" -f $Mode, $workloadSummary, $Frames, $Warmup, $Repeats))
 $summaryLines.Add(("Reference pixels: {0} (hash={1}, covered={2})" -f $refKind, $refHash, $refCovered))
 if (-not $warpAvailable) { $summaryLines.Add(("NOTE: WARP reference unavailable -> {0}" -f $warpRef.reason)) }
 if ($refKind -eq 'cpu_reference') { $summaryLines.Add('NOTE: CPU reference is a deterministic rasterizer; accepted tolerance is big>2/255 == 0 (same as MeshEmu tests/compare.py).') }

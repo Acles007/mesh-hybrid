@@ -1,5 +1,7 @@
 // src/dxil/llvm_ir.h — porte C++ de refs/MeshEmu/converter/convert.py (ABI v10)
 // + refs/MeshEmu/conv/src/ir.rs, con saneamiento NaN/Inf obligatorio.
+// Hito 5B (ABI 11): FAST compacted con indices R16/R32 y args DrawIndexed por
+// grupo (wave ops + atomicAdd unico por wave).
 // Interno de mesh_dxil (no forma parte del contrato público).
 #pragma once
 
@@ -50,6 +52,8 @@ struct Meta {
     long long idx_region = 0;
     std::map<long long, long long> layout;
     bool tail_fill = false;
+    bool compacted = false;
+    long long index_size = 4;  // tamano del indice de salida en scratch (ABI 11)
 };
 
 struct MsConvertResult {
@@ -74,9 +78,12 @@ std::optional<std::string> VsModeBlocker(const std::string& ms_ll);
 // sanitize_nan=false omite las comprobaciones/selects de finitud en los
 // storeVertexOutput (solo usado por la variante FAST NanFreeFast verificada).
 VsConvertResult ConvertMsToVs(const std::string& ms_ll, bool sanitize_nan = true);
+// compacted=true (solo index_only): ruta FAST ABI 11 con indices R16/R32
+// compactados (sin relleno degenerado) y argumentos DrawIndexed por grupo.
 MsConvertResult ConvertMs(const std::string& ms_ll, const std::vector<SigElem>* ps_inputs,
                           bool index_only, long long max_prims_override = 0,
-                          bool sanitize_nan = true);
+                          bool sanitize_nan = true, bool compacted = false,
+                          int index_size = 4);
 std::string GenVs(const Meta& meta, const std::vector<SigElem>& ms_outputs,
                   const std::vector<SigElem>* ps_inputs);
 std::vector<std::string> CheckLinkage(const std::string& vs_ll, const std::string& ps_ll);

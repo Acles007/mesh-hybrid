@@ -46,7 +46,7 @@ KVERTEX_ATTR_TANGENT = 1 << 3
 KVERTEX_ATTR_BITANGENT = 1 << 4
 KVERTEX_ATTR_KNOWN_MASK = 0x1F
 
-KCONVERT_ABI_CURRENT = 10
+KCONVERT_ABI_CURRENT = 11
 
 # Alias con los nombres exactos de shared/mesh_registry.h (k* camelCase).
 kMregMagic = KREG_MAGIC

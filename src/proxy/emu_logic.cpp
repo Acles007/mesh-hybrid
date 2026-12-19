@@ -9,6 +9,13 @@ inline uint64_t Fold(uint64_t h, uint64_t v) {
     return registry::Mix64(h ^ registry::Mix64(v + 0x9E3779B97F4A7C15ull));
 }
 
+// Hito 5B (ABI 11): constantes de contrato (mismas que mh::dxil; emu_logic es
+// pura y no incluye dxil_converter.h para poder testearse aislada).
+constexpr uint64_t kFastScratchCap = 256ull << 20;
+constexpr uint64_t kFastMaxGroupsCap = 3264ull;
+constexpr uint32_t kExpectedDrawArgsOffset = 256u << 20;
+constexpr uint32_t kExpectedTrashOffset = (256u << 20) + (64u * 1024u);
+
 }  // namespace
 
 uint64_t HashDispatchPattern(const DispatchPattern& p) noexcept {
@@ -74,6 +81,13 @@ const char* FastRejectName(FastReject r) noexcept {
     case FastReject::kParsedMetaMismatch: return "parsed_meta_mismatch";
     case FastReject::kVariantSizeMismatch: return "variant_size_mismatch";
     case FastReject::kFlagsFallbackRequired: return "flags_fallback_required";
+    case FastReject::kFastIndexSizeInvalid: return "fast_index_size_invalid";
+    case FastReject::kFastIndexR16Mismatch: return "fast_index_r16_mismatch";
+    case FastReject::kFastCompactedInvalid: return "fast_compacted_invalid";
+    case FastReject::kFastLayoutMismatch: return "fast_layout_mismatch";
+    case FastReject::kMetaOffsetsMismatch: return "meta_offsets_mismatch";
+    case FastReject::kFallbackIndexSizeInvalid: return "fallback_index_size_invalid";
+    case FastReject::kFallbackFlagsInvalid: return "fallback_flags_invalid";
     }
     return "unknown";
 }
@@ -108,6 +122,17 @@ FastReject ValidateFastVariant(const FastCheckInput& in) noexcept {
         return FastReject::kMetaLayoutHashMismatch;
     if (!in.fastAvailable) return FastReject::kFastNotAvailable;
     if (!in.fastIndexOnly) return FastReject::kFastNotIndexOnly;
+    // Hito 5B (ABI 11): index_size de FAST en {2,4}; INDEX_R16 exige
+    // AVAILABLE|INDEX_ONLY, COMPACTED e index_size==2; sin INDEX_R16 exige
+    // index_size==4 (R32 legacy non-compacted).
+    if (in.fastIndexSize != 2 && in.fastIndexSize != 4) return FastReject::kFastIndexSizeInvalid;
+    if (in.fastIndexR16) {
+        if (!in.fastAvailable || !in.fastIndexOnly) return FastReject::kFastIndexR16Mismatch;
+        if (!in.fastCompacted) return FastReject::kFastIndexR16Mismatch;
+        if (in.fastIndexSize != 2) return FastReject::kFastIndexR16Mismatch;
+    } else if (in.fastIndexSize != 4) {
+        return FastReject::kFastIndexR16Mismatch;
+    }
     if (in.actualCsSize == 0 || in.actualVsSize == 0 || in.actualCsSize != in.fastCsSize ||
         in.actualVsSize != in.fastVsSize)
         return FastReject::kVariantSizeMismatch;
@@ -142,6 +167,35 @@ FastReject ValidateFastVariant(const FastCheckInput& in) noexcept {
     if (in.fastMaxGroups == 0) return FastReject::kMetaVertsMismatch;
     // idx_region (alineado) debe caber en el scratch de indices.
     if (static_cast<uint64_t>(in.fastIdxRegion) > (256ull << 20)) return FastReject::kMetaVertsMismatch;
+    // Hito 5B (ABI 11): offsets de la region de argumentos indirectos/trash.
+    if (in.fastDrawArgsOffset != kExpectedDrawArgsOffset || in.fastTrashOffset != kExpectedTrashOffset)
+        return FastReject::kMetaOffsetsMismatch;
+    // Layout FAST compacted (AVAILABLE|INDEX_ONLY|COMPACTED|INDEX_R16):
+    // idx_bytes_por_grupo = max_prims * 3 * index_size
+    // limit = kMaxFastGroups (3264); si index_size==2 (R16) se acota ademas a
+    // 65536 / max_verts (los indices de salida R16 son gv+v locales al chunk
+    // con gv = g_local*max_verts, deben caber en uint16).
+    // max_groups = min(kScratchCap / idx_bytes, limit)
+    // idx_region = align256(max_groups * idx_bytes) <= kScratchCap
+    if (in.fastCompacted) {
+        if (!in.fastAvailable || !in.fastIndexOnly) return FastReject::kFastCompactedInvalid;
+        const uint64_t idxBytes = static_cast<uint64_t>(in.fastMaxPrims) * 3ull *
+                                  static_cast<uint64_t>(in.fastIndexSize);
+        if (idxBytes == 0) return FastReject::kFastLayoutMismatch;
+        uint64_t limit = kFastMaxGroupsCap;
+        if (in.fastIndexSize == 2) {
+            if (in.fastMaxVerts == 0 || in.fastMaxVerts > 65536) return FastReject::kFastLayoutMismatch;
+            const uint64_t r16Limit = 65536ull / static_cast<uint64_t>(in.fastMaxVerts);
+            if (r16Limit < limit) limit = r16Limit;
+        }
+        uint64_t expectedGroups = kFastScratchCap / idxBytes;
+        if (expectedGroups > limit) expectedGroups = limit;
+        if (static_cast<uint64_t>(in.fastMaxGroups) != expectedGroups) return FastReject::kFastLayoutMismatch;
+        const uint64_t rawBytes = expectedGroups * idxBytes;
+        const uint64_t idxRegion = (rawBytes + 255ull) & ~255ull;
+        if (idxRegion > kFastScratchCap) return FastReject::kFastLayoutMismatch;
+        if (static_cast<uint64_t>(in.fastIdxRegion) != idxRegion) return FastReject::kFastLayoutMismatch;
+    }
     return FastReject::kNone;
 }
 
@@ -162,6 +216,12 @@ FastReject ValidateFallbackVariant(const FallbackCheckInput& in) noexcept {
     if (in.fallbackMaxGroups == 0) return FastReject::kMetaVertsMismatch;
     if (in.fallbackNumThreadsX == 0 || in.fallbackNumThreadsY == 0 || in.fallbackNumThreadsZ == 0)
         return FastReject::kMetaNumThreadsMismatch;
+    // Hito 5B (ABI 11): FALLBACK siempre index_size==4 y sin R16/COMPACTED.
+    if (in.fallbackIndexSize != 4) return FastReject::kFallbackIndexSizeInvalid;
+    if (in.fallbackIndexR16 || in.fallbackCompacted) return FastReject::kFallbackFlagsInvalid;
+    if (in.fallbackDrawArgsOffset != kExpectedDrawArgsOffset ||
+        in.fallbackTrashOffset != kExpectedTrashOffset)
+        return FastReject::kMetaOffsetsMismatch;
     // M4: acotar vertexBytes y comprobar idx_region + maxGroups*maxVerts*
     // vertexBytes <= scratchCap por division segura (sin overflow uint64).
     if (in.fallbackVertexBytes < 4 || in.fallbackVertexBytes > 4096 ||

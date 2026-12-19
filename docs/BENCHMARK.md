@@ -1,60 +1,229 @@
-# Benchmark: `mesh-hybrid` vs `MeshEmu` original
+# Benchmark: `mesh-hybrid` vs `MeshEmu` original — Hito 5B (ABI 11)
 
-> Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json).
+> Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json)
+> (secciones `standard`, `large` y `coldstart` con agregados, medianas y evidencia
+> por configuración; los datos detallados por repetición y logs se regeneran con el script).
 > Script reproducible: [`scripts/run_benchmark.ps1`](../scripts/run_benchmark.ps1).
-> Fecha: 2026-12-18. Host: Windows 10 IoT Enterprise LTSC 19044, GPU **AMD Radeon (TM) Graphics** (iGPU, `MeshShaderTier=0` real, sin mesh shaders hardware).
-> Última ejecución completa: `2026-12-18T21:15:53Z` (N=1000, warmup=200, 5 repeticiones intercaladas) con `build/bin/Release/d3d12.dll` sha256 `f6fc8607b6898eed879bd50747f7f293d37c0c3789082904ff65c3ccedcc526c` y MeshEmu `0.3.1-beta` sha256 `152034c181430e84e2a63d11b42164a357cc4cbdaffb5c59b22bc7d9b70d5e4d`.
+> Última ejecución fresca (3 modos en secuencia, código final Hito 5B/ABI 11):
+> `2026-12-19T05:05:30Z` (Standard), `2026-12-19T05:06:18Z` (Large) y
+> `2026-12-19T05:06:55Z` (ColdStart). Host: Windows 10 IoT Enterprise LTSC 19044,
+> GPU **AMD Radeon (TM) Graphics** (iGPU, `MeshShaderTier=0` real, sin mesh shaders
+> hardware; Agility SDK `D3D12Core.dll` 1.618.3, SM 6.7 expuesto).
+> DLL del proxy: `build/bin/Release/d3d12.dll` sha256
+> `c344ef8fecd94b6656629a9c82cd2aabd787941457efddc0f80f35251f2667e2`
+> (`mesh_warmer.exe` sha256 `0063634e64fdaa436bb2b7b272311635aedf6f2d3c357d89fc4e6538275e015a`).
+> MeshEmu de referencia: `refs/MeshEmu` `0.3.1-beta` (ABI v10).
 
-## Resumen
+## Resumen ejecutivo
 
-Mismo harness, mismos shaders, misma escena, misma GPU y mismo runtime (Agility SDK `D3D12Core.dll` 1.618.3) para las 4 configuraciones:
+Mismo harness, mismos shaders (`ms_game.hlsl` + `ps_simple.hlsl`), mismo host y mismo
+runtime Agility 1.618.3 para todas las configuraciones. Resultado honesto de esta
+pasada (el host estuvo ruidoso: un `powershell.exe` externo de otra sesión consumía
+~100 % de un núcleo y RTSS/Afterburner estaban cargados; los valores absolutos de
+Standard salieron ~7× más altos que en una pasada silenciosa previa, así que deben
+compararse sobre todo los **deltas relativos intra-pasada**):
 
-| Configuración | Variante verificada | Mediana µs/dispatch | Media ± std | ms/frame eq | FPS eq | Δ vs MeshEmu VS | Δ vs MeshEmu FB | Δ vs mh FALLBACK | CPU µs/dispatch | Píxeles |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `meshemu_vs` | MeshEmu VS-mode (index-only CS + mesh como VS) | 14.32 | 14.30 ± 0.50 | 0.014323 | 69 816 | 0.00 % | −5.44 % | −9.66 % | 1.47 | PASS |
-| `meshemu_fallback` | MeshEmu fallback forzado (`MESHEMU_NO_VS_MODE=1`) | 15.15 | 18.33 ± 8.11 | 0.015147 | 66 020 | +5.75 % | 0.00 % | −4.47 % | 1.43 | PASS |
-| `mh_fallback` | mesh-hybrid FALLBACK (sin registro) | 15.86 | 16.44 ± 2.18 | 0.015855 | 63 070 | +10.70 % | +4.68 % | 0.00 % | 2.13 | PASS |
-| `mh_fast` | mesh-hybrid FAST (`STATIC_FAST_PATH`, registro, NanFreeFast) | 15.52 | 15.94 ± 1.32 | 0.015522 | 64 425 | +8.37 % | +2.48 % | −2.10 % | 2.13 | PASS |
+- **Ancho de banda (escena `Large`, 27×30 = 810 grupos, ~10× la escena clásica):**
+  la variante FAST compactada con índices `R16_UINT` y `ExecuteIndirect(DRAW_INDEXED)`
+  por grupo es **−56.04 % en GPU** frente a `mh_fallback` (66.24 vs 150.70 µs/dispatch),
+  **−56.36 %** frente a `MeshEmu fallback` (151.81 µs) y **−20.10 %** frente a
+  `MeshEmu VS-mode` (82.91 µs), con la misma imagen byte a byte que el resto de
+  configuraciones (`pixel_hash=0x46d12c32f7bd7fad`, cobertura 50 821). La ventaja de
+  FAST compactado R16 es clara y reproducible en este workload.
+- **Escena clásica `Standard` (9×9 = 81 grupos):** en esta pasada ruidosa `mh_fast`
+  quedó 107.81 µs/dispatch (**−17.54 %** frente a `MeshEmu VS` 130.75 y **−18.21 %**
+  frente a `mh_fallback` 131.82), pero con alta dispersión (`mh_fast` rep5=39.14 µs
+  como outlier; std=35.79). En la pasada silenciosa previa (03:51Z) los valores fueron
+  ~14–16 µs y `mh_fast` quedó +8.91 % frente a `MeshEmu VS` y −2.65 % frente a
+  `mh_fallback`. El orden relativo FAST vs FALLBACK es pequeño en 81 grupos; no usar
+  el porcentaje de esta pasada como concluyente.
+- **ColdStart (creación de PSO + primer frame, 5 procesos frescos):** `mesh-hybrid`
+  sigue siendo más lento creando PSO que `MeshEmu` (mediana **11.36 ms** precalentado
+  con `pso_cache.bin` y **18.59 ms** en frío vs **1.88 ms** de `MeshEmu` en esta
+  pasada), porque crea varios PSOs emulados (CS/VS FAST y FALLBACK + stand-in) y
+  compila shaders traducidos. El `CachedPSO` de los PSOs compute (generado por
+  `mesh_warmer.exe`) sí se consume de forma efectiva (`emu: pso_cache hit` ×2 por rep,
+  10 hits totales, 0 rechazados, 0 ignorados) y reduce la mediana de creación de PSO
+  **−38.88 %** frente a la misma build sin cache en esta pasada (en la pasada previa
+  silenciosa fue −5.78 %; ambas direcciones favorables, magnitud ruidosa por outliers).
 
-Δ % = `(config − baseline) / baseline × 100`; negativo = más rápido que la baseline. `ms/frame` = `gpu_us_per_dispatch / 1000`; `FPS eq = 1000 / ms/frame`. La repetición `meshemu_fallback` rep1 tuvo un outlier de 32.77 µs (de ahí su media/std alta; la mediana es 15.15 µs).
+## 1. Modo `Standard` — 9×9 grupos, direct DispatchMesh
 
-**Conclusión honesta (ejecución 21:15:53Z):** `mesh-hybrid FAST` queda **+8.37 % en GPU** respecto a `MeshEmu VS-mode` (15.52 vs 14.32 µs/dispatch) y −2.10 % respecto a su propio FALLBACK; en CPU consume **2.13 µs/dispatch** frente a **1.47 µs** de MeshEmu. Frente al baseline original de la release (47.93 µs GPU / 27.66 µs CPU de `mh_fast`), la mejora es muy grande sobre todo en CPU (~27.7 → ~2.1 µs/dispatch, ~13×): la Fase 1 sacó la captura/telemetría del hot path (captura opt-in OFF por defecto) y la Fase 2 añadió la variante FAST `NAN_FREE_FAST` para assets verificados finitos, caché por `ClState`, binds invariantes izados y reserva del upload ring O(chunks). Las 4 configuraciones producen la **misma imagen byte a byte** (`pixel_hash=0xc8ac65937b9d7649`, 51 044 píxeles cubiertos), validada contra una referencia CPU determinista con el criterio de `refs/MeshEmu/tests/compare.py` (`max_channel_delta=1/255`, `big>2/255 = 0`).
+`-Mode Standard -Frames 1000 -Repeats 5 -Warmup 200` (`generated_at_utc=2026-12-19T05:05:30Z`).
+5 repeticiones intercaladas, timestamp queries GPU alrededor del bucle de 1000 dispatches.
 
-**Variancia del iGPU (importante):** el estado de reloj/power del iGPU provoca mucha varianza entre ejecuciones completas idénticas (misma DLL/shaders/`pixel_hash`). En la misma sesión de benchmark se observaron: `20:23:26Z` ~14.8–15.5 µs GPU (`mh_fast` 14.82 / `meshemu_vs` 15.24, −2.7 %), `20:42:02Z` ~14.2–16.1 µs (`mh_fast` 15.19 / `meshemu_vs` 14.34, +5.9 %) y `21:15:53Z` (reportada arriba) ~14.3–15.9 µs (`mh_fast` 15.52 / `meshemu_vs` 14.32, +8.4 %). En una pasada más lenta con la DLL previa se midieron ~38.5–39.0 µs para las 4 configuraciones. Usar los **deltas relativos dentro de cada pasada** y no comparar µs absolutos entre sesiones; la conclusión robusta es que el GPU de `mesh-hybrid` está en el mismo orden que MeshEmu (±~9 % según pasada) y que el CPU bajó ~13× respecto al baseline original.
+| Configuración | Variante verificada | GPU µs/disp (mediana) | Media ± std | Δ vs MeshEmu VS | Δ vs MeshEmu FB | Δ vs mh FALLBACK | CPU µs/disp | Píxeles |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `meshemu_vs` | MeshEmu VS-mode | 130.75 | 126.74 ± 10.52 | 0.00 % | −0.32 % | −0.82 % | 1.55 | PASS |
+| `meshemu_fallback` | MeshEmu fallback forzado | 131.16 | 125.61 ± 9.64 | +0.32 % | 0.00 % | −0.50 % | 1.58 | PASS |
+| `mh_fallback` | mesh-hybrid FALLBACK (sin registro) | 131.82 | 128.48 ± 8.69 | +0.82 % | +0.50 % | 0.00 % | 2.50 | PASS |
+| `mh_fast` | mesh-hybrid FAST ABI11 (`compacted=1 index_r16=1 idx_size=2`) | 107.81 | 97.67 ± 35.79 | −17.54 % | −17.81 % | −18.21 % | 2.53 | PASS |
+
+Evidencia de variante (`capture.jsonl`): `mh_fast` con `variant=FAST ... compacted=1
+index_r16=1 idx_size=2`, `from_cache=1 nan_free=1 fast_flags=0x1c3
+(AVAILABLE|INDEX_ONLY|NAN_FREE_FAST|INDEX_R16|COMPACTED)`, `layout_hash=0x983fa4a8d7cae8a3`,
+`artifact_crc32=0x55405bfb`, `mesh_group_id=1337`, `max_groups=1024`, `idx_region=774144`;
+`prewarm_nanfree/failed/` conserva el fallo esperado `artifact_crc_mismatch` previo a
+regenerar el registro; `logs/failed/` vacío en warmup final y reps (`skipped=0`).
+Las 4 configuraciones producen la **misma imagen** (`pixel_hash=0xc8ac65937b9d7649`,
+cobertura 51 044) validada contra la referencia CPU determinista
+(`hash=0x878a633aa52341e1`, 7 650 triángulos, `max_channel_delta=1/255`, `big>2/255=0`).
+
+## 2. Modo `Large` — 27×30 = 810 grupos (~10×)
+
+`-Mode Large -Frames 1000 -Repeats 5 -Warmup 200` (`generated_at_utc=2026-12-19T05:06:18Z`).
+Misma escena/harness con `HARNESS_GRID_X=27`, `HARNESS_GRID_Y=30` y transformación
+escalada; referencia CPU determinista para 27×30 (`hash=0x294ff2e9ccc564e7`,
+cobertura 50 821, 76 260 triángulos).
+
+| Configuración | Variante verificada | GPU µs/disp (mediana) | Media ± std | Δ vs MeshEmu VS | Δ vs MeshEmu FB | Δ vs mh FALLBACK | CPU µs/disp | Píxeles |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `meshemu_vs` | MeshEmu VS-mode | 82.91 | 83.14 ± 8.83 | 0.00 % | −45.38 % | −44.98 % | 1.58 | PASS |
+| `meshemu_fallback` | MeshEmu fallback forzado | 151.81 | 153.88 ± 9.59 | +83.10 % | 0.00 % | +0.74 % | 1.53 | PASS |
+| `mh_fallback` | mesh-hybrid FALLBACK (sin registro) | 150.70 | 151.42 ± 4.62 | +81.76 % | −0.74 % | 0.00 % | 2.42 | PASS |
+| `mh_fast` | mesh-hybrid FAST ABI11 (`compacted=1 index_r16=1 idx_size=2`) | 66.24 | 67.90 ± 2.82 | **−20.10 %** | **−56.36 %** | **−56.04 %** | 2.37 | PASS |
+
+Con 810 grupos la escritura/lectura de índices domina el coste GPU: FAST compactado
+R16 escribe 6 B/triángulo en lugar de 12 B/triángulo, elimina el relleno degenerado
+(90/98 primitivas vivas por grupo) y usa un `ExecuteIndirect(DRAW_INDEXED)` con
+argumentos por grupo en vez de un draw fijo. Las 4 configuraciones producen la misma
+imagen byte a byte (`pixel_hash=0x46d12c32f7bd7fad`, cobertura 50 821; `big>2/255=0`,
+`max_channel_delta=1/255`). Evidencia ABI11 de `mh_fast` (`compacted=1 index_r16=1
+idx_size=2`, `fast_flags=0x1c3`) comprobada en warmup y en cada repetición; `failed/`
+vacío y `skipped=0`.
+
+## 3. Modo `ColdStart` — creación de PSO + primer frame
+
+`-Mode ColdStart -Repeats 5` (`generated_at_utc=2026-12-19T05:06:55Z`). Cada repetición
+es un **proceso fresco**; harness en modo `cold` (1 frame, sin warmup,
+`CreatePipelineState` cronometrado y primer frame medido con fence/timestamp).
+Referencia CPU 9×9; todas las repeticiones PASS (`pixel_hash=0xc8ac65937b9d7649`,
+cobertura 51 044). `meshemu_cold` prepara su conversión una vez y arranca sin caché PSO
+persistente. `mh_prewarmed` y `mh_cold` usan bundle ABI11 + registro NanFree;
+`mh_prewarmed` ejecuta antes `mesh_warmer.exe --sdk-version 618 --sdk-path .\D3D12\`
+(4/4 PSOs compilados, `pso_cache.bin` con 2 entradas compute: `cs_fast` y
+`cs_fallback`) y copia `cache/pso_cache.bin`; `mh_cold` no copia `pso_cache.bin`.
+`pso_cache.bin` sha256 `3d924ac944516d564021c82bd68f7690a663adbcf2c4aba0d883acc7949a4ea1`.
+
+| Configuración | PSO create ms (mediana) | Media ± std | Primer frame ms (mediana) | GPU 1er dispatch ms (mediana) | Grabación ms (mediana) | Δ PSO vs MeshEmu | Δ vs `mh_cold` | Píxeles |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `meshemu_cold` | 1.883 | 1.524 ± 0.539 | 0.734 | 0.182 | 36.598 | 0.00 % | — | PASS |
+| `mh_prewarmed` | 11.360 | 17.618 ± 13.645 | 0.795 | 0.196 | 32.770 | +503.37 % | **−38.88 %** | PASS |
+| `mh_cold` | 18.587 | 24.421 ± 23.300 | 0.720 | 0.196 | 46.756 | +887.21 % | 0.00 % | PASS |
+
+Notas de medida:
+- La primera repetición de cada configuración `mesh-hybrid` mostró un outlier alto en
+  `pso_create_ms` (`mh_cold` rep1=65.05 ms, `mh_prewarmed` rep1=41.38 ms), de ahí que
+  las medias sean mucho mayores que las medianas; la comparación debe hacerse con
+  medianas.
+- `mh_prewarmed` registró en cada repetición `emu: pso_cache cargado` (2 entradas) y
+  `emu: pso_cache hit` para `cs_fast`/`cs_fallback` (10 hits totales en 5 reps),
+  `0` rechazados y `0` ignorados. El cache solo persiste blobs **compute**: el stream
+  gfx del warmer es sintético y no coincide con los subobjetos reales del juego, por
+  lo que los blobs gfx se rechazaban con `0x80070057`; se decidió no persistirlos y
+  mantenerlos en la ruta fail-safe (los PSO gfx se siguen calentando/compilando en el
+  warmer y el commit de caché del driver).
+- En esta pasada ruidosa las métricas de `first_frame`/`record` están dominadas por
+  la grabación CPU y el ruido del host; lo robusto es que `CachedPSO` se aplica
+  realmente (hits CS, sin rechazos) y que la creación de PSO de `mesh-hybrid` sigue
+  siendo notablemente más lenta que `MeshEmu` por el coste de crear varios PSOs
+  emulados y compilar shaders traducidos.
+- Referencia de una pasada silenciosa previa (03:51Z): `meshemu_cold` 0.880 ms,
+  `mh_prewarmed` 8.500 ms (−5.78 % vs `mh_cold` 9.021 ms); mismo orden y dirección.
 
 ## Metodología
 
-- **Harness:** `scripts/bench_harness.cpp` (D3D12 standalone, MSVC + `d3d12.lib dxgi.lib`), basado en el enfoque de `refs/MeshEmu/tests/harness.cpp`: escena de 9×9 grupos de mesh shader, render target 256×256 RGBA8, `DispatchMesh` directo N veces en una command list, warmup separado y **timestamp queries GPU** (`EndQuery` antes/después del loop) para aislar el coste GPU de los dispatches. Reporta `gpu_ms_total`, `gpu_us_per_dispatch`, `cpu_ms_total` (grabación), `wall_ms_total`, `pixel_hash` y cobertura.
-- **Shaders:** `ms_game.hlsl` (`HARNESS_MS_GAME=1`, 128 threads, thread t escribe vertex t) + `ps_simple.hlsl`, compilados con DXC 1.9.2602.17 (`ms_6_6` / `ps_6_6`). Es el shader de forma de juego de MeshEmu y la misma RS (`b0: 5 dwords MESH`, `b1: 1 dword index_size=4`, flags `DENY_*`) para las 4 configuraciones.
-- **Workload:** `direct`, `N=1000` dispatches medidos por repetición, `warmup=200`, **5 repeticiones intercaladas** por configuración. `baseEnv` del script limpia `MESH_HYBRID_CAPTURE`, `MESH_HYBRID_DUMP`, `MESH_HYBRID_REGISTRY`, `MESH_HYBRID_STRICT_NAN` y el resto de overrides para que el entorno del host no contamine las medidas.
-- **Variantes verificadas en logs** (no solo asumidas):
-  - `meshemu_vs`: `convert.py` → `VS mode (mesh shader as vertex shader, index-only CS)` y `meshemu.log` → `mesh PSO ... -> emulated`.
-  - `meshemu_fallback`: conversión con `MESHEMU_NO_VS_MODE=1` en caché separada → `fallback (disabled): 24B/vertex`.
-  - `mh_fallback`: warmup con captura ON → `variant=FALLBACK`, `mesh_group_id=0`, `fast=0 fallback=1`, `ConvertMeshShader ... from_cache=0 allow_fast=1 force_fallback=0 nan_free=0 fast_flags=0x7 fast_bytes=4812/5164 fallback_bytes=5376/3996`; sin registro (`registry no cargado (fallback total)`). Reps con captura OFF (`proxy_attach=1`, `session_start=1`, `dispatch_events=0`, `pso_failed=0`) y `failed/` vacío.
-  - `mh_fast`: generación de bundle sanitizado → prewarm con el registro antiguo que fuerza reconversión atómica a NanFreeFast (`from_cache=0 allow_fast=1 force_fallback=0 nan_free=1 fast_flags=0x43 fast_bytes=4812/4688`) → regeneración de `mesh_registry.bin` con `scripts/bench_make_registry.py` (`layout_hash=0xf2b6adec211d240d`, `mesh_group_id=1337`, `STATIC_FAST_PATH`, `fast_flags=0x43`, `fast_nan_free=true`, `fast_nan_sanitized=false`, `fallback_flags=0x5`, `artifact_crc32=0x5d14d72a`, `entry_crc32=0xc986be4b`) → warmup final con captura ON (`from_cache=1 nan_free=1`, `variant=FAST`, `mesh_group_id=1337`, `registry cargado: entries=1`, `failed/` vacío). Reps con captura OFF (`proxy_attach=1`, `session_start=1`, `dispatch_events=0`, `pso_failed=0`) y `failed/` vacío.
-  - **Fallo esperado no fatal del prewarm:** antes de regenerar el registro, el `artifact_crc32` antiguo provoca `CreatePipelineState(fast_validation) reason=artifact_crc_mismatch` en `runs/mh_fast/logs/prewarm_nanfree/failed/`; el script lo documenta y solo exige `failed/` vacío en el warmup final y en las repeticiones.
-- **Referencia de píxeles:** en este host **WARP no soporta mesh shaders** (`MeshShaderTier=0`, `HighestShaderModel=0x62`, FL 12_2 no soportado incluso con Agility 1.618.3), así que `scripts/bench_reference.py` genera una referencia CPU determinista de la misma escena y compara con el criterio de `compare.py`. El script usa WARP automáticamente si el host lo soporta.
-- **Agility SDK:** con el runtime inbox de este Windows 10 la GPU expone SM 6.5 y `MeshEmu` v0.3.1 falla al crear su CS SM 6.6 (`E_INVALIDARG`). El harness opta a `D3D12\D3D12Core.dll` 1.618.3 (SM 6.7) tanto para `MeshEmu` como para `mesh-hybrid`; ambos proxies se ejecutan bajo el mismo runtime.
-- **Notas de Fase 1/2 (Hito 5A):**
-  - Fase 1: `MESH_HYBRID_CAPTURE`/`MESH_HYBRID_DUMP` son opt-in; con captura OFF se suprimen los eventos capture-only (`dispatch_mesh`, `pso`, `buffer_write`, etc.) pero `proxy_attach`/`session_start`, diagnósticos forzados (`DiagLog`) y fallos síncronos en `logs/failed/` siguen activos. Las repeticiones miden en ese modo; la evidencia de variante/registro/conversión se toma de la captura de warmup con captura ON.
-  - Fase 2: `kVariantFlagNanFreeFast=1<<6` (`fast_flags=0x43 = AVAILABLE|INDEX_ONLY|NAN_FREE_FAST`), `trust_asset_finite` solo desde entradas de registro `STATIC_FAST_PATH|ASSET_VERIFIED` sin deformación/fallback obligatorio, `MESH_HYBRID_STRICT_NAN=1` fuerza saneamiento siempre, bits reservados ≥7 rechazados, NanFree nunca en fallback, y un bundle NanFree no se reutiliza si el request no permite NanFree (se reconvierte y publica atómicamente el bundle sanitizado). El formato binario de `mesh_registry.bin` y `meta.bin` (v1, `convert_abi=10`) no cambia.
-  - Fail-safe multi-cola: solo se desactiva la emulación cuando otra cola distinta ejecuta realmente una command list con slots emulados; la mera creación de una cola directa auxiliar (p.ej. overlays como RTSS) no degrada la emulación.
-- **Validación de soporte ejecutada:** build Release limpio `/W4` con 0 errores/0 warnings; `ctest --test-dir build -C Release --output-on-failure` 1/1 PASS; `python -m unittest discover -s tests/python -v` 74 OK; `selftest.exe flags` y `selftest.exe topo` OK. Sample real `D3D12MeshletRender` vía `scripts/build_and_warm.ps1 -Config Release -SkipSampleExe`: `from_cache=1 nan_free=1`, `variant=FAST`, `dispatch_mesh=22 emulated=22 skipped=0`, `failed/` vacío, `SAMPLE OK`.
+- **Harness:** `scripts/bench_harness.cpp` (D3D12 standalone, MSVC + `d3d12.lib
+  dxgi.lib`), basado en `refs/MeshEmu/tests/harness.cpp`: escena de `GX×GY` grupos
+  (por defecto 9×9; `HARNESS_GRID_X/Y`), render target 256×256 RGBA8, `DispatchMesh`
+  directo N veces en una command list, warmup separado y timestamp queries GPU
+  (`EndQuery` antes/después del bucle) para aislar el coste GPU. `-Mode ColdStart`
+  usa el modo `cold` del harness: mide `CreatePipelineState`, grabación, submit/fence
+  del primer frame y timestamp queries alrededor del único `DispatchMesh`.
+- **Shaders:** `ms_game.hlsl` (`HARNESS_MS_GAME=1`, 128 threads, thread t escribe
+  vertex t; `numTris` 90/98 variables) + `ps_simple.hlsl`, compilados con DXC
+  1.9.2602.17 (`ms_6_6` / `ps_6_6`). Root signature del harness: `b0: 5 dwords MESH`,
+  `b1: 1 dword index_size=4` (evidencia por-draw), flags `DENY_*`.
+- **Referencia de píxeles:** WARP no soporta mesh shaders en este host
+  (`MeshShaderTier=0`, SM 6.2); `scripts/bench_reference.py` genera una referencia
+  CPU determinista parametrizada por `--grid-x/--grid-y` y compara con el criterio de
+  `refs/MeshEmu/tests/compare.py` (`max_channel_delta=1/255`, `big>2/255 = 0`).
+- **Entorno limpio:** `baseEnv` del script elimina `MESH_HYBRID_CAPTURE`,
+  `MESH_HYBRID_DUMP`, `MESH_HYBRID_REGISTRY`, `MESH_HYBRID_STRICT_NAN`,
+  `MESH_HYBRID_PSO_CACHE`, `MESHEMU_NO_VS_MODE` y overrides del host. Las
+  repeticiones miden con captura OFF; la evidencia de variante/registro/conversión
+  se toma de la captura de warmup con `MESH_HYBRID_CAPTURE=1`.
+- **Caché traducida ABI 11:** `cache/translated/v11/<layout_hash_hex16>/`; el
+  formato `mesh_registry.bin` v1 y `meta.bin` v1 no cambian (solo ABI 11 y flags
+  `INDEX_R16=1<<7`, `COMPACTED=1<<8`). La escena `ms_game` usa `max_verts=64,
+  max_prims=98`: `max_groups = min(3264, 65536/64) = 1024`, `idx_region = 774144`.
+- **Agility SDK:** este host Windows 10 expone SM 6.5 en el runtime inbox; el
+  harness y el sample optan a `D3D12\D3D12Core.dll` 1.618.3 (SM 6.7) y el warmer
+  recibe `--sdk-version 618 --sdk-path .\D3D12\` (con `D3D12Core.dll` junto a su exe
+  y en el staging) para que la identidad de runtime de `pso_cache.bin` coincida.
+- **Validación de resultados:** el script exige coincidencia de `pixel_hash`
+  dentro de cada configuración, PASS contra la referencia, evidencia ABI11
+  (`compacted=1 index_r16=1 idx_size=2`) en warmup y repeticiones, `from_cache=1
+  nan_free=1`, `logs/failed/` vacío y `pso_failed=0`. En `ColdStart` exige además
+  `emu: pso_cache cargado/hit`, `rechazado=0` e `ignorado=0` en cada repetición de
+  `mh_prewarmed`.
+
+## Validación de soporte ejecutada
+
+- Build Release limpio `/W4` con 0 errores / 0 warnings; `ctest --test-dir build -C
+  Release` 1/1 (`mesh_registry_tests`); `python -m unittest discover -s tests/python
+  -v` 76 OK; `python tools/registry_schema.py --selftest` OK; `selftest.exe
+  flags`/`topo` OK; `tools/dxil/smoke.py --selftest` OK (`i16=1 gv_i16=1 base0=1
+  wave=1 atomic=1 args_region=1`, `mg=1024 idxreg=774144`).
+- Sample real `D3D12MeshletRender` vía `scripts/build_and_warm.ps1 -Config Release`:
+  exit 0 / `SAMPLE OK`, warmer 4/4 PSOs con `commit=ok`, `pso_cache_written=true`
+  (`2` entradas CS tras la regeneración NanFree), sample `dispatch_mesh=22
+  emulated=22 skipped=0`, `variant=FAST compacted=1 index_r16=1 idx_size=2
+  chunks=3`, `from_cache=1 nan_free=1`, `failed/` vacío, `emu: pso_cache cargado`
+  + hits CS, `0` rechazados / `0` ignorados.
+- Los tres modos de `scripts/run_benchmark.ps1` (`Standard`, `Large`, `ColdStart`)
+  ejecutados completos con exit 0 en la pasada fresca `2026-12-19T05:05–05:06Z`.
 
 ## Reproducción
 
-Requisitos: VS/MSVC (C++20), CMake, Windows SDK con DXC, Python 3.10+, `refs/MeshEmu` clonado (ver README), Agility `D3D12Core.dll` 1.618.3 (caché de `scripts/build_and_warm.ps1` o `~/.nuget/packages/microsoft.direct3d.d3d12/1.618.3`).
+Requisitos: VS/MSVC (C++20), CMake, Windows SDK con DXC, Python 3.10+,
+`refs/MeshEmu` y `refs/D3D12MeshShaders` presentes, Agility `D3D12Core.dll` 1.618.3
+(caché de `scripts/build_and_warm.ps1` o paquete NuGet).
 
 ```powershell
-scripts/run_benchmark.ps1 -Frames 1000 -Repeats 5 -Warmup 200
+# Benchmark clásico 9x9
+scripts/run_benchmark.ps1 -Mode Standard -Frames 1000 -Repeats 5 -Warmup 200
+# Workload grande 27x30 (~10x grupos)
+scripts/run_benchmark.ps1 -Mode Large -Frames 1000 -Repeats 5 -Warmup 200
+# Creación de PSO + primer frame (procesos frescos)
+scripts/run_benchmark.ps1 -Mode ColdStart -Repeats 5
+# Sample real + pso_cache (build_and_warm)
+scripts/build_and_warm.ps1 -Config Release
 ```
 
-El script compila/copia todo en `build/bench/` (nunca modifica `refs/`), genera `build/bench/results.json` + `build/bench/summary.txt` y logs en `build/bench/logs/`. Comprueba que la variante esperada aparece en logs (`nan_free=1`, `fast_flags=0x43`, `from_cache=1` en warmup final; `from_cache=0 nan_free=1` en prewarm), que las reps tienen captura OFF con `proxy_attach`/`session_start` y `pso_failed=0`/`failed/` vacío, y que el `pixel_hash` coincide antes de aceptar cada resultado.
+Cada ejecución escribe `build/bench/results.json`, `build/bench/summary.txt` y logs
+en `build/bench/logs/`; nunca modifica `refs/`.
 
-## Interpretación y siguientes pasos
+## Limitaciones y siguientes pasos (Hito 5C)
 
-- **Corrección:** las 4 rutas son equivalentes píxel a píxel en este workload; no se observaron artefactos ni draws saltados (`skipped=0`, `logs/failed/` vacío en warmups/reps).
-- **Coste GPU:** con Fase 1/2, `mesh-hybrid` está en el mismo orden de magnitud que `MeshEmu` (±~9 % según la pasada del iGPU: −2.7 %, +5.9 % y +8.4 % en tres ejecuciones completas). En la última pasada `mh_fast` queda −2.10 % respecto a `mh_fallback`; la ganancia de NanFreeFast es modesta en este microbenchmark (VS FAST 4688 B vs 5164 B sanitizado y menos selects/checks), pero elimina el saneamiento por vértice en la ruta FAST verificada sin tocar el fallback, que sigue siempre saneado. Los binds izados y la eliminación de UAV barriers redundantes dejan el coste GPU a la par de MeshEmu; el estado de reloj/power del iGPU domina la variación absoluta.
-- **Coste CPU:** ~2.13 µs/dispatch en `mh_fast`/`mh_fallback` vs ~27.7 µs del baseline original (~13× menos) y ~1.45 µs de MeshEmu. El coste restante sobre MeshEmu es ~0.66 µs/dispatch (gestión de slots, restauración de estado y tracking de root args/CL); candidatos a siguiente iteración: reducir aún más el tracking por hook y el trabajo por dispatch en command lists con estado estable.
-- **FAST vs FALLBACK:** la escena de 81 grupos es pequeña; conviene repetir el benchmark con escenas/cargas mayores (p.ej. `D3D12MeshletRender` con muchos objetos y/o `ms_game` con más grupos) y con frames completos (clear/present), además de medir `ExecuteIndirect(DISPATCH_MESH)` cuando se emule.
-- **Caveats:** los números son microbenchmark de un iGPU con memoria compartida, no FPS de juego; no incluyen compilación de PSO ni warm-up de shaders (se mide el loop de dispatches ya convertido). La varianza de estado de reloj/power del iGPU es alta (~2.5× en tiempo GPU absoluto entre pasadas idénticas): usar los deltas relativos dentro de cada pasada y repetir antes de sacar conclusiones de rendimiento fino. No usar estos % como estimación directa de FPS en un juego.
+- **`ExecuteIndirect(DISPATCH_MESH)`**: implementado y con reset GPU del contador
+  para registros con alguna dimensión 0; no se ejecutó un benchmark de rendimiento
+  indirecto ni los samples `MeshletCull`/`DynamicLOD`/`MeshletInstancing` (el
+  primero usa AS y sigue rechazándose por contrato). Queda como cobertura de Hito 5C.
+- **CachedPSO gfx**: solo se persisten blobs compute; para cachear gfx offline haría
+  falta un sidecar con el stream completo de pipeline state del juego.
+- **`mesh_warmer` vs creación runtime**: el coste de `CreatePipelineState` en
+  `mesh-hybrid` sigue siendo mucho mayor que `MeshEmu` en este harness; el
+  `CachedPSO` ahorra una fracción significativa de mediana en creación de PSO.
+  Reducir el número de PSOs emulados/optimizar el orden de creación es la línea
+  natural de mejora.
+- **Varianza del iGPU y del host**: el estado de reloj/power del iGPU y la carga de
+  CPU del host provocan varianza entre pasadas idénticas (especialmente en escenas
+  pequeñas); usar deltas relativos intra-pasada y repetir en host silencioso. Las
+  métricas de `ColdStart` con 5 procesos son orientativas salvo las medianas de
+  creación de PSO y la evidencia de cache hits.
+- **Cuevas conocidas**: `VertexShader`/`gfx` sin `CachedPSO`; `ExecuteIndirect`
+  indirecto compactado descarta grupos por encima de `max_groups` (política
+  fail-safe MeshEmu); `MESH_HYBRID_NO_PSO_CACHE=1` deshabilita el cache PSO;
+  `pso_cache.bin` tiene cota práctica de 256 MiB (`LoadPsoCache` rechaza ficheros
+  mayores).

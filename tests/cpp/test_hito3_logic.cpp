@@ -165,7 +165,7 @@ FastCheckInput MakeValidFast() {
     f.entryClassification = static_cast<uint32_t>(mh::registry::MregClassification::STATIC_FAST_PATH);
     f.entryFlags = static_cast<uint32_t>(mh::registry::MregFlags::INDEX_ONLY_FASTPATH) |
                    static_cast<uint32_t>(mh::registry::MregFlags::ASSET_VERIFIED);
-    f.entryConvertAbi = 10;
+    f.entryConvertAbi = 11;
     f.entryMeshGroupId = 0x1234567890abcdefull;
     f.entryLayoutHash = 0xaaaa;
     f.entryMsHash = 0x1111;
@@ -182,8 +182,8 @@ FastCheckInput MakeValidFast() {
     f.entryOutputTopology = 3;
     f.convertOk = true;
     f.streamHasAs = false;
-    f.convertAbiCurrent = 10;
-    f.convertAbi = 10;
+    f.convertAbiCurrent = 11;
+    f.convertAbi = 11;
     f.computedLayoutHash = 0xaaaa;
     f.computedMsHash = 0x1111;
     f.computedPsHash = 0x2222;
@@ -199,7 +199,7 @@ FastCheckInput MakeValidFast() {
     f.metaMagic = 0x544D484D;
     f.metaVersion = 1;
     f.metaHeaderSize = 208;
-    f.metaConvertAbi = 10;
+    f.metaConvertAbi = 11;
     f.metaLayoutHash = 0xaaaa;
     f.metaBundleCrc32 = 0xdeadbeef;
     f.artifactCrc32 = 0xdeadbeef;
@@ -217,6 +217,12 @@ FastCheckInput MakeValidFast() {
     f.fastVsSize = 200;
     f.actualCsSize = 100;
     f.actualVsSize = 200;
+    // Hito 5B (ABI 11): FAST legacy non-compacted R32 por defecto.
+    f.fastIndexSize = 4;
+    f.fastIndexR16 = false;
+    f.fastCompacted = false;
+    f.fastDrawArgsOffset = 256u << 20;
+    f.fastTrashOffset = (256u << 20) + (64u * 1024u);
     return f;
 }
 
@@ -283,8 +289,8 @@ void TestFastFallbackValidation() {
     fb.metaMagic = 0x544D484D;
     fb.metaVersion = 1;
     fb.metaHeaderSize = 208;
-    fb.metaConvertAbi = 10;
-    fb.convertAbiCurrent = 10;
+    fb.metaConvertAbi = 11;
+    fb.convertAbiCurrent = 11;
     fb.metaLayoutHash = 0xaaaa;
     fb.computedLayoutHash = 0xaaaa;
     fb.fallbackAvailable = true;
@@ -315,6 +321,11 @@ void TestFastFallbackValidation() {
     fb.entryNumThreadsZ = 1;
     fb.entryOutputTopology = 3;
     fb.scratchCap = 256u << 20;
+    fb.fallbackIndexSize = 4;
+    fb.fallbackIndexR16 = false;
+    fb.fallbackCompacted = false;
+    fb.fallbackDrawArgsOffset = 256u << 20;
+    fb.fallbackTrashOffset = (256u << 20) + (64u * 1024u);
     Check(ValidateFallbackVariant(fb) == FastReject::kNone, "FALLBACK valido pasa");
     {
         // entry.geometry.vertex_stride: 0 es legitimo (provisional/VS mode);
@@ -399,6 +410,209 @@ void TestFastFallbackValidation() {
     Check(ChooseVariant(true, false, true) == VariantChoice::kFallback, "FALLBACK si fast no validado");
     Check(ChooseVariant(true, true, true) == VariantChoice::kFast, "FAST preferente sobre fallback");
     Check(ChooseVariant(false, false, false) == VariantChoice::kNone, "NONE sin variantes");
+}
+
+void TestFastCompactedValidation() {
+    using namespace mh::registry;
+    constexpr uint32_t kCap = 256u << 20;
+    constexpr uint32_t kDrawArgsOffset = 256u << 20;
+    constexpr uint32_t kArgsRegion = 64u * 1024u;
+    constexpr uint32_t kTrashOffset = kCap + kArgsRegion;
+    auto expectFast = [](FastCheckInput f, FastReject want, const char* what) {
+        const FastReject r = ValidateFastVariant(f);
+        if (r != want) {
+            std::fprintf(stderr, "FAIL hito3: %s (got %s want %s)\n", what, FastRejectName(r),
+                         FastRejectName(want));
+            ++g_failures;
+        }
+    };
+    auto makeCompactedR16 = [kDrawArgsOffset, kTrashOffset]() {
+        FastCheckInput f = MakeValidFast();
+        f.fastAvailable = true;
+        f.fastIndexOnly = true;
+        f.fastIndexSize = 2;
+        f.fastIndexR16 = true;
+        f.fastCompacted = true;
+        // R16 compacted: limit = min(3264, 65536 / max_verts); max_verts=64 -> 1024.
+        f.fastMaxGroups = 1024;
+        const uint64_t idxBytes = 126ull * 3ull * 2ull;  // 756
+        const uint64_t raw = 1024ull * idxBytes;         // 774144 (multiplo de 256)
+        f.fastIdxRegion = static_cast<uint32_t>((raw + 255ull) & ~255ull);
+        f.fastDrawArgsOffset = kDrawArgsOffset;
+        f.fastTrashOffset = kTrashOffset;
+        return f;
+    };
+
+    // FAST compacted R16 valido (max_groups = min(3264, 65536/64) = 1024).
+    {
+        const FastCheckInput f = makeCompactedR16();
+        Check(f.fastIdxRegion == 774144u, "fixture compacted R16 max_groups=1024 idx_region=774144");
+        Check(ValidateFastVariant(f) == FastReject::kNone, "FAST compacted R16 valido pasa");
+    }
+    // R16 compacted con max_verts=256: limit = 65536/256 = 256.
+    {
+        FastCheckInput f = makeCompactedR16();
+        f.entryMaxVerts = 256;
+        f.fastMaxVerts = 256;
+        f.parsedMaxVerts = 256;
+        f.fastMaxGroups = 256;
+        const uint64_t idxBytes = 126ull * 3ull * 2ull;  // 756
+        const uint64_t raw = 256ull * idxBytes;           // 193536 (multiplo de 256)
+        f.fastIdxRegion = static_cast<uint32_t>((raw + 255ull) & ~255ull);
+        Check(ValidateFastVariant(f) == FastReject::kNone, "FAST compacted R16 max_verts=256 -> max_groups=256");
+    }
+    // FAST compacted R32 valido (sin limite R16: max_verts=64 -> 3264).
+    {
+        FastCheckInput f = makeCompactedR16();
+        f.fastIndexR16 = false;
+        f.fastIndexSize = 4;
+        const uint64_t idxBytes = 126ull * 3ull * 4ull;  // 1512
+        const uint64_t raw = 3264ull * idxBytes;
+        f.fastIdxRegion = static_cast<uint32_t>((raw + 255ull) & ~255ull);
+        f.fastMaxGroups = 3264;
+        Check(ValidateFastVariant(f) == FastReject::kNone, "FAST compacted R32 valido pasa");
+    }
+    // index_size incoherente con INDEX_R16.
+    {
+        FastCheckInput f = makeCompactedR16();
+        f.fastIndexSize = 4;
+        expectFast(f, FastReject::kFastIndexR16Mismatch, "INDEX_R16 exige index_size==2");
+    }
+    // INDEX_R16 sin COMPACTED no es valido (solo compacted R16 usa indice 2).
+    {
+        FastCheckInput f = makeCompactedR16();
+        f.fastCompacted = false;
+        expectFast(f, FastReject::kFastIndexR16Mismatch, "INDEX_R16 sin COMPACTED rechazado");
+    }
+    {
+        FastCheckInput f = MakeValidFast();
+        f.fastIndexSize = 2;  // sin INDEX_R16
+        expectFast(f, FastReject::kFastIndexR16Mismatch, "index_size 2 sin INDEX_R16 rechazado");
+    }
+    {
+        FastCheckInput f = MakeValidFast();
+        f.fastIndexSize = 3;
+        expectFast(f, FastReject::kFastIndexSizeInvalid, "index_size fuera de {2,4} rechazado");
+    }
+    // max_groups > 3264 / formula de layout exacta.
+    {
+        FastCheckInput f = makeCompactedR16();
+        f.fastMaxGroups = 3265;
+        expectFast(f, FastReject::kFastLayoutMismatch, "compacted max_groups 3265 rechazado");
+        f.fastMaxGroups = 3263;
+        expectFast(f, FastReject::kFastLayoutMismatch, "compacted max_groups 3263 rechazado");
+    }
+    // R16 compacted: max_groups*max_verts no puede exceder 65536 (max_verts=64 -> 1024).
+    {
+        FastCheckInput f = makeCompactedR16();
+        f.fastMaxGroups = 1025;  // 1025*64 = 65600 > 65536
+        const uint64_t raw = 1025ull * 126ull * 3ull * 2ull;
+        f.fastIdxRegion = static_cast<uint32_t>((raw + 255ull) & ~255ull);
+        expectFast(f, FastReject::kFastLayoutMismatch, "R16 compacted max_groups*max_verts > 65536 rechazado");
+        f.fastMaxGroups = 3265;  // formula R16 tambien rechaza >3264
+        f.fastIdxRegion = 2467584u;
+        expectFast(f, FastReject::kFastLayoutMismatch, "R16 compacted max_groups 3265 rechazado");
+    }
+    {
+        FastCheckInput f = makeCompactedR16();
+        f.fastIdxRegion += 256u;
+        expectFast(f, FastReject::kFastLayoutMismatch, "compacted idx_region incoherente (>align) rechazado");
+        f.fastIdxRegion = 774144u - 256u;
+        expectFast(f, FastReject::kFastLayoutMismatch, "compacted idx_region incoherente (<align) rechazado");
+        f.fastIdxRegion = kCap + 256u;  // > cap: rechazado por rango del scratch
+        expectFast(f, FastReject::kMetaVertsMismatch, "compacted idx_region > scratchCap rechazado");
+    }
+    // Offsets ABI 11.
+    {
+        FastCheckInput f = makeCompactedR16();
+        f.fastDrawArgsOffset = 0x1234;
+        expectFast(f, FastReject::kMetaOffsetsMismatch, "draw_args_offset incoherente rechazado");
+        FastCheckInput f2 = makeCompactedR16();
+        f2.fastTrashOffset = (256u << 20) + 256u;  // offset ABI 10
+        expectFast(f2, FastReject::kMetaOffsetsMismatch, "trash_offset ABI10 rechazado");
+    }
+    // FALLBACK: index_size==4 y sin INDEX_R16/COMPACTED; offsets ABI 11.
+    {
+        FallbackCheckInput fb;
+        fb.convertOk = true;
+        fb.metaMagic = 0x544D484D;
+        fb.metaVersion = 1;
+        fb.metaHeaderSize = 208;
+        fb.metaConvertAbi = 11;
+        fb.convertAbiCurrent = 11;
+        fb.metaLayoutHash = 0xaaaa;
+        fb.computedLayoutHash = 0xaaaa;
+        fb.fallbackAvailable = true;
+        fb.fallbackMaxVerts = 64;
+        fb.fallbackMaxPrims = 126;
+        fb.fallbackVertexBytes = 32;
+        fb.fallbackMaxGroups = 100;
+        fb.fallbackIdxRegion = 100 * 126 * 12;
+        fb.fallbackNumThreadsX = 128;
+        fb.fallbackNumThreadsY = 1;
+        fb.fallbackNumThreadsZ = 1;
+        fb.fallbackCsSize = 100;
+        fb.fallbackVsSize = 200;
+        fb.actualCsSize = 100;
+        fb.actualVsSize = 200;
+        fb.entryPresent = true;
+        fb.entryMaxVerts = 64;
+        fb.entryMaxPrims = 126;
+        fb.entryNumThreadsX = 128;
+        fb.entryNumThreadsY = 1;
+        fb.entryNumThreadsZ = 1;
+        fb.entryOutputTopology = 3;
+        fb.scratchCap = kCap;
+        auto expectFb = [&fb](FallbackCheckInput f, FastReject want, const char* what) {
+            const FastReject r = ValidateFallbackVariant(f);
+            if (r != want) {
+                std::fprintf(stderr, "FAIL hito3: %s (got %s want %s)\n", what, FastRejectName(r),
+                             FastRejectName(want));
+                ++g_failures;
+            }
+        };
+        Check(ValidateFallbackVariant(fb) == FastReject::kNone, "FALLBACK ABI11 base valido");
+        {
+            FallbackCheckInput f = fb;
+            f.fallbackIndexR16 = true;
+            expectFb(f, FastReject::kFallbackFlagsInvalid, "R16 rechazado en FALLBACK");
+        }
+        {
+            FallbackCheckInput f = fb;
+            f.fallbackCompacted = true;
+            expectFb(f, FastReject::kFallbackFlagsInvalid, "COMPACTED rechazado en FALLBACK");
+        }
+        {
+            FallbackCheckInput f = fb;
+            f.fallbackIndexSize = 2;
+            expectFb(f, FastReject::kFallbackIndexSizeInvalid, "index_size!=4 rechazado en FALLBACK");
+        }
+        {
+            FallbackCheckInput f = fb;
+            f.fallbackDrawArgsOffset = kDrawArgsOffset + 20u;
+            expectFb(f, FastReject::kMetaOffsetsMismatch, "draw_args_offset FALLBACK incoherente");
+        }
+        {
+            FallbackCheckInput f = fb;
+            f.fallbackTrashOffset = kTrashOffset - 16u;
+            expectFb(f, FastReject::kMetaOffsetsMismatch, "trash_offset FALLBACK incoherente");
+        }
+    }
+    // Nombres de rechazo especificos (diagnostico logs/failed).
+    Check(std::string(FastRejectName(FastReject::kFastIndexSizeInvalid)) == "fast_index_size_invalid",
+          "FastRejectName kFastIndexSizeInvalid");
+    Check(std::string(FastRejectName(FastReject::kFastIndexR16Mismatch)) == "fast_index_r16_mismatch",
+          "FastRejectName kFastIndexR16Mismatch");
+    Check(std::string(FastRejectName(FastReject::kFastCompactedInvalid)) == "fast_compacted_invalid",
+          "FastRejectName kFastCompactedInvalid");
+    Check(std::string(FastRejectName(FastReject::kFastLayoutMismatch)) == "fast_layout_mismatch",
+          "FastRejectName kFastLayoutMismatch");
+    Check(std::string(FastRejectName(FastReject::kMetaOffsetsMismatch)) == "meta_offsets_mismatch",
+          "FastRejectName kMetaOffsetsMismatch");
+    Check(std::string(FastRejectName(FastReject::kFallbackIndexSizeInvalid)) == "fallback_index_size_invalid",
+          "FastRejectName kFallbackIndexSizeInvalid");
+    Check(std::string(FastRejectName(FastReject::kFallbackFlagsInvalid)) == "fallback_flags_invalid",
+          "FastRejectName kFallbackFlagsInvalid");
 }
 
 void TestChunking() {
@@ -521,6 +735,7 @@ int test_hito3_logic_main() {
     TestMsMeta();
     TestHashAndKey();
     TestFastFallbackValidation();
+    TestFastCompactedValidation();
     TestChunking();
     if (g_failures) {
         std::fprintf(stderr, "%d fallo(s) en test_hito3_logic\n", g_failures);

@@ -16,7 +16,7 @@
     bundle.crc32          CRC-32 IEEE del bundle en hex (8 chars + '\n')
 ```
 
-- `convert_abi = mh::registry::kConvertAbiCurrent` (10). Un cambio de ABI o de DXC invalida la caché.
+- `convert_abi = mh::registry::kConvertAbiCurrent` (10 en la redacción original del Hito 3; **11** vigente tras el Hito 5B, ver §6). Un cambio de ABI o de DXC invalida la caché.
 - `layout_hash_hex16`: 16 dígitos hex minúscula, `%016llx`, sin prefijo.
 - Escritura atómica: directorio temporal `<hash16>.tmp` + rename; si el bundle final
   ya existe con CRC válido, `ConvertMeshShader` lo carga (`from_cache=true`) y NO reconvierte.
@@ -368,3 +368,102 @@ uint32_t ConvertDumpDirectory(const std::wstring& log_dir,
 - `mesh_dxil` debe compilar con `MESH_HYBRID_WITH_DXC=1` y enlazar `dxc_sdk`
   (o cargar por COM; si se enlaza `dxcompiler.lib` sólo se usan
   `DxcCreateInstance`/interfaces, nunca `d3d12.lib` en el proxy).
+
+## 6. ABI 11 (Hito 5B) - FAST compacted + indices R16
+
+`MetaFile` sigue midiendo 208 B y `VariantMeta` 64 B; solo sube
+`kConvertAbiCurrent` a 11 (definido en `shared/mesh_registry.h`). Los bundles
+ABI 11 viven en `<cache_root>/v11/<layout_hash_hex16>/`.
+
+### Constantes (`src/dxil/dxil_converter.h`)
+
+```cpp
+inline constexpr uint32_t kScratchCap = 256u << 20;
+inline constexpr uint32_t kDrawArgsOffset = kScratchCap;
+inline constexpr uint32_t kIndirectDrawArgStride = 20u;      // DRAW_INDEXED_ARGUMENTS
+inline constexpr uint32_t kDrawArgsRegionBytes = 64u * 1024u;
+inline constexpr uint32_t kIndirectCountReserveBytes = 256u;
+inline constexpr uint32_t kMaxFastGroups =
+    (kDrawArgsRegionBytes - kIndirectCountReserveBytes) / kIndirectDrawArgStride; // 3264
+inline constexpr uint32_t kIndirectCountOffset =
+    kDrawArgsOffset + kDrawArgsRegionBytes - 16u;            // contador u32 escrito por CS
+inline constexpr uint32_t kTrashOffset = kScratchCap + kDrawArgsRegionBytes; // 256 MiB + 64 KiB
+```
+
+La region `[kDrawArgsOffset, kDrawArgsOffset + 64 KiB)` aloja hasta
+`kMaxFastGroups` records `D3D12_DRAW_INDEXED_ARGUMENTS` de 20 B por grupo en
+FAST compacted; los ultimos 64 B de la region (offset `-16`) contienen el
+contador `u32` de grupos (`min(dimx*dimy*dimz, max_groups)`). El scratch de
+basura se desplaza a `kScratchCap + 64 KiB` (antes `+256`).
+
+### Flags de `VariantMeta.flags`
+
+- Se anaden `kVariantFlagIndexR16 = 1u << 7` (indice de salida `uint16` en
+  scratch) y `kVariantFlagCompacted = 1u << 8` (primitivas vivas compactadas +
+  argumentos `DrawIndexed` por grupo).
+- Bits conocidos: 0..8 (`kKnownVariantFlagsMask = 0x1FF`); 9..31 reservados y
+  rechazados. `INDEX_R16` y `COMPACTED` solo se aceptan en FAST y exigen
+  `AVAILABLE|INDEX_ONLY`; nunca en FALLBACK.
+- `INDEX_R16` exige `COMPACTED` e `index_size == 2` (R16 solo existe en la ruta
+  compacted; sin `COMPACTED` el indice de salida es R32 e `index_size == 4`,
+  y sin `INDEX_R16` tambien 4). FALLBACK siempre `index_size == 4`.
+
+### `VariantMeta.index_size` (semantica ABI 11)
+
+Es el tamano del indice de **salida** en scratch: `fast` R16 compacted = 2;
+`fast` legacy non-compacted R32 = 4; `fallback` = 4 (sin cambios). No se
+compara con `MregGeometry.index_size` (ese es el de entrada del asset).
+
+### Layout de scratch
+
+- FAST compacted: `idx_bytes_por_grupo = max_prims * 3 * index_size`
+  (`6*max_prims` en R16, `12*max_prims` en R32 compacted), `vertex_bytes = 0`,
+  `limit = kMaxFastGroups`; en R16 `limit = min(limit, 65536 / max_verts)` (cota uint16),
+  `max_groups = min(kScratchCap / idx_bytes, limit)`,
+  `idx_region = align256(max_groups * idx_bytes)` (se decrementa `max_groups`
+  si `idx_region > kScratchCap`). El bloque fijo de cada grupo `g_local` empieza
+  en `g_local * idx_bytes` y almacena hasta `max_prims` triangulos compactados
+  (3 indices por primitiva, valores globales `g_local*max_verts + v`; en R16
+  `max_groups * max_verts <= 65536` por rango uint16).
+- FAST legacy non-compacted (fallback interno R32): formula ABI 10
+  (`idx_bytes = max_prims*12`, `vertex_bytes = 0`, `max_groups/idx_region` sin
+  cap de 3264) y relleno degenerado actual; flags sin `COMPACTED`/`INDEX_R16`.
+- FALLBACK: formula ABI 10 sin cambios (`idx_bytes = max_prims*12`,
+  `vtx_bytes = max_verts*vertex_bytes`, etc.).
+
+### Conversion FAST compacted (CS)
+
+- El CS (SM del MS, 6.5+) elimina `SetMeshOutputCounts` y no inserta relleno
+  degenerado. Thread 0 de cada grupo inicializa en `kDrawArgsOffset + g_local*20`
+  los 5 dwords `{0, 1, g_local*max_prims*3, 0, 0}` con
+  `rawBufferStore.i32` (mask 15 + mask 1; direccion `TRASH` si
+  `g >= max_groups`) y, para `g_local == 0 && tid == 0`, escribe el contador de
+  grupos en `kIndirectCountOffset`. Un `barrier(i32 80, i32 3)` fija la
+  visibilidad antes del cuerpo original.
+- Cada `emitIndices(p, v0, v1, v2)` se traduce a una reserva compacta:
+  `WaveActiveCountBits` (`waveAllOp` 135) + `WavePrefixCountBits`
+  (`wavePrefixOp` 136), un unico `atomicBinOp.i32` (opcode 78, add) por wave
+  sobre `IndexCountPerInstance` incrementando `3*liveLanes`, broadcast del
+  `old/3` con `WaveReadLaneFirst.i32` (opcode 118) desde el lane activo 0, y
+  `slot = basePrim + prefix` (con `slot < max_prims` y `g < max_groups`; si no,
+  escritura a `TRASH`). El bloque partido en el punto del emit reengancha las
+  phis aguas abajo a su continuacion.
+- R16: un `rawBufferStore.i16` (mask 7, align 2) en
+  `g_local*max_prims*6 + slot*6` con la terna `trunc i32 (gv + v) to i16`
+  (`gv = g_local*max_verts`), indice global 0..65535 (cota uint16).
+  `BaseVertexLocation` = 0 en los argumentos: D3D12 `SV_VertexID` no lo suma.
+  El CS activa en su metadata los
+  flags de shader de wave ops (`0x80000`) y `UseNativeLowPrecision` (`0x20`)
+  para `rawBufferStore.i16`; esto no altera `kVariantFlagNeedsLower16` ni el
+  FALLBACK.
+- R32 compacted (si se usa): `rawBufferStore.i32` (mask 7, align 4) en
+  `+ slot*12` con los mismos indices globales `gv + v`.
+- Si la generacion/ensamblado/validacion DXC de la ruta compactada falla, se
+  reintenta automaticamente la ruta FAST legacy R32 non-compacted actual y el
+  motivo queda en `reason`/`fastWhy`; si tampoco, FALLBACK.
+- `fast_vs` no cambia (`SV_VertexID = indice global =
+  g_local*max_verts + v` (`BaseVertexLocation = 0`). El proxy usa `ExecuteIndirect(DRAW_INDEXED)` con los
+  argumentos por grupo y `R16_UINT`/`R32_UINT` segun `INDEX_R16`.
+- Salvaguardas sin cambios: saneamiento NaN/Inf (FAST verificado puede omitirlo
+  con `NAN_FREE_FAST`; FALLBACK siempre sanea) y bajada `lower16` a 32-bit
+  antes de traducir.

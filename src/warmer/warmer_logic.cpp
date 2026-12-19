@@ -184,8 +184,8 @@ std::string UsageText() {
            "                [--failed-dir <dir>] [--report <path>] [--threads N]\n"
            "                [--priority normal|below|idle] [--exe-name <game.exe>]\n"
            "                [--staged] [--shaders-dir <dir>] [--rs-dir <dir>]\n"
-           "                [--ps-dir <dir>] [--commit-timeout-ms N] [--dry-run] [--quiet]\n"
-           "                [--prepare] [--emit-sample-rs <dir>]\n";
+           "                [--ps-dir <dir>] [--pso-cache <path>] [--commit-timeout-ms N]\n"
+           "                [--dry-run] [--quiet] [--prepare] [--emit-sample-rs <dir>]\n";
 }
 
 CliResult ParseCli(const std::vector<std::wstring>& args, WarmerOptions& out, std::string& err) {
@@ -246,6 +246,8 @@ CliResult ParseCli(const std::vector<std::wstring>& args, WarmerOptions& out, st
             if (!needValue(out.rsDir, "--rs-dir")) return CliResult::Error;
         } else if (a == L"--ps-dir") {
             if (!needValue(out.psDir, "--ps-dir")) return CliResult::Error;
+        } else if (a == L"--pso-cache") {
+            if (!needValue(out.psoCache, "--pso-cache")) return CliResult::Error;
         } else if (a == L"--commit-timeout-ms") {
             std::wstring v;
             if (!needValue(v, "--commit-timeout-ms")) return CliResult::Error;
@@ -781,6 +783,10 @@ std::string BuildReportJson(const WarmerReport& r) {
         arr += ']';
         AddField(s, first, "ps_dirs", arr);
     }
+    AddField(s, first, "pso_cache_entries", JNum(r.psoCacheEntries));
+    AddField(s, first, "pso_cache_error", JStr(r.psoCacheError));
+    AddField(s, first, "pso_cache_path", JStr(r.psoCachePath));
+    AddField(s, first, "pso_cache_written", JBool(r.psoCacheWritten));
     AddField(s, first, "psos_compiled", JNum(r.psosCompiled));
     AddField(s, first, "psos_failed", JNum(r.psosFailed));
     AddField(s, first, "psos_total", JNum(r.psosTotal));

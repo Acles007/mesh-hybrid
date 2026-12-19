@@ -77,26 +77,40 @@ El proxy se coloca junto al ejecutable del juego (no es necesario renombrar el `
 - `MESH_HYBRID_DUMP=1`: vuelca blobs DXIL/root signatures para diagnóstico.
 - `MESH_HYBRID_STRICT_NAN=1`: fuerza siempre el saneamiento NaN/Inf por vértice, desactivando la variante FAST `NAN_FREE_FAST`.
 - `MESH_HYBRID_NO_CRASH_HANDLER=1`: desactiva el crash handler/minidump.
+- `MESH_HYBRID_PSO_CACHE`: ruta explícita de `pso_cache.bin` (por defecto `<cache_root>/pso_cache.bin`).
+- `MESH_HYBRID_NO_PSO_CACHE=1`: desactiva la carga/consumo de `CachedPSO` en el proxy.
 ## Seguridad y telemetría
 
 - Cualquier `MeshGroupID` desconocido, discrepancia de layout/hash/CRC, topología no triangular, malla deformable (skinning/morph) o ausencia de artefacto cae al fallback completo de Compute+Vertex.
 - Los rechazos y fallos de PSO se escriben en `logs/failed/<mesh_group_id|unknown>_<ms_hash16>.json` con `hresult`, hashes y motivo; los crashes generan JSON + minidump en la misma carpeta.
 ## Estado y limitaciones conocidas
 
-Los hitos 0-4.1.1 están implementados y verificados contra el sample `D3D12MeshletRender` (ver `PROGRESS.md`). Limitaciones abiertas documentadas:
+Los hitos 0-5B están implementados y verificados contra el sample `D3D12MeshletRender` (ver `PROGRESS.md` y `docs/HITO5B_CONTRACT.md`):
 
-- `ExecuteIndirect(DISPATCH_MESH)` se salta de forma fail-safe (sin emulación indirect todavía).
-- Samples `MeshletCull`, `DynamicLOD` y `MeshletInstancing` aún no están cubiertos por la validación automática.
-- Sin hooks de `ID3D12PipelineLibrary`/subobjects; multi-cola en modo fail-safe.
+- **Hito 5B (ABI 11, `cache/translated/v11/`):** índices FAST `R16_UINT` compactos (`INDEX_R16` + `COMPACTED`, `fast_flags=0x1c3`), primitivas vivas con argumentos `DRAW_INDEXED` por grupo (`ExecuteIndirect(DRAW_INDEXED)`), y `ExecuteIndirect(DISPATCH_MESH)` fail-safe (firma simple stride 12, `countBuffer == nullptr`, `MaxCommandCount <= 64`, nunca ejecuta el `DISPATCH_MESH` real).
+- **`cache/pso_cache.bin`:** el warmer persiste blobs compute (`GetCachedBlob()`) con identidad `adapter_luid + driver_version`; el proxy los consume vía `CachedPSO` solo si `layout_hash`, `bundle_crc32`, `stage` e identidad coinciden, con reintento sin blob si el driver lo rechaza.
+- **Captura opt-in / NanFree:** `MESH_HYBRID_CAPTURE=1` activa la captura completa; la variante FAST `NAN_FREE_FAST` omite el saneamiento por vértice solo para entradas `STATIC_FAST_PATH|ASSET_VERIFIED` válidas; FALLBACK siempre sanea.
+
+Limitaciones abiertas documentadas:
+
+- Samples `MeshletCull`, `DynamicLOD` y `MeshletInstancing` aún no están cubiertos por la validación automática (el primero usa Amplification Shader y se rechaza por contrato).
+- Sin hooks de `ID3D12PipelineLibrary`/subobjects; multi-cola en modo fail-safe (solo degrada si otra cola ejecuta realmente command lists emuladas).
+- `CachedPSO` solo persiste blobs compute; los PSO gfx se calientan en el warmer pero no se persisten.
+- `ExecuteIndirect(DISPATCH_MESH)` no tiene benchmark de rendimiento indirecto y descarta de forma fail-safe los grupos por encima de `max_groups` en la ruta compactada.
+
+## Benchmarks
+
+Resultados reales frente a `MeshEmu` original (misma GPU, mismo harness y shaders): ver [`docs/BENCHMARK.md`](docs/BENCHMARK.md) y [`docs/benchmark_results.json`](docs/benchmark_results.json). Incluye tres modos reproducibles:
+
+```powershell
+# Escena clásica 9x9 (81 grupos)
+scripts/run_benchmark.ps1 -Mode Standard -Frames 1000 -Repeats 5 -Warmup 200
+# Escena grande 27x30 (810 grupos, ~10x)
+scripts/run_benchmark.ps1 -Mode Large -Frames 1000 -Repeats 5 -Warmup 200
+# Creación de PSO + primer frame en procesos frescos (CachedPSO/pso_cache.bin)
+scripts/run_benchmark.ps1 -Mode ColdStart -Repeats 5
+```
 
 ## Derechos de terceros
 
 `refs/` no forma parte de este repositorio; cada proyecto de referencia conserva su propia licencia (ver sus respectivos `LICENSE`).
-
-## Benchmarks
-
-Resultados reales frente a `MeshEmu` original (misma GPU, mismo harness y shaders, 4 configuraciones, validación de píxeles): ver [`docs/BENCHMARK.md`](docs/BENCHMARK.md) y [`docs/benchmark_results.json`](docs/benchmark_results.json). Reproducible con:
-
-```powershell
-scripts/run_benchmark.ps1 -Frames 1000 -Repeats 5 -Warmup 200
-```

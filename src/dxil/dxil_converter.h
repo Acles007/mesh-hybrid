@@ -1,6 +1,6 @@
-// src/dxil/dxil_converter.h — Hito 3: traductor DXIL (contrato congelado
-// docs/HITO3_CONTRACT.md §1-§3). El proxy consume esta cabecera sin duplicar
-// constantes ni offsets.
+// src/dxil/dxil_converter.h — Hito 3 + Hito 5B (ABI 11): traductor DXIL
+// (contrato docs/HITO3_CONTRACT.md §1-§3 + §6 "ABI 11 (Hito 5B)"). El proxy
+// consume esta cabecera sin duplicar constantes ni offsets.
 #pragma once
 
 #include <cstddef>
@@ -20,7 +20,18 @@ inline constexpr uint16_t kMetaVersion = 1u;
 inline constexpr uint32_t kMetaHeaderSize = 208u;
 inline constexpr uint32_t kScratchCap = 256u << 20;
 inline constexpr uint32_t kDrawArgsOffset = kScratchCap;
-inline constexpr uint32_t kTrashOffset = kScratchCap + 256u;
+// Hito 5B (ABI 11): region de argumentos indirectos por grupo en scratch.
+// [kDrawArgsOffset, kDrawArgsOffset + kDrawArgsRegionBytes) aloja
+// kMaxFastGroups records D3D12_DRAW_INDEXED_ARGUMENTS (5 dwords = 20 B) y,
+// en los ultimos 256 B, el contador de grupos escrito por el CS.
+inline constexpr uint32_t kIndirectDrawArgStride = 20u;
+inline constexpr uint32_t kDrawArgsRegionBytes = 64u * 1024u;
+inline constexpr uint32_t kIndirectCountReserveBytes = 256u;
+inline constexpr uint32_t kMaxFastGroups =
+    (kDrawArgsRegionBytes - kIndirectCountReserveBytes) / kIndirectDrawArgStride;  // 3264
+inline constexpr uint32_t kIndirectCountOffset =
+    kDrawArgsOffset + kDrawArgsRegionBytes - 16u;  // contador groups (u32)
+inline constexpr uint32_t kTrashOffset = kScratchCap + kDrawArgsRegionBytes;
 
 inline constexpr uint32_t kVariantFlagAvailable    = 1u << 0;
 inline constexpr uint32_t kVariantFlagIndexOnly    = 1u << 1;
@@ -32,8 +43,14 @@ inline constexpr uint32_t kVariantFlagRejected     = 1u << 5;
 // Solo permitida en FAST cuando el asset esta verificado finito offline
 // (registry STATIC_FAST_PATH|ASSET_VERIFIED) y MESH_HYBRID_STRICT_NAN no este
 // definido como flag activo (misma semantica que EnvFlag: no vacio y != "0").
-// Bits 0..6 definidos; 7..31 reservados.
+// Hito 5B (ABI 11): bits 7 y 8.
 inline constexpr uint32_t kVariantFlagNanFreeFast  = 1u << 6;
+// Indice de salida R16_UINT (uint16) en scratch; solo FAST, index_size=2.
+inline constexpr uint32_t kVariantFlagIndexR16 = 1u << 7;
+// Primitivas vivas compactadas por grupo + argumentos DrawIndexed por grupo;
+// solo FAST. Bits 0..8 definidos (mask 0x1FF); 9..31 reservados.
+inline constexpr uint32_t kVariantFlagCompacted = 1u << 8;
+inline constexpr uint32_t kKnownVariantFlagsMask = 0x1FFu;
 
 // HRESULTs compartidos por las rutas de rechazo del contrato §3.6.
 inline constexpr std::int32_t kHrFail = static_cast<std::int32_t>(0x80004005L);        // E_FAIL
@@ -63,11 +80,13 @@ struct VariantMeta {
     uint32_t max_groups;        // offset 12 : grupos scratch
     uint32_t idx_region;        // offset 16 : offset de vertices en scratch (256 align)
     uint32_t draw_args_offset;  // offset 20 : kDrawArgsOffset (256 MiB)
-    uint32_t trash_offset;      // offset 24 : kTrashOffset (256 MiB + 256)
+    uint32_t trash_offset;      // offset 24 : kTrashOffset (256 MiB + 64 KiB)
     uint16_t numthreads_x;      // offset 28
     uint16_t numthreads_y;      // offset 30
     uint16_t numthreads_z;      // offset 32
-    uint16_t index_size;        // offset 34 : 2 o 4 (indice de malla siempre R32_UINT)
+    // offset 34 : ABI 11 = tamano del indice de SALIDA en scratch.
+    // FAST compacted R16=2; FAST legacy R32=4; FALLBACK=4.
+    uint16_t index_size;
     uint32_t flags;             // offset 36
     uint32_t cs_size;           // offset 40
     uint32_t vs_size;           // offset 44

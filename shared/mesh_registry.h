@@ -37,10 +37,10 @@ inline constexpr uint32_t kVertexAttrTexCoord = 1u << 2;
 inline constexpr uint32_t kVertexAttrTangent = 1u << 3;
 inline constexpr uint32_t kVertexAttrBitangent = 1u << 4;
 
-// ABI actual del contrato del conversor (valor vigente: 10, expuesto a
+// ABI actual del contrato del conversor (valor vigente: 11, expuesto a
 // src/dxil/dxil_converter.h desde esta cabecera). El campo convert_abi de la
 // entrada/artefacto guarda el ABI con el que se genero (cambia con artefactos/DXC).
-inline constexpr uint32_t kConvertAbiCurrent = 10u;
+inline constexpr uint32_t kConvertAbiCurrent = 11u;
 
 // ---------------------------------------------------------------------------
 // Enums con tipo subyacente fijo

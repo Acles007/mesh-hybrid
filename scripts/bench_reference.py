@@ -8,8 +8,12 @@ reference implementing the same shader math and D3D rasterization rules
 (1/256-pixel vertex snapping at pixel centers, top-left-equivalent edge test).
 
 Usage:
-  python scripts/bench_reference.py --out <reference.rgba>
-  python scripts/bench_reference.py --compare <reference.rgba> <test.rgba>
+  python scripts/bench_reference.py --out <reference.rgba> [--grid-x 9 --grid-y 9]
+  python scripts/bench_reference.py --compare <reference.rgba> <test.rgba> [--grid-x 9 --grid-y 9]
+
+The scene grid defaults to 9x9; HARNESS_GRID_X / HARNESS_GRID_Y on the harness side
+must match --grid-x/--grid-y here (valid range 1..64). The transform scales with the
+grid so the scene keeps filling the 256x256 target.
 
 Output is a single JSON line. --compare exits 0 always if files are valid; the
 caller decides pass/fail based on big_pixels (same >2/255 criterion as MeshEmu's
@@ -53,14 +57,14 @@ def fnv1a64(data: bytes) -> int:
     return h
 
 
-def build_triangles():
-    xscale = f32(1.8 / 63.0)
-    yscale = f32(-1.8 / 63.0)
+def build_triangles(gx_count: int = GX, gy_count: int = GY):
+    xscale = f32(1.8 / (7.0 * gx_count))
+    yscale = f32(-1.8 / (7.0 * gy_count))
     xoff = f32(-0.9)
     yoff = f32(0.9)
     tris = []
-    for gy in range(GY):
-        for gx in range(GX):
+    for gy in range(gy_count):
+        for gx in range(gx_count):
             verts = []
             for t in range(64):
                 px = gx * 7 + (t % 8)
@@ -90,10 +94,10 @@ def edge(a, b, px: int, py: int) -> int:
     return (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0])
 
 
-def render_reference() -> tuple[bytes, int, int]:
+def render_reference(gx_count: int = GX, gy_count: int = GY) -> tuple[bytes, int, int]:
     buf = bytearray()
     buf.extend(b"\x00\x00\x00\xff" * (W * H))
-    tris = build_triangles()
+    tris = build_triangles(gx_count, gy_count)
     for v0, v1, v2 in tris:
         xs = (v0[0], v1[0], v2[0])
         ys = (v0[1], v1[1], v2[1])
@@ -187,10 +191,16 @@ def main(argv=None) -> int:
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--out", help="escribe la imagen de referencia RGBA")
     group.add_argument("--compare", nargs=2, metavar=("REF", "TEST"), help="compara dos imágenes")
+    ap.add_argument("--grid-x", type=int, default=GX, help="número de grupos en X (1..64, def. 9)")
+    ap.add_argument("--grid-y", type=int, default=GY, help="número de grupos en Y (1..64, def. 9)")
     args = ap.parse_args(argv)
+    if not (1 <= args.grid_x <= 64):
+        ap.error(f"--grid-x fuera de rango 1..64: {args.grid_x}")
+    if not (1 <= args.grid_y <= 64):
+        ap.error(f"--grid-y fuera de rango 1..64: {args.grid_y}")
 
     if args.out:
-        data, covered, ntris = render_reference()
+        data, covered, ntris = render_reference(args.grid_x, args.grid_y)
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(data)
@@ -198,6 +208,8 @@ def main(argv=None) -> int:
             json.dumps(
                 {
                     "out": str(out),
+                    "grid_x": args.grid_x,
+                    "grid_y": args.grid_y,
                     "pixels_total": W * H,
                     "covered_pixels": covered,
                     "triangles": ntris,
@@ -208,7 +220,10 @@ def main(argv=None) -> int:
             )
         )
         return 0
-    print(json.dumps(compare_images(Path(args.compare[0]), Path(args.compare[1])), sort_keys=True))
+    result = compare_images(Path(args.compare[0]), Path(args.compare[1]))
+    result["grid_x"] = args.grid_x
+    result["grid_y"] = args.grid_y
+    print(json.dumps(result, sort_keys=True))
     return 0
 
 

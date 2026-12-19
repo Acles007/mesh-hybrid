@@ -120,7 +120,7 @@ class TestLayoutAndConstants(unittest.TestCase):
         self.assertEqual(rs.KLAYOUT_MAGIC, 0x594C484D)
         self.assertEqual(rs.KLAYOUT_VERSION, 1)
         self.assertEqual(rs.KFALLBACK_REQUIRED_MASK, 0x2FFF)
-        self.assertEqual(rs.KCONVERT_ABI_CURRENT, 10)
+        self.assertEqual(rs.KCONVERT_ABI_CURRENT, 11)
         self.assertEqual(rs.KKNOWN_FLAGS_MASK, 0x0003FFFF)
         self.assertEqual(rs.HEADER_OFFSETS["reserved"], 48)
         self.assertEqual(rs.HEADER_OFFSETS["crc32"], 44)
@@ -203,7 +203,7 @@ class TestLayoutHash(unittest.TestCase):
         ps = 0x1111222233334444
         root = 0xAAAABBBBCCCCDDDD
         canon = rs.layout_canonical_bytes(
-            convert_abi=10,
+            convert_abi=rs.KCONVERT_ABI_CURRENT,
             dxil_ms_hash=ms,
             dxil_ps_hash=ps,
             dxil_as_hash=0,
@@ -219,7 +219,7 @@ class TestLayoutHash(unittest.TestCase):
         self.assertEqual(len(canon), 60)
         self.assertEqual(canon[:4], b"MHLY")
         self.assertEqual(struct.unpack_from("<H", canon, 4)[0], 1)
-        self.assertEqual(struct.unpack_from("<I", canon, 6)[0], 10)
+        self.assertEqual(struct.unpack_from("<I", canon, 6)[0], 11)
         self.assertEqual(struct.unpack_from("<Q", canon, 10)[0], ms)
         self.assertEqual(struct.unpack_from("<Q", canon, 18)[0], ps)
         self.assertEqual(struct.unpack_from("<Q", canon, 26)[0], 0)
@@ -232,7 +232,7 @@ class TestLayoutHash(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<I", canon, 56)[0], 0)
         self.assertEqual(
             canon.hex(),
-            "4d484c5901000a000000efcdab896745230144443333222211110000000000000000"
+            "4d484c5901000b000000efcdab896745230144443333222211110000000000000000"
             "ddddccccbbbbaaaa80000100010040007e000300000000000000",
         )
         expected_hash = int.from_bytes(
@@ -252,7 +252,7 @@ class TestLayoutHash(unittest.TestCase):
             needs_lower16=False,
         )
         self.assertEqual(lh, expected_hash)
-        self.assertEqual(lh, 0xC6CEDDCF7C5F894E)
+        self.assertEqual(lh, 0x425D2768C2EC0986)
         # Determinista y sensible a policy bit0 NEEDS_LOWER16
         lh2 = rs.compute_layout_hash(
             dxil_ms_hash=ms,
@@ -269,7 +269,7 @@ class TestLayoutHash(unittest.TestCase):
         )
         self.assertNotEqual(lh, lh2)
         canon2 = rs.layout_canonical_bytes(
-            convert_abi=10,
+            convert_abi=rs.KCONVERT_ABI_CURRENT,
             dxil_ms_hash=ms,
             dxil_ps_hash=ps,
             dxil_as_hash=0,

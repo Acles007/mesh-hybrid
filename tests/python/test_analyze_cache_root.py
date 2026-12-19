@@ -46,7 +46,9 @@ V_LOWER16 = 1 << 3
 V_AMPLIFICATION = 1 << 4
 V_REJECTED = 1 << 5
 V_NAN_FREE_FAST = 1 << 6
-V_RESERVED_BIT7 = 1 << 7
+V_INDEX_R16 = 1 << 7
+V_COMPACTED = 1 << 8
+V_RESERVED_BIT9 = 1 << 9
 
 ARTIFACT_ORDER = (
     "fast_cs.dxil",
@@ -94,15 +96,25 @@ def pack_variant(
     cs: bytes | None,
     vs: bytes | None,
     vertex_bytes: int = 0,
+    max_groups: int = 0,
+    idx_region: int = 0,
+    draw_args_offset: int | None = None,
+    trash_offset: int | None = None,
 ) -> bytes:
     cs_b = cs if cs is not None else b""
     vs_b = vs if vs is not None else b""
+    if draw_args_offset is None:
+        draw_args_offset = am.KDRAW_ARGS_OFFSET
+    if trash_offset is None:
+        trash_offset = am.KTRASH_OFFSET
     return VARIANT.pack(
         max_verts,
         max_prims,
         vertex_bytes,
-        0,  # max_groups (no validado por el analizador)
-        0, 0, 0,  # idx_region, draw_args_offset, trash_offset
+        max_groups,
+        idx_region,
+        draw_args_offset,
+        trash_offset,
         numthreads[0],
         numthreads[1],
         numthreads[2],
@@ -115,6 +127,32 @@ def pack_variant(
         0,
         0,
     )
+
+
+def compute_fast_layout(
+    flags: int, index_size: int, max_verts: int, max_prims: int
+) -> tuple[int, int]:
+    """Calcula (max_groups, idx_region) esperados por ABI 11 para FAST."""
+    if not (flags & V_AVAILABLE):
+        return 0, 0
+    if not (1 <= max_verts <= 256) or not (1 <= max_prims <= 256):
+        return 0, 0
+    if index_size not in (2, 4):
+        return 0, 0
+    if flags & V_COMPACTED:
+        idx_bytes = max_prims * 3 * index_size
+        limit = am.KMAX_FAST_GROUPS
+        if index_size == 2:
+            limit = min(limit, 65536 // max_verts)
+        exp_groups = min(am.KSCRATCH_CAP // idx_bytes, limit)
+    else:
+        idx_bytes = max_prims * 12
+        exp_groups = am.KSCRATCH_CAP // idx_bytes
+    exp_region = ((exp_groups * idx_bytes + 255) // 256) * 256
+    while exp_groups > 0 and exp_region > am.KSCRATCH_CAP:
+        exp_groups -= 1
+        exp_region = ((exp_groups * idx_bytes + 255) // 256) * 256
+    return exp_groups, exp_region
 
 
 def build_bundle(
@@ -159,22 +197,40 @@ def build_bundle(
         "max_verts": geo.shader_max_verts,
         "max_prims": geo.shader_max_prims,
         "numthreads": nt,
-        "index_size": geo.index_size,
+        # ABI 11: index_size de SALIDA en scratch. Legacy FAST R32 = 4;
+        # R16 (V_INDEX_R16) = 2. El fallback siempre usa 4.
+        "index_size": 4,
         "flags": fast_flags,
         "vertex_bytes": 0,
+        "draw_args_offset": am.KDRAW_ARGS_OFFSET,
+        "trash_offset": am.KTRASH_OFFSET,
     }
     bopts = {
         "max_verts": geo.shader_max_verts,
         "max_prims": geo.shader_max_prims,
         "numthreads": nt,
-        "index_size": geo.index_size,
+        "index_size": 4,
         "flags": fallback_flags,
         "vertex_bytes": 24,
+        "draw_args_offset": am.KDRAW_ARGS_OFFSET,
+        "trash_offset": am.KTRASH_OFFSET,
     }
     if fast_overrides:
         fopts.update(fast_overrides)
     if fallback_overrides:
         bopts.update(fallback_overrides)
+    fgroups, fregion = compute_fast_layout(
+        fopts["flags"],
+        fopts["index_size"],
+        fopts["max_verts"],
+        fopts["max_prims"],
+    )
+    fopts.setdefault("max_groups", fgroups)
+    fopts.setdefault("idx_region", fregion)
+    # El analizador conserva la validez laxa previa para fallback (layout no
+    # validado); los fixtures usan 0 salvo override.
+    bopts.setdefault("max_groups", 0)
+    bopts.setdefault("idx_region", 0)
 
     payloads = {
         "fast_cs.dxil": fast_cs,
@@ -191,6 +247,10 @@ def build_bundle(
         cs=fast_cs,
         vs=fast_vs,
         vertex_bytes=fopts["vertex_bytes"],
+        max_groups=fopts["max_groups"],
+        idx_region=fopts["idx_region"],
+        draw_args_offset=fopts["draw_args_offset"],
+        trash_offset=fopts["trash_offset"],
     )
     fallback_meta = pack_variant(
         max_verts=bopts["max_verts"],
@@ -201,6 +261,10 @@ def build_bundle(
         cs=fallback_cs,
         vs=fallback_vs,
         vertex_bytes=bopts["vertex_bytes"],
+        max_groups=bopts["max_groups"],
+        idx_region=bopts["idx_region"],
+        draw_args_offset=bopts["draw_args_offset"],
+        trash_offset=bopts["trash_offset"],
     )
     head = META_PREFIX.pack(
         fields["magic"],
@@ -282,7 +346,7 @@ class TestCacheRootValidBundle(unittest.TestCase):
                 fallback_flags=V_AVAILABLE | V_NAN,
             )
             self.assertNotEqual(expected_crc, 0)
-            self.assertEqual(bdir, cache_root / "v10" / f"{base_entry.identity.layout_hash:016x}")
+            self.assertEqual(bdir, cache_root / f"v{rs.KCONVERT_ABI_CURRENT}" / f"{base_entry.identity.layout_hash:016x}")
 
             out = root / "out_cache"
             proc = run_analyze(out, assets, logs, cache_root)
@@ -573,7 +637,7 @@ class TestCacheRootFailSafe(unittest.TestCase):
                         base_entry,
                         meta_overrides={"layout_hash": ident.layout_hash ^ 0x1},
                     )
-                    bdir = cache_root / "v10" / f"{ident.layout_hash:016x}"
+                    bdir = cache_root / f"v{rs.KCONVERT_ABI_CURRENT}" / f"{ident.layout_hash:016x}"
                 elif case == "wrong_ms_hash":
                     build_bundle(
                         cache_root,
@@ -627,7 +691,7 @@ class TestCacheRootFailSafe(unittest.TestCase):
                     )
                 elif case == "bad_meta_bundle_crc":
                     build_bundle(cache_root, base_entry)
-                    bdir = cache_root / "v10" / f"{ident.layout_hash:016x}"
+                    bdir = cache_root / f"v{rs.KCONVERT_ABI_CURRENT}" / f"{ident.layout_hash:016x}"
                     raw = bytearray((bdir / "meta.bin").read_bytes())
                     raw[192] ^= 0xFF
                     (bdir / "meta.bin").write_bytes(bytes(raw))
@@ -651,7 +715,7 @@ class TestCacheRootFailSafe(unittest.TestCase):
                     )
                 else:
                     bdir, _crc = build_bundle(cache_root, base_entry)
-                    bdir = cache_root / "v10" / f"{ident.layout_hash:016x}"
+                    bdir = cache_root / f"v{rs.KCONVERT_ABI_CURRENT}" / f"{ident.layout_hash:016x}"
                     if case == "bad_magic":
                         raw = bytearray((bdir / "meta.bin").read_bytes())
                         raw[0:4] = struct.pack("<I", 0x12345678)
@@ -698,7 +762,7 @@ class TestNanFreeFastVariant(unittest.TestCase):
             self.assertNotEqual(expected_crc, 0)
             self.assertEqual(
                 bdir,
-                cache_root / "v10" / f"{base_entry.identity.layout_hash:016x}",
+                cache_root / f"v{rs.KCONVERT_ABI_CURRENT}" / f"{base_entry.identity.layout_hash:016x}",
             )
 
             meta, artifacts, crc = am.load_bundle(
@@ -769,12 +833,12 @@ class TestNanFreeFastVariant(unittest.TestCase):
                 {"fast_flags": V_INDEX_ONLY | V_NAN_FREE_FAST},
             ),
             (
-                "reserved_bit7_in_fast",
-                {"fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_RESERVED_BIT7},
+                "reserved_bit9_in_fast",
+                {"fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_RESERVED_BIT9},
             ),
             (
-                "reserved_bit7_in_fallback",
-                {"fallback_flags": V_AVAILABLE | V_RESERVED_BIT7},
+                "reserved_bit9_in_fallback",
+                {"fallback_flags": V_AVAILABLE | V_RESERVED_BIT9},
             ),
         ]
         with tempfile.TemporaryDirectory() as td:
@@ -796,6 +860,292 @@ class TestNanFreeFastVariant(unittest.TestCase):
                         base_entry.classify.flags
                         & rs.MregFlags.INDEX_ONLY_FASTPATH
                     )
+
+
+class TestHito5BFlagsAbi11(unittest.TestCase):
+    """Hito 5B ABI 11: INDEX_R16 (bit 7), COMPACTED (bit 8) e index_size de
+    salida en scratch (fallback=4; fast=2 sii INDEX_R16, 4 legacy)."""
+
+    def test_valid_r16_and_compacted_bundles(self):
+        cases = [
+            (
+                "fast_r32_legacy",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fast_overrides": {"index_size": 4},
+                },
+            ),
+            (
+                "fast_compacted_r32",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_COMPACTED,
+                    "fast_overrides": {"index_size": 4},
+                },
+            ),
+            (
+                "fast_compacted_r16",
+                {
+                    "fast_flags": V_AVAILABLE
+                    | V_INDEX_ONLY
+                    | V_INDEX_R16
+                    | V_COMPACTED,
+                    "fast_overrides": {"index_size": 2, "max_verts": 64},
+                },
+            ),
+        ]
+        expected_layout = {
+            "fast_r32_legacy": (177536, 268434432),
+            "fast_compacted_r32": (3264, 4935168),
+            "fast_compacted_r16": (1024, 774144),
+        }
+        for name, kwargs in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                root, _assets, _logs, _out_base, base_entry = prepare_case(td)
+                cache_root = root / "cache"
+                lh = base_entry.identity.layout_hash
+                _bdir, expected_crc = build_bundle(cache_root, base_entry, **kwargs)
+                meta, _arts, crc = am.load_bundle(
+                    cache_root, lh, rs.KCONVERT_ABI_CURRENT
+                )
+                self.assertEqual(crc, expected_crc)
+                self.assertEqual(meta.fast.index_size, kwargs["fast_overrides"]["index_size"])
+                self.assertEqual(meta.fallback.index_size, 4)
+                self.assertEqual(
+                    (meta.fast.max_groups, meta.fast.idx_region),
+                    expected_layout[name],
+                )
+                self.assertEqual(meta.fast.draw_args_offset, am.KDRAW_ARGS_OFFSET)
+                self.assertEqual(meta.fast.trash_offset, am.KTRASH_OFFSET)
+                self.assertEqual(meta.fallback.draw_args_offset, am.KDRAW_ARGS_OFFSET)
+                self.assertEqual(meta.fallback.trash_offset, am.KTRASH_OFFSET)
+                res = am.apply_bundle_to_entry(base_entry, cache_root)
+                self.assertTrue(res.ok, res.error)
+                self.assertEqual(res.status, "valid")
+                self.assertEqual(res.artifact_crc32, expected_crc)
+                # MregGeometry.index_size sigue siendo el de ENTRADA del asset
+                self.assertEqual(base_entry.geometry.index_size, 4)
+                self.assertEqual(
+                    base_entry.classify.flags & rs.MregFlags.INDEX_ONLY_FASTPATH,
+                    rs.MregFlags.INDEX_ONLY_FASTPATH,
+                )
+                self.assertEqual(
+                    rs.effective_decision(base_entry),
+                    rs.MregClassification.STATIC_FAST_PATH,
+                )
+
+    def test_invalid_abi11_flags_and_index_size(self):
+        cases = [
+            (
+                "index_r16_in_fallback",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fallback_flags": V_AVAILABLE | V_INDEX_R16,
+                },
+            ),
+            (
+                "compacted_in_fallback",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fallback_flags": V_AVAILABLE | V_COMPACTED,
+                },
+            ),
+            (
+                "index_r16_without_available",
+                {"fast_flags": V_INDEX_R16},
+            ),
+            (
+                "index_r16_without_index_only",
+                {"fast_flags": V_AVAILABLE | V_INDEX_R16},
+            ),
+            (
+                "compacted_without_available",
+                {"fast_flags": V_COMPACTED},
+            ),
+            (
+                "compacted_without_index_only",
+                {"fast_flags": V_AVAILABLE | V_COMPACTED},
+            ),
+            (
+                "index_r16_without_compacted",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_INDEX_R16,
+                    "fast_overrides": {"index_size": 2},
+                },
+            ),
+            (
+                "index_r16_with_index_size_4",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_INDEX_R16,
+                    "fast_overrides": {"index_size": 4},
+                },
+            ),
+            (
+                "index_size_2_without_index_r16",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fast_overrides": {"index_size": 2},
+                },
+            ),
+            (
+                "fast_index_size_1",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fast_overrides": {"index_size": 1},
+                },
+            ),
+            (
+                "fallback_index_size_2",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fallback_overrides": {"index_size": 2},
+                },
+            ),
+            (
+                "compacted_max_groups_too_large",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_COMPACTED,
+                    "fast_overrides": {"max_groups": 3265},
+                },
+            ),
+            (
+                "compacted_max_groups_zero",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_COMPACTED,
+                    "fast_overrides": {"max_groups": 0},
+                },
+            ),
+            (
+                "compacted_max_verts_zero",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_COMPACTED,
+                    "fast_overrides": {"max_groups": 3264, "max_verts": 0},
+                },
+            ),
+            (
+                "compacted_max_verts_too_large",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_COMPACTED,
+                    "fast_overrides": {"max_groups": 3264, "max_verts": 257},
+                },
+            ),
+            (
+                "compacted_max_prims_zero",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_COMPACTED,
+                    "fast_overrides": {"max_groups": 3264, "max_prims": 0},
+                },
+            ),
+            (
+                "compacted_max_prims_too_large",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_COMPACTED,
+                    "fast_overrides": {"max_groups": 3264, "max_prims": 257},
+                },
+            ),
+            (
+                "compacted_r16_max_groups_1025",
+                {
+                    "fast_flags": V_AVAILABLE
+                    | V_INDEX_ONLY
+                    | V_INDEX_R16
+                    | V_COMPACTED,
+                    "fast_overrides": {
+                        "index_size": 2,
+                        "max_verts": 64,
+                        "max_groups": 1025,
+                    },
+                },
+            ),
+            (
+                "compacted_r16_idx_region_wrong",
+                {
+                    "fast_flags": V_AVAILABLE
+                    | V_INDEX_ONLY
+                    | V_INDEX_R16
+                    | V_COMPACTED,
+                    "fast_overrides": {
+                        "index_size": 2,
+                        "max_verts": 64,
+                        "idx_region": 774144 + 256,
+                    },
+                },
+            ),
+            (
+                "compacted_r16_max_verts_zero",
+                {
+                    "fast_flags": V_AVAILABLE
+                    | V_INDEX_ONLY
+                    | V_INDEX_R16
+                    | V_COMPACTED,
+                    "fast_overrides": {"index_size": 2, "max_verts": 0},
+                },
+            ),
+            (
+                "compacted_r16_max_verts_too_large",
+                {
+                    "fast_flags": V_AVAILABLE
+                    | V_INDEX_ONLY
+                    | V_INDEX_R16
+                    | V_COMPACTED,
+                    "fast_overrides": {"index_size": 2, "max_verts": 257},
+                },
+            ),
+            (
+                "legacy_idx_region_incoherent",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fast_overrides": {"idx_region": 268434432 + 256},
+                },
+            ),
+            (
+                "legacy_max_groups_incoherent",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fast_overrides": {"max_groups": 177537},
+                },
+            ),
+            (
+                "draw_args_offset_wrong",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fast_overrides": {"draw_args_offset": 0},
+                },
+            ),
+            (
+                "trash_offset_wrong",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fast_overrides": {"trash_offset": am.KTRASH_OFFSET + 4},
+                },
+            ),
+            (
+                "fallback_draw_args_offset_wrong",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fallback_overrides": {"draw_args_offset": 0},
+                },
+            ),
+            (
+                "fallback_trash_offset_wrong",
+                {
+                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
+                    "fallback_overrides": {"trash_offset": 0},
+                },
+            ),
+        ]
+        for name, kwargs in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                root, _assets, _logs, _out_base, base_entry = prepare_case(td)
+                cache_root = root / "cache"
+                lh = base_entry.identity.layout_hash
+                build_bundle(cache_root, base_entry, **kwargs)
+                with self.assertRaises(am.BundleError):
+                    am.load_bundle(cache_root, lh, rs.KCONVERT_ABI_CURRENT)
+                res = am.apply_bundle_to_entry(base_entry, cache_root)
+                self.assertFalse(res.ok)
+                self.assertEqual(res.status, "invalid")
+                self.assertEqual(res.artifact_crc32, 0)
+                self.assertEqual(base_entry.name_artifact.artifact_crc32, 0)
 
 
 if __name__ == "__main__":

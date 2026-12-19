@@ -7,12 +7,17 @@
 // hash, covered pixels and the final raw RGBA image.
 //
 // Usage:
-//   bench_harness.exe <d3d12.dll> <gpu|warp> <direct|caps> <frames> <out.rgba>
+//   bench_harness.exe <d3d12.dll> <gpu|warp> <direct|cold|caps> <frames> <out.rgba>
 //
 // * <direct> renders the scene N=<frames> times inside one command list (warmup 20
 //   dispatches before the timestamp query, outside the measurement).
+// * <cold> renders exactly 1 frame without warmup (HARNESS_WARMUP ignored) and reports
+//   pso_create_ms, record_ms, first_frame_ms and first_dispatch_gpu_ms.
 // * <caps> only creates the device and prints adapter/capability JSON (no pipeline/PSO),
 //   useful to record the real GPU MeshShaderTier with System32\d3d12.dll.
+//
+// Scene size can be overridden with HARNESS_GRID_X / HARNESS_GRID_Y (default 9, 9;
+// valid range 1..64). The transform is scaled so the scene fills the 256x256 target.
 //
 // Shaders are loaded from disk in the current directory:
 //   ms_simple.dxil / ms_game.dxil (when HARNESS_MS_GAME is set and not "0") / ps_simple.dxil
@@ -58,8 +63,10 @@ namespace {
 
 constexpr UINT kW = 256;
 constexpr UINT kH = 256;
-constexpr UINT kGX = 9;
-constexpr UINT kGY = 9;
+constexpr UINT kDefaultGX = 9;
+constexpr UINT kDefaultGY = 9;
+constexpr UINT kMinGrid = 1;
+constexpr UINT kMaxGrid = 64;
 constexpr UINT kDefaultWarmup = 20;
 
 std::string JsonEscape(const std::string& s) {
@@ -168,7 +175,7 @@ struct MeshStream {
 int main(int argc, char** argv) {
     if (argc < 5) {
         std::fprintf(stderr,
-                     "usage: bench_harness <d3d12.dll> <gpu|warp> <direct|caps> <frames> <out.rgba>\n");
+                     "usage: bench_harness <d3d12.dll> <gpu|warp> <direct|cold|caps> <frames> <out.rgba>\n");
         return 2;
     }
     const std::string d3dPath = argv[1];
@@ -185,23 +192,44 @@ int main(int argc, char** argv) {
         return 2;
     }
     const bool capsOnly = (mode == "caps");
-    if (!capsOnly && mode != "direct") {
-        std::fprintf(stderr, "ERROR: mode must be 'direct' or 'caps' (got '%s')\n", mode.c_str());
+    const bool coldMode = (mode == "cold");
+    if (!capsOnly && !coldMode && mode != "direct") {
+        std::fprintf(stderr, "ERROR: mode must be 'direct', 'cold' or 'caps' (got '%s')\n", mode.c_str());
         return 2;
     }
     if (!capsOnly && (frames == 0 || outPath.empty())) {
-        std::fprintf(stderr, "ERROR: direct mode requires frames > 0 and an output path\n");
+        std::fprintf(stderr, "ERROR: %s mode requires frames > 0 and an output path\n", mode.c_str());
         return 2;
     }
     const bool warp = (adapterMode == "warp");
     const char* envGame = std::getenv("HARNESS_MS_GAME");
     const bool gameMs = envGame && *envGame && std::strcmp(envGame, "0") != 0;
+    auto parseGridEnv = [](const char* name, UINT def, UINT& out) -> bool {
+        const char* raw = std::getenv(name);
+        if (!raw || !*raw) {
+            out = def;
+            return true;
+        }
+        UINT v = 0;
+        if (!ParseU32(raw, v) || v < kMinGrid || v > kMaxGrid) {
+            std::fprintf(stderr, "ERROR: %s must be an integer in %u..%u (got '%s')\n", name, kMinGrid,
+                         kMaxGrid, raw);
+            return false;
+        }
+        out = v;
+        return true;
+    };
+    UINT GX = kDefaultGX;
+    UINT GY = kDefaultGY;
+    if (!parseGridEnv("HARNESS_GRID_X", kDefaultGX, GX)) return 2;
+    if (!parseGridEnv("HARNESS_GRID_Y", kDefaultGY, GY)) return 2;
     const char* envWarm = std::getenv("HARNESS_WARMUP");
     UINT warmup = kDefaultWarmup;
     if (envWarm && *envWarm) {
         UINT v = 0;
         if (ParseU32(envWarm, v)) warmup = v;
     }
+    if (coldMode) warmup = 0;  // cold mode measures the very first frame only
 
     HMODULE d3d = LoadLibraryA(d3dPath.c_str());
     if (!d3d) {
@@ -273,9 +301,9 @@ int main(int argc, char** argv) {
         std::printf(
             "{\"mode\":\"caps\",\"adapter\":\"%s\",\"adapter_name\":\"%s\","
             "\"MeshShaderTier\":%u,\"HighestShaderModel\":\"0x%x\",\"options7_hr\":\"0x%08X\","
-            "\"shader_model_hr\":\"0x%08X\",\"d3d12_dll\":\"%s\"}\n",
+            "\"shader_model_hr\":\"0x%08X\",\"d3d12_dll\":\"%s\",\"grid_x\":%u,\"grid_y\":%u}\n",
             JsonEscape(adapterMode).c_str(), JsonEscape(adapterName).c_str(), meshTier, highestSm,
-            static_cast<unsigned>(hrO7), static_cast<unsigned>(hrSm), JsonEscape(d3dPath).c_str());
+            static_cast<unsigned>(hrO7), static_cast<unsigned>(hrSm), JsonEscape(d3dPath).c_str(), GX, GY);
         std::fflush(stdout);
         return 0;
     }
@@ -336,7 +364,10 @@ int main(int argc, char** argv) {
     s.mask = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, 0xffffffffu};
     D3D12_PIPELINE_STATE_STREAM_DESC sd = {sizeof(s), &s};
     ComPtr<ID3D12PipelineState> pso;
+    const auto tpso0 = std::chrono::steady_clock::now();
     CHECK_HR(dev->CreatePipelineState(&sd, IID_PPV_ARGS(&pso)));
+    const auto tpso1 = std::chrono::steady_clock::now();
+    const double psoCreateMs = std::chrono::duration<double, std::milli>(tpso1 - tpso0).count();
     {
         const HRESULT dr = dev->GetDeviceRemovedReason();
         if (FAILED(dr)) {
@@ -409,6 +440,8 @@ int main(int argc, char** argv) {
     HANDLE ev = CreateEvent(nullptr, FALSE, FALSE, nullptr);
     CHECK_TRUE(ev != nullptr, "CreateEvent failed");
 
+    // Recording starts with the first command of the frame (cold mode reports this as record_ms).
+    const auto trec0 = std::chrono::steady_clock::now();
     float clear[4] = {0, 0, 0, 1};
     cl->ClearRenderTargetView(rtv, clear, 0, nullptr);
     cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
@@ -421,20 +454,33 @@ int main(int argc, char** argv) {
     struct {
         float xform[4];
         UINT groupsX;
-    } cb = {{1.8f / 63, -1.8f / 63, -0.9f, 0.9f}, kGX};
+    } cb = {{1.8f / (7.0f * static_cast<float>(GX)), -1.8f / (7.0f * static_cast<float>(GY)), -0.9f, 0.9f},
+            GX};
     cl->SetGraphicsRoot32BitConstants(0, 5, &cb, 0);
     UINT indexSize = 4;
     cl->SetGraphicsRoot32BitConstants(1, 1, &indexSize, 0);
 
-    // Warmup dispatches outside the timestamp window.
-    for (UINT i = 0; i < warmup; ++i) cl->DispatchMesh(kGX, kGY, 1);
+    const UINT measuredFrames = coldMode ? 1u : frames;
+    auto t0 = std::chrono::steady_clock::now();
+    auto t1 = t0;
+    if (coldMode) {
+        // Timestamp window around the single DispatchMesh of the first frame.
+        cl->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        t0 = std::chrono::steady_clock::now();
+        cl->DispatchMesh(GX, GY, 1);
+        t1 = std::chrono::steady_clock::now();
+        cl->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+    } else {
+        // Warmup dispatches outside the timestamp window.
+        for (UINT i = 0; i < warmup; ++i) cl->DispatchMesh(GX, GY, 1);
 
-    // D3D12 StartQuery equivalent is EndQuery(TIMESTAMP, 0).
-    cl->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
-    const auto t0 = std::chrono::steady_clock::now();
-    for (UINT i = 0; i < frames; ++i) cl->DispatchMesh(kGX, kGY, 1);
-    const auto t1 = std::chrono::steady_clock::now();
-    cl->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        // D3D12 StartQuery equivalent is EndQuery(TIMESTAMP, 0).
+        cl->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        t0 = std::chrono::steady_clock::now();
+        for (UINT i = 0; i < frames; ++i) cl->DispatchMesh(GX, GY, 1);
+        t1 = std::chrono::steady_clock::now();
+        cl->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+    }
 
     cl->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, queryReadback.Get(), 0);
     D3D12_RESOURCE_BARRIER b = {};
@@ -454,6 +500,8 @@ int main(int argc, char** argv) {
     src.SubresourceIndex = 0;
     cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     CHECK_HR(cl->Close());
+    const auto trec1 = std::chrono::steady_clock::now();
+    const double recordMs = std::chrono::duration<double, std::milli>(trec1 - trec0).count();
 
     const auto tw0 = std::chrono::steady_clock::now();
     ID3D12CommandList* lists[] = {cl.Get()};
@@ -511,26 +559,47 @@ int main(int argc, char** argv) {
     const double gpuMsTotal = (SUCCEEDED(hrFreq) && tsFreq != 0)
                                   ? static_cast<double>(tq1 - tq0) * 1000.0 / static_cast<double>(tsFreq)
                                   : 0.0;
-    const double gpuUsPerDispatch = frames ? gpuMsTotal * 1000.0 / static_cast<double>(frames) : 0.0;
+    const double gpuUsPerDispatch = measuredFrames ? gpuMsTotal * 1000.0 / static_cast<double>(measuredFrames) : 0.0;
     const double cpuMsTotal = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    const double cpuUsPerDispatch = frames ? cpuMsTotal * 1000.0 / static_cast<double>(frames) : 0.0;
+    const double cpuUsPerDispatch = measuredFrames ? cpuMsTotal * 1000.0 / static_cast<double>(measuredFrames) : 0.0;
     const double wallMsTotal = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
 
-    std::printf(
-        "{\"mode\":\"direct\",\"adapter\":\"%s\",\"adapter_name\":\"%s\",\"MeshShaderTier\":%u,"
-        "\"HighestShaderModel\":\"0x%x\","
-        "\"d3d12_dll\":\"%s\",\"shader\":\"%s\",\"ps_shader\":\"%s\",\"dispatches\":%u,\"warmup\":%u,"
-        "\"timestamp_freq\":%llu,\"timestamp_start\":%llu,\"timestamp_end\":%llu,"
-        "\"gpu_ms_total\":%.6f,\"gpu_us_per_dispatch\":%.6f,\"gpu_ms_per_dispatch\":%.6f,"
-        "\"cpu_ms_total\":%.6f,\"cpu_us_per_dispatch\":%.6f,\"wall_ms_total\":%.6f,"
-        "\"pixel_hash\":\"0x%016llx\",\"covered_pixels\":%u,\"pixels_total\":%zu,"
-        "\"out\":\"%s\"}\n",
-        JsonEscape(adapterMode).c_str(), JsonEscape(adapterName).c_str(), meshTier, highestSm,
-        JsonEscape(d3dPath).c_str(), JsonEscape(msFile).c_str(), JsonEscape(psFile).c_str(), frames, warmup,
-        static_cast<unsigned long long>(tsFreq), static_cast<unsigned long long>(tq0),
-        static_cast<unsigned long long>(tq1), gpuMsTotal, gpuUsPerDispatch, gpuUsPerDispatch / 1000.0,
-        cpuMsTotal, cpuUsPerDispatch, wallMsTotal, static_cast<unsigned long long>(pixelHash), covered,
-        kPixels, JsonEscape(outPath).c_str());
+    if (coldMode) {
+        const double firstDispatchGpuMs = gpuMsTotal;
+        std::printf(
+            "{\"mode\":\"cold\",\"adapter\":\"%s\",\"adapter_name\":\"%s\",\"MeshShaderTier\":%u,"
+            "\"HighestShaderModel\":\"0x%x\",\"grid_x\":%u,\"grid_y\":%u,"
+            "\"d3d12_dll\":\"%s\",\"shader\":\"%s\",\"ps_shader\":\"%s\",\"dispatches\":%u,\"warmup\":%u,"
+            "\"timestamp_freq\":%llu,\"timestamp_start\":%llu,\"timestamp_end\":%llu,"
+            "\"pso_create_ms\":%.6f,\"record_ms\":%.6f,\"first_frame_ms\":%.6f,"
+            "\"first_dispatch_gpu_ms\":%.6f,"
+            "\"gpu_ms_total\":%.6f,\"gpu_us_per_dispatch\":%.6f,\"gpu_ms_per_dispatch\":%.6f,"
+            "\"cpu_ms_total\":%.6f,\"cpu_us_per_dispatch\":%.6f,\"wall_ms_total\":%.6f,"
+            "\"pixel_hash\":\"0x%016llx\",\"covered_pixels\":%u,\"pixels_total\":%zu,"
+            "\"out\":\"%s\"}\n",
+            JsonEscape(adapterMode).c_str(), JsonEscape(adapterName).c_str(), meshTier, highestSm, GX, GY,
+            JsonEscape(d3dPath).c_str(), JsonEscape(msFile).c_str(), JsonEscape(psFile).c_str(), measuredFrames,
+            warmup, static_cast<unsigned long long>(tsFreq), static_cast<unsigned long long>(tq0),
+            static_cast<unsigned long long>(tq1), psoCreateMs, recordMs, wallMsTotal, firstDispatchGpuMs,
+            gpuMsTotal, gpuUsPerDispatch, gpuUsPerDispatch / 1000.0, cpuMsTotal, cpuUsPerDispatch, wallMsTotal,
+            static_cast<unsigned long long>(pixelHash), covered, kPixels, JsonEscape(outPath).c_str());
+    } else {
+        std::printf(
+            "{\"mode\":\"direct\",\"adapter\":\"%s\",\"adapter_name\":\"%s\",\"MeshShaderTier\":%u,"
+            "\"HighestShaderModel\":\"0x%x\",\"grid_x\":%u,\"grid_y\":%u,"
+            "\"d3d12_dll\":\"%s\",\"shader\":\"%s\",\"ps_shader\":\"%s\",\"dispatches\":%u,\"warmup\":%u,"
+            "\"timestamp_freq\":%llu,\"timestamp_start\":%llu,\"timestamp_end\":%llu,"
+            "\"gpu_ms_total\":%.6f,\"gpu_us_per_dispatch\":%.6f,\"gpu_ms_per_dispatch\":%.6f,"
+            "\"cpu_ms_total\":%.6f,\"cpu_us_per_dispatch\":%.6f,\"wall_ms_total\":%.6f,"
+            "\"pixel_hash\":\"0x%016llx\",\"covered_pixels\":%u,\"pixels_total\":%zu,"
+            "\"out\":\"%s\"}\n",
+            JsonEscape(adapterMode).c_str(), JsonEscape(adapterName).c_str(), meshTier, highestSm, GX, GY,
+            JsonEscape(d3dPath).c_str(), JsonEscape(msFile).c_str(), JsonEscape(psFile).c_str(), frames, warmup,
+            static_cast<unsigned long long>(tsFreq), static_cast<unsigned long long>(tq0),
+            static_cast<unsigned long long>(tq1), gpuMsTotal, gpuUsPerDispatch, gpuUsPerDispatch / 1000.0,
+            cpuMsTotal, cpuUsPerDispatch, wallMsTotal, static_cast<unsigned long long>(pixelHash), covered,
+            kPixels, JsonEscape(outPath).c_str());
+    }
     std::fflush(stdout);
     return 0;
 }

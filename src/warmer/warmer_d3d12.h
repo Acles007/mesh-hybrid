@@ -18,11 +18,30 @@ struct BundleArtifacts {
     std::vector<uint8_t> fallbackVs;
 };
 
+struct CachedPsoBlobResult {
+    uint32_t stage = 0;
+    uint64_t layoutHash = 0;
+    uint32_t bundleCrc32 = 0;
+    uint64_t auxHash = 0;
+    std::vector<uint8_t> blob;
+};
+
 struct D3DWarmResult {
     bool fatal = false;
     std::string fatalError;
     std::string adapter = "unknown";
     std::string commitStatus = "not_run";
+    uint64_t adapterLuid = 0;
+    uint64_t driverVersion = 0;
+    bool identityOk = false;
+    std::string identityError;
+    // Solo blobs de jobs COMPUTE (CsFast stage 0 / CsFallback stage 1, aux_hash=0);
+    // los PSO gfx se crean pero su blob sintetico no se persiste.
+    std::vector<CachedPsoBlobResult> cachedBlobs;
+    std::wstring psoCachePath;
+    bool psoCacheWritten = false;
+    uint32_t psoCacheEntries = 0;
+    std::string psoCacheError;
     std::vector<JobOutcome> outcomes;
     uint64_t schedulerTimeMs = 0;
 };

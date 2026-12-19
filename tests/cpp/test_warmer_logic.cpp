@@ -9,13 +9,17 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "pso_cache.h"
 #include "../../src/warmer/warmer_logic.h"
 
 namespace {
@@ -68,6 +72,11 @@ void TestCli() {
         Check(ParseCli(W({L"--emit-sample-rs", L"out"}), o, err) == CliResult::Ok && o.emitSampleRs &&
                   o.emitSampleRsDir == L"out",
               "CLI emit-sample-rs");
+        Check(ParseCli(W({L"--pso-cache", L"cache\\pso_cache.bin"}), o, err) == CliResult::Ok &&
+                  o.psoCache == L"cache\\pso_cache.bin",
+              "CLI pso-cache");
+        Check(ParseCli(W({L"--pso-cache"}), o, err) == CliResult::Error, "CLI pso-cache sin valor error");
+        Check(UsageText().find("--pso-cache") != std::string::npos, "UsageText pso-cache");
         Check(ParseCli(W({L"--priority", L"normal"}), o, err) == CliResult::Ok && o.priority == Priority::Normal,
               "CLI priority normal");
         Check(ParseCli(W({L"--help"}), o, err) == CliResult::Help || o.help, "CLI help");
@@ -412,6 +421,25 @@ void TestRegistryDiscoveryAndFailure() {
     Check(rj.find("\"registry\":") < rj.find("\"registry_candidates\"") &&
               rj.find("\"registry_candidates\"") < rj.find("\"registry_loaded\""),
           "report claves registry ordenadas");
+    {
+        WarmerReport pr;
+        pr.psoCachePath = "C:\\repo\\cache\\pso_cache.bin";
+        pr.psoCacheWritten = true;
+        pr.psoCacheEntries = 3;
+        pr.psoCacheError = "";
+        const std::string pj = BuildReportJson(pr);
+        Check(pj.find("\"pso_cache_path\":\"C:\\\\repo\\\\cache\\\\pso_cache.bin\"") != std::string::npos,
+              "report pso_cache_path");
+        Check(pj.find("\"pso_cache_written\":true") != std::string::npos, "report pso_cache_written");
+        Check(pj.find("\"pso_cache_entries\":3") != std::string::npos, "report pso_cache_entries");
+        Check(pj.find("\"pso_cache_error\":\"\"") != std::string::npos, "report pso_cache_error vacio");
+        Check(pj.find("\"ps_dirs\"") == std::string::npos || pj.find("\"pso_cache_entries\"") < pj.find("\"psos_compiled\""),
+              "report pso_cache antes de psos_compiled");
+        Check(pj.find("\"pso_cache_entries\"") < pj.find("\"pso_cache_error\"") &&
+                  pj.find("\"pso_cache_error\"") < pj.find("\"pso_cache_path\"") &&
+                  pj.find("\"pso_cache_path\"") < pj.find("\"pso_cache_written\""),
+              "report claves pso_cache ordenadas");
+    }
 
     fs::remove_all(root, ec);
 }
@@ -691,6 +719,214 @@ void TestFailureAndReportJson() {
           "report JSON orden de claves top-level");
 }
 
+void TestPsoCacheHeader() {
+    namespace fs = std::filesystem;
+    using namespace mh::pso_cache;
+
+    // CRC-32 IEEE conocido.
+    Check(Crc32Ieee("123456789", 9) == 0xCBF43926u, "pso_cache CRC32 IEEE vector");
+    Check(Crc32Ieee(nullptr, 0) == 0u, "pso_cache CRC32 vacio");
+
+    // DefaultPsoCachePath.
+    Check(DefaultPsoCachePath(L"") == L"pso_cache.bin", "DefaultPsoCachePath vacio");
+    Check(DefaultPsoCachePath(L"C:\\repo\\cache\\translated") == L"C:\\repo\\cache\\pso_cache.bin",
+          "DefaultPsoCachePath translated -> padre");
+    Check(DefaultPsoCachePath(L"C:\\repo\\cache\\TRANSLATED\\") == L"C:\\repo\\cache\\pso_cache.bin",
+          "DefaultPsoCachePath translated case-insensitive/trailing");
+    Check(DefaultPsoCachePath(L"C:\\repo\\cache\\other") == L"C:\\repo\\cache\\other\\pso_cache.bin",
+          "DefaultPsoCachePath no translated -> root");
+    Check(DefaultPsoCachePath(L"translated") == L"pso_cache.bin", "DefaultPsoCachePath relativo translated");
+
+    std::error_code ec;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path root = fs::temp_directory_path(ec) / ("mesh_hybrid_pso_cache_test_" + std::to_string(stamp));
+    if (ec) return;
+    fs::remove_all(root, ec);
+    const fs::path cachePath = root / "sub" / "pso_cache.bin";
+
+    // Load de inexistente -> false, err="open failed", entries vacio.
+    {
+        uint64_t luid = 1, dv = 2;
+        std::vector<PsoCacheEntry> entries;
+        std::string err;
+        Check(!LoadPsoCache(cachePath.wstring(), luid, dv, entries, &err), "Load inexistente false");
+        Check(err == "open failed", "Load inexistente err open failed");
+        Check(entries.empty() && luid == 0 && dv == 0, "Load inexistente limpia salidas");
+    }
+
+    // Save/Load roundtrip con dedupe (ultimo gana) y orden determinista.
+    std::vector<PsoCacheEntry> input;
+    {
+        PsoCacheEntry e;
+        e.layout_hash = 0x2222ull;
+        e.bundle_crc32 = 0xBBBBu;
+        e.stage = 2;
+        e.aux_hash = 0xAAAAull;
+        e.blob = {1, 2, 3};
+        input.push_back(e);
+    }
+    {
+        PsoCacheEntry e;
+        e.layout_hash = 0x1111ull;
+        e.bundle_crc32 = 0xAAAAu;
+        e.stage = 0;
+        e.aux_hash = 0;
+        e.blob = {9, 8, 7, 6, 5, 4, 3, 2, 1};  // 9 bytes -> padding a 8
+        input.push_back(e);
+    }
+    {
+        PsoCacheEntry e;  // duplicado de (0x1111,0,AAAA,0) que reemplaza al anterior
+        e.layout_hash = 0x1111ull;
+        e.bundle_crc32 = 0xAAAAu;
+        e.stage = 0;
+        e.aux_hash = 0;
+        e.blob = {42, 43};
+        input.push_back(e);
+    }
+    {
+        PsoCacheEntry e;
+        e.layout_hash = 0x2222ull;
+        e.bundle_crc32 = 0xBBBBu;
+        e.stage = 3;
+        e.aux_hash = 0;
+        e.blob = {7, 7, 7, 7, 7, 7, 7, 7};
+        input.push_back(e);
+    }
+    std::string serr;
+    Check(SavePsoCache(cachePath.wstring(), 0x1122334455667788ull, 0x0001000200030004ull, input, &serr),
+          "pso_cache Save roundtrip");
+    Check(serr.empty(), "pso_cache Save err vacio");
+
+    // Inspeccion binaria de cabecera/tabla.
+    {
+        std::ifstream in(cachePath, std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        Check(bytes.size() >= kHeaderSize, "pso_cache fichero >= header");
+        if (bytes.size() >= kHeaderSize) {
+            FileHeader h{};
+            std::memcpy(&h, bytes.data(), sizeof(h));
+            Check(h.magic == kMagic && h.version == kVersion && h.header_size == 64 && h.entry_size == 48,
+                  "pso_cache header campos");
+            Check(h.entry_count == 3, "pso_cache dedupe count=3");
+            Check(h.adapter_luid == 0x1122334455667788ull && h.driver_version == 0x0001000200030004ull,
+                  "pso_cache identity");
+            Check(h.total_size == bytes.size() && (h.total_size % 8) == 0, "pso_cache total_size alineado");
+            Check(h.flags == 0 && h.reserved0 == 0 && h.reserved[0] == 0 && h.reserved[1] == 0 &&
+                      h.reserved[2] == 0,
+                  "pso_cache header reservados");
+            std::vector<uint8_t> zeroed = bytes;
+            std::memset(zeroed.data() + offsetof(FileHeader, crc32), 0, 4);
+            Check(Crc32Ieee(zeroed.data(), zeroed.size()) == h.crc32, "pso_cache crc global");
+            Check(bytes[bytes.size() - 1] != 0xEE, "pso_cache padding/trailing");
+        }
+    }
+
+    {
+        uint64_t luid = 0, dv = 0;
+        std::vector<PsoCacheEntry> loaded;
+        std::string lerr;
+        Check(LoadPsoCache(cachePath.wstring(), luid, dv, loaded, &lerr), "pso_cache Load roundtrip");
+        Check(lerr.empty(), "pso_cache Load err vacio");
+        Check(luid == 0x1122334455667788ull && dv == 0x0001000200030004ull, "pso_cache Load identity");
+        Check(loaded.size() == 3, "pso_cache Load 3 entradas");
+        if (loaded.size() == 3) {
+            // Orden: (0x1111, stage0), (0x2222, stage2), (0x2222, stage3)
+            Check(loaded[0].layout_hash == 0x1111ull && loaded[0].stage == 0 &&
+                      loaded[0].blob == std::vector<uint8_t>({42, 43}),
+                  "pso_cache dedupe ultimo gana");
+            Check(loaded[1].layout_hash == 0x2222ull && loaded[1].stage == 2 &&
+                      loaded[1].blob == std::vector<uint8_t>({1, 2, 3}),
+                  "pso_cache orden/entrada 1");
+            Check(loaded[2].layout_hash == 0x2222ull && loaded[2].stage == 3 && loaded[2].blob.size() == 8,
+                  "pso_cache orden/entrada 2");
+        }
+        const PsoCacheEntry* found = FindPsoCacheEntry(loaded, 0x2222ull, 0xBBBBu, 2, 0xAAAAull);
+        Check(found != nullptr && found->blob.size() == 3, "FindPsoCacheEntry encontrada");
+        Check(FindPsoCacheEntry(loaded, 0x2222ull, 0xBBBBu, 2, 0) == nullptr,
+              "FindPsoCacheEntry aux_hash distinto");
+        Check(FindPsoCacheEntry(loaded, 0xFFFFull, 0xBBBBu, 2, 0xAAAAull) == nullptr,
+              "FindPsoCacheEntry layout distinto");
+    }
+
+    // Validacion de entradas invalidas en Save.
+    {
+        PsoCacheEntry bad;
+        bad.layout_hash = 1;
+        bad.stage = 4;
+        bad.blob = {1};
+        std::string err;
+        Check(!SavePsoCache(cachePath.wstring(), 1, 2, {bad}, &err) && !err.empty(),
+              "Save stage invalido rechazado");
+        bad.stage = 0;
+        bad.blob.clear();
+        Check(!SavePsoCache(cachePath.wstring(), 1, 2, {bad}, &err), "Save blob vacio rechazado");
+        bad.blob.assign(kMaxBlobBytes + 1, 0);
+        Check(!SavePsoCache(cachePath.wstring(), 1, 2, {bad}, &err), "Save blob demasiado grande rechazado");
+        std::vector<PsoCacheEntry> tooMany(kMaxEntries + 1);
+        for (auto& e : tooMany) {
+            e.blob = {1};
+        }
+        Check(!SavePsoCache(cachePath.wstring(), 1, 2, tooMany, &err), "Save demasiadas entradas rechazado");
+    }
+
+    // Corrupciones -> Load false sin lanzar.
+    {
+        std::ifstream in(cachePath, std::ios::binary);
+        std::vector<uint8_t> good((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        auto writeAll = [&](const fs::path& p, const std::vector<uint8_t>& b) {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        };
+        const fs::path badPath = root / "bad.bin";
+        uint64_t luid = 0, dv = 0;
+        std::vector<PsoCacheEntry> entries;
+        std::string err;
+
+        auto tamper = [&](size_t off, uint8_t value, const char* what) {
+            std::vector<uint8_t> b = good;
+            if (off < b.size()) b[off] ^= value;
+            writeAll(badPath, b);
+            Check(!LoadPsoCache(badPath.wstring(), luid, dv, entries, &err) && !err.empty(), what);
+            Check(entries.empty() && luid == 0 && dv == 0, what);
+        };
+        tamper(0, 0xFF, "Load magic corrupto");
+        tamper(48, 0x01, "Load crc global corrupto");
+        tamper(64 + 12, 0x01, "Load stage corrupto");  // stage byte de la primera entrada (0 -> 1?) y crc
+        tamper(good.size() - 1, 0x01, "Load ultimo byte corrupto");
+
+        // Fichero truncado y basura.
+        std::vector<uint8_t> tiny(good.begin(), good.begin() + 10);
+        writeAll(badPath, tiny);
+        Check(!LoadPsoCache(badPath.wstring(), luid, dv, entries, &err), "Load truncado");
+        std::vector<uint8_t> garbage(128, 0xAB);
+        writeAll(badPath, garbage);
+        Check(!LoadPsoCache(badPath.wstring(), luid, dv, entries, &err), "Load basura");
+
+        // L-2: cota practica kMaxFileBytes. Cabecera valida que declara un
+        // total_size por encima del limite -> rechazo sin reservar/cargar.
+        Check(kMaxFileBytes == (256u << 20), "pso_cache kMaxFileBytes=256MiB");
+        {
+            FileHeader huge{};
+            huge.magic = kMagic;
+            huge.version = kVersion;
+            huge.header_size = static_cast<uint16_t>(kHeaderSize);
+            huge.entry_count = 0;
+            huge.entry_size = kEntrySize;
+            huge.total_size = static_cast<uint64_t>(kMaxFileBytes) + 8ull;
+            std::vector<uint8_t> hb(kHeaderSize, 0);
+            std::memcpy(hb.data(), &huge, sizeof(huge));
+            writeAll(badPath, hb);
+            err.clear();
+            Check(!LoadPsoCache(badPath.wstring(), luid, dv, entries, &err) && err == "file too large",
+                  "Load total_size > kMaxFileBytes rechazado");
+            Check(entries.empty() && luid == 0 && dv == 0, "Load total_size > limite limpia salidas");
+        }
+    }
+
+    fs::remove_all(root, ec);
+}
+
 }  // namespace
 
 int test_warmer_logic_main() {
@@ -702,6 +938,7 @@ int test_warmer_logic_main() {
     TestSidecarDirCandidates();
     TestScheduler();
     TestFailureAndReportJson();
+    TestPsoCacheHeader();
     if (g_failures) {
         std::fprintf(stderr, "%d fallo(s) en test_warmer_logic\n", g_failures);
         return 1;

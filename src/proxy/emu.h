@@ -44,6 +44,8 @@ struct EmuDeviceOps {
                             D3D12_RESOURCE_STATES state, ID3D12Resource** out) = nullptr;
     HRESULT (*createRootSignature)(ID3D12Device* dev, UINT nodeMask, const void* blob, SIZE_T len, REFIID riid,
                                    void** out) = nullptr;
+    HRESULT (*createCommandSignature)(ID3D12Device* dev, const D3D12_COMMAND_SIGNATURE_DESC* desc,
+                                      ID3D12RootSignature* rootSig, REFIID riid, void** out) = nullptr;
 };
 
 struct EmuClOps {
@@ -75,8 +77,14 @@ struct EmuClOps {
     void (STDMETHODCALLTYPE* iasetPrimitiveTopology)(ID3D12GraphicsCommandList*, D3D12_PRIMITIVE_TOPOLOGY) = nullptr;
     void (STDMETHODCALLTYPE* dispatch)(ID3D12GraphicsCommandList*, UINT, UINT, UINT) = nullptr;
     void (STDMETHODCALLTYPE* drawIndexedInstanced)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT) = nullptr;
+    void (STDMETHODCALLTYPE* executeIndirect)(ID3D12GraphicsCommandList*, ID3D12CommandSignature*, UINT,
+                                              ID3D12Resource*, UINT64, ID3D12Resource*, UINT64) = nullptr;
+    void (STDMETHODCALLTYPE* copyBufferRegion)(ID3D12GraphicsCommandList*, ID3D12Resource*, UINT64, ID3D12Resource*,
+                                               UINT64, UINT64) = nullptr;
     HRESULT (STDMETHODCALLTYPE* createBuffer)(ID3D12Device*, D3D12_HEAP_TYPE, UINT64, D3D12_RESOURCE_FLAGS,
                                               D3D12_RESOURCE_STATES, ID3D12Resource**) = nullptr;
+    HRESULT (*createCommandSignature)(ID3D12Device*, const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*,
+                                      REFIID, void**) = nullptr;
 };
 
 // Inicializacion perezosa (fuera de DllMain): directorios y cache root.
@@ -105,13 +113,22 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                      const EmuDeviceOps& ops) noexcept;
 
 // Command signatures con DISPATCH_MESH (ExecuteIndirect no ejecuta mesh real).
-void RegisterCommandSignature(void* sig, bool mesh) noexcept;
+void RegisterCommandSignature(void* sig, const D3D12_COMMAND_SIGNATURE_DESC* desc, bool mesh) noexcept;
 bool IsMeshCommandSignature(const void* sig) noexcept;
+// Hito 5B: stride y si la firma es simple (1 arg DISPATCH_MESH, stride 12).
+bool GetMeshCommandSignatureInfo(const void* sig, uint32_t* stride, bool* simple) noexcept;
 
 // DispatchMesh real (nunca llama al DispatchMesh original).
 // Devuelve true si la variante FAST/FALLBACK se grabo realmente (compute+draw
 // emitidos en la command list); false si salio por fail-safe/skip sin dibujar.
 bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z, const EmuClOps& ops) noexcept;
+
+// Hito 5B: ExecuteIndirect(DISPATCH_MESH) sin count buffer emulado (nunca llama
+// al ExecuteIndirect original con la firma mesh). Devuelve true si se emularon
+// todos los comandos (compute via dispatchSig + draw via drawIndexedSig).
+bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT maxCount, ID3D12Resource* args,
+                               UINT64 argsOff, ID3D12Resource* countBuf, UINT64 countOff,
+                               const EmuClOps& ops) noexcept;
 
 // M1: estado de upload ring por command list + fence por cola.
 void OnClReset(void* cl) noexcept;
