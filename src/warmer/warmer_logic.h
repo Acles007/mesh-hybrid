@@ -44,6 +44,7 @@ struct WarmerOptions {
     std::wstring rsDir;          // --rs-dir
     std::wstring psDir;          // --ps-dir
     std::wstring psoCache;       // --pso-cache <path>
+    std::wstring pipelineLib;    // --pipeline-lib <path> (Hito 7 Fase 2)
     int commitTimeoutMs = 30000; // --commit-timeout-ms
     bool dryRun = false;         // --dry-run
     bool quiet = false;          // --quiet
@@ -149,11 +150,12 @@ struct BundleSummary {
     uint32_t fastVsSize = 0;
     uint32_t fallbackCsSize = 0;
     uint32_t fallbackVsSize = 0;
+    uint32_t asCsSize = 0;
     std::string dirName;
     std::string invalidReason;  // vacio si valid
 };
 
-enum class JobStage : uint32_t { CsFast = 0, CsFallback = 1, VsFast = 2, VsFallback = 3 };
+enum class JobStage : uint32_t { CsFast = 0, CsFallback = 1, VsFast = 2, VsFallback = 3, AsCs = 4 };
 const char* StageName(JobStage s) noexcept;
 const char* StageVariant(JobStage s) noexcept;
 bool IsGraphicsStage(JobStage s) noexcept;
@@ -292,6 +294,12 @@ struct WarmerReport {
     bool psoCacheWritten = false;
     uint32_t psoCacheEntries = 0;
     std::string psoCacheError;
+    // Hito 7 Fase 2: ID3D12PipelineLibrary serializada (cache/pipeline_lib.bin).
+    std::string pipelineLibPath;
+    bool pipelineLibWritten = false;
+    uint32_t pipelineLibEntries = 0;
+    uint64_t pipelineLibBytes = 0;
+    std::string pipelineLibError;
     uint64_t totalTimeMs = 0;
     std::vector<ReportFailedEntry> failed;
     std::vector<ReportJobEntry> jobs;

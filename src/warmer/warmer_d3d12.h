@@ -17,6 +17,7 @@ struct BundleArtifacts {
     std::vector<uint8_t> fastVs;
     std::vector<uint8_t> fallbackCs;
     std::vector<uint8_t> fallbackVs;
+    std::vector<uint8_t> asCs;
 };
 
 struct CachedPsoBlobResult {
@@ -43,6 +44,12 @@ struct D3DWarmResult {
     bool psoCacheWritten = false;
     uint32_t psoCacheEntries = 0;
     std::string psoCacheError;
+    // Hito 7 Fase 2: ID3D12PipelineLibrary serializada (cache/pipeline_lib.bin).
+    std::wstring pipelineLibPath;
+    bool pipelineLibWritten = false;
+    uint32_t pipelineLibEntries = 0;
+    uint64_t pipelineLibBytes = 0;
+    std::string pipelineLibError;
     std::vector<JobOutcome> outcomes;
     uint64_t schedulerTimeMs = 0;
 };

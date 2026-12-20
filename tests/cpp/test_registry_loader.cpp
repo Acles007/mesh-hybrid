@@ -1338,6 +1338,7 @@ int RunRegistryLoaderTests() {
 int test_proxy_utils_main();
 int test_hito3_logic_main();
 int test_hito6_signature_main();
+int test_hito7_as_main();
 int test_warmer_logic_main();
 int test_log_sync_main();
 
@@ -1355,6 +1356,8 @@ int main(int argc, char** argv) {
     rc = test_hito3_logic_main();
     if (rc != 0) return rc;
     rc = test_hito6_signature_main();
+    if (rc != 0) return rc;
+    rc = test_hito7_as_main();
     if (rc != 0) return rc;
     rc = test_warmer_logic_main();
     if (rc != 0) return rc;

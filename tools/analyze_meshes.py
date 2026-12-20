@@ -1530,11 +1530,6 @@ def validate_variant_flags(name: str, variant: MetaVariant, is_fast: bool) -> No
             raise BundleError(
                 f"meta.{name}.flags: {fname} requiere AVAILABLE|INDEX_ONLY"
             )
-        if fname == "INDEX_R16" and not (flags & VARIANT_FLAG_COMPACTED):
-            raise BundleError(
-                f"meta.{name}.flags: INDEX_R16 solo está permitido junto a "
-                "COMPACTED (FAST no compacted exige índice R32)"
-            )
 
 
 def validate_variant_index_size(
@@ -1566,17 +1561,11 @@ def validate_variant_index_size(
             f"INDEX_R16={'activo' if r16 else 'inactivo'} "
             "(index_size==2 si y solo si INDEX_R16)"
         )
-    if not (variant.flags & VARIANT_FLAG_COMPACTED):
-        if r16:
-            raise BundleError(
-                f"meta.{name}.flags: INDEX_R16 solo está permitido junto a "
-                "COMPACTED (FAST no compacted exige índice R32)"
-            )
-        if variant.index_size != 4:
-            raise BundleError(
-                f"meta.{name}.index_size {variant.index_size} != 4 "
-                "(FAST no compacted exige índice R32)"
-            )
+    if not r16 and variant.index_size != 4:
+        raise BundleError(
+            f"meta.{name}.index_size {variant.index_size} != 4 "
+            "(FAST sin INDEX_R16 exige índice R32)"
+        )
 
 
 def _align_up_256(v: int) -> int:
@@ -1630,7 +1619,7 @@ def validate_fast_scratch_layout(name: str, variant: MetaVariant) -> None:
         raise BundleError(
             f"meta.{name}.index_size {variant.index_size} fuera de {{2,4}}"
         )
-    if variant.flags & VARIANT_FLAG_COMPACTED:
+    if (variant.flags & VARIANT_FLAG_COMPACTED) or (variant.flags & VARIANT_FLAG_INDEX_R16):
         idx_bytes = variant.max_prims * 3 * variant.index_size
         if idx_bytes <= 0:
             raise BundleError(f"meta.{name}.idx_bytes inválido: {idx_bytes}")
@@ -1639,7 +1628,7 @@ def validate_fast_scratch_layout(name: str, variant: MetaVariant) -> None:
             if variant.max_verts == 0 or variant.max_verts > 65536:
                 raise BundleError(
                     f"meta.{name}.max_verts {variant.max_verts} fuera de rango "
-                    "uint16 para COMPACTED R16"
+                    "uint16 para FAST R16"
                 )
             limit = min(limit, 65536 // variant.max_verts)
         exp_groups = min(KSCRATCH_CAP // idx_bytes, limit)

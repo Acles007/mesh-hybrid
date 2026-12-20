@@ -32,6 +32,20 @@ inline constexpr uint32_t kMaxFastGroups =
 inline constexpr uint32_t kIndirectCountOffset =
     kDrawArgsOffset + kDrawArgsRegionBytes - 16u;  // contador groups (u32)
 inline constexpr uint32_t kTrashOffset = kScratchCap + kDrawArgsRegionBytes;
+// Hito 7 Fase 3: region de emulacion Amplification Shader (AS + MS) dentro del
+// mismo scratch u0/t0 (space 999), sin anadir parametros root.
+inline constexpr uint32_t kTrashRegionBytes = 1u << 20;  // 1 MiB
+inline constexpr uint32_t kAsHeaderOffset = kTrashOffset + kTrashRegionBytes;  // 0x10110000
+inline constexpr uint32_t kAsHeaderBytes = 256u;
+inline constexpr uint32_t kAsDispatchArgsOffset = kAsHeaderOffset + 16u;  // {x,y,z} u32
+inline constexpr uint32_t kAsWorklistOffset = kAsHeaderOffset + kAsHeaderBytes;  // 0x10110100
+inline constexpr uint32_t kAsWorklistEntryBytes = 16u;  // {payloadSlot, lgx, lgy, lgz}
+inline constexpr uint32_t kAsWorklistBytes = 4u << 20;  // 4 MiB (262,144 entradas)
+inline constexpr uint32_t kAsMaxWorklistEntries = kAsWorklistBytes / kAsWorklistEntryBytes;
+inline constexpr uint32_t kAsPayloadPoolOffset = kAsWorklistOffset + kAsWorklistBytes;  // 0x10510100
+inline constexpr uint32_t kAsPayloadPoolBytes = 16u << 20;  // 16 MiB
+inline constexpr uint32_t kAsMaxPayloadBytes = 16384u;
+inline constexpr uint32_t kScratchTotal = kAsPayloadPoolOffset + kAsPayloadPoolBytes;
 
 inline constexpr uint32_t kVariantFlagAvailable    = 1u << 0;
 inline constexpr uint32_t kVariantFlagIndexOnly    = 1u << 1;
@@ -64,8 +78,20 @@ inline constexpr const char* kTopologyRejectReason = "output topology != triangl
 inline constexpr bool IsTriangleOutputTopology(uint16_t output_topology) noexcept {
     return output_topology == 3u;
 }
+inline constexpr bool IsLineOutputTopology(uint16_t output_topology) noexcept {
+    return output_topology == 2u;
+}
+inline constexpr bool IsSupportedOutputTopology(uint16_t output_topology) noexcept {
+    return output_topology == 2u || output_topology == 3u;
+}
 inline constexpr bool IsTriangleMsTopology(long long dxil_topology_raw) noexcept {
     return dxil_topology_raw == 2;
+}
+inline constexpr bool IsLineMsTopology(long long dxil_topology_raw) noexcept {
+    return dxil_topology_raw == 1;
+}
+inline constexpr bool IsSupportedMsTopology(long long dxil_topology_raw) noexcept {
+    return dxil_topology_raw == 1 || dxil_topology_raw == 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +237,8 @@ struct ConvertResult {
     std::vector<uint8_t> fast_vs;
     std::vector<uint8_t> fallback_cs;
     std::vector<uint8_t> fallback_vs;
+    // Hito 7 Fase 3: compute shader traducido desde Amplification Shader (si as_bytecode != vacio).
+    std::vector<uint8_t> as_cs;
 };
 
 ConvertResult ConvertMeshShader(const ConvertRequest& req);
@@ -219,7 +247,8 @@ bool LoadBundle(const std::wstring& cache_root, uint64_t layout_hash,
                 std::vector<uint8_t>* out_fast_vs = nullptr,
                 std::vector<uint8_t>* out_fallback_cs = nullptr,
                 std::vector<uint8_t>* out_fallback_vs = nullptr,
-                std::string* err = nullptr);
+                std::string* err = nullptr,
+                std::vector<uint8_t>* out_as_cs = nullptr);
 std::wstring BundleDir(const std::wstring& cache_root, uint64_t layout_hash);
 std::vector<uint8_t> Lower16Bytecode(const std::vector<uint8_t>& bytecode,
                                      std::int32_t* hr, std::string* err);

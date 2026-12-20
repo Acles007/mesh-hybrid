@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "pipeline_lib_cache.h"
 #include "pso_cache.h"
 #include "../../src/warmer/warmer_logic.h"
 
@@ -852,7 +853,7 @@ void TestPsoCacheHeader() {
     {
         PsoCacheEntry bad;
         bad.layout_hash = 1;
-        bad.stage = 4;
+        bad.stage = 5;  // Hito 7 Fase 3: stage 4 es PsoStage::AsCs (valido).
         bad.blob = {1};
         std::string err;
         Check(!SavePsoCache(cachePath.wstring(), 1, 2, {bad}, &err) && !err.empty(),
@@ -983,6 +984,66 @@ void TestPsoCacheHeader() {
     fs::remove_all(root, ec);
 }
 
+void TestPipelineLibCache() {
+    namespace fs = std::filesystem;
+    namespace pl = mh::pipeline_lib;
+    const std::wstring k1 = pl::MakePipelineKey(0x0123456789abcdefull, 2u, 0xdeadbeefu, 0xfeedfacecafebeefull);
+    const std::wstring k2 = pl::MakePipelineKey(0x0123456789abcdefull, 2u, 0xdeadbeefu, 0xfeedfacecafebeefull);
+    const std::wstring k3 = pl::MakePipelineKey(0x0123456789abcdefull, 0u, 0xdeadbeefu, 0ull);
+    Check(k1 == k2, "pipeline_lib MakePipelineKey determinista");
+    Check(k1 != k3, "pipeline_lib MakePipelineKey distingue stage/aux");
+    Check(k1 == L"mh_0123456789abcdef_2_deadbeef_feedfacecafebeef", "pipeline_lib MakePipelineKey formato canonico");
+
+    const fs::path root = fs::temp_directory_path() / L"mh_test_pipeline_lib";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    const std::wstring path = (root / L"pipeline_lib.bin").wstring();
+
+    const std::vector<uint8_t> sampleBlob = {0x10, 0x20, 0x30, 0x40, 0x55, 0xAA, 0xDE, 0xAD};
+    std::string err;
+    Check(pl::SavePipelineLibrary(path, 0x1111ull, 0x2222ull, 11u, 4u, sampleBlob.data(), sampleBlob.size(), &err),
+          "pipeline_lib SavePipelineLibrary ok");
+    uint32_t entries = 0;
+    std::vector<uint8_t> loaded;
+    Check(pl::LoadPipelineLibrary(path, 0x1111ull, 0x2222ull, 11u, entries, loaded, &err),
+          "pipeline_lib LoadPipelineLibrary roundtrip ok");
+    Check(entries == 4u && loaded == sampleBlob, "pipeline_lib roundtrip payload/entries exactos");
+    Check(!pl::LoadPipelineLibrary(path, 0x9999ull, 0x2222ull, 11u, entries, loaded, &err) &&
+              err == "adapter_luid mismatch",
+          "pipeline_lib rechaza adapter_luid distinto");
+    Check(!pl::LoadPipelineLibrary(path, 0x1111ull, 0x9999ull, 11u, entries, loaded, &err) &&
+              err == "driver_version mismatch",
+          "pipeline_lib rechaza driver_version distinto");
+    Check(!pl::LoadPipelineLibrary(path, 0x1111ull, 0x2222ull, 10u, entries, loaded, &err) &&
+              err == "convert_abi mismatch",
+          "pipeline_lib rechaza convert_abi distinto");
+
+    // Corrupcion de payload.
+    {
+        std::vector<uint8_t> raw;
+        std::ifstream in(path, std::ios::binary);
+        raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        raw.back() ^= 0xFFu;
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    }
+    Check(!pl::LoadPipelineLibrary(path, 0x1111ull, 0x2222ull, 11u, entries, loaded, &err) &&
+              err == "blob crc mismatch",
+          "pipeline_lib rechaza blob corrupto");
+
+    // CLI --pipeline-lib y alias --target-exe.
+    {
+        WarmerOptions opts;
+        std::string cerr;
+        const CliResult cr = ParseCli({L"--pipeline-lib", L"C:\\x\\pl.bin", L"--target-exe", L"game.exe"}, opts, cerr);
+        Check(cr == CliResult::Ok && opts.pipelineLib == L"C:\\x\\pl.bin" && opts.exeName == L"game.exe",
+              "CLI acepta --pipeline-lib y --target-exe");
+    }
+
+    fs::remove_all(root, ec);
+}
+
 }  // namespace
 
 int test_warmer_logic_main() {
@@ -995,6 +1056,7 @@ int test_warmer_logic_main() {
     TestScheduler();
     TestFailureAndReportJson();
     TestPsoCacheHeader();
+    TestPipelineLibCache();
     if (g_failures) {
         std::fprintf(stderr, "%d fallo(s) en test_warmer_logic\n", g_failures);
         return 1;

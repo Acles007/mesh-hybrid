@@ -101,6 +101,9 @@ void SetSpoof122(bool v) noexcept;
 bool GetSpoof122() noexcept;
 void SetDeviceNative16(ID3D12Device* dev, bool supported) noexcept;
 bool GetDeviceNative16(ID3D12Device* dev) noexcept;
+// Hito 7 Fase 2: precarga pso_cache.bin v2 y pipeline_lib.bin en RAM al crear
+// el dispositivo (elimina lecturas de disco / init de identidad en PSO[0]).
+void OnDeviceCreated(ID3D12Device* dev) noexcept;
 
 // Root signatures.
 void SetRootSigApi(PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serialize,
@@ -149,6 +152,9 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
 
 // M1: estado de upload ring por command list + fence por cola.
 void OnClReset(void* cl) noexcept;
+// Hito 7 Fase 1: restaura el estado completo del juego en la CL si quedo sucio
+// por un DispatchMesh/ExecuteIndirect(DISPATCH_MESH) emulado previo.
+void FlushEmuStateIfActive(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept;
 using PFN_QueueExecuteCommandLists = void (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT,
                                                                ID3D12CommandList* const*);
 void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12CommandList* const* lists,

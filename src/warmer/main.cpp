@@ -945,9 +945,10 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
             haveRaw = ReadMetaRaw(d.dirPath, raw);
         } else {
             mh::dxil::MetaFile m{};
-            std::vector<uint8_t> fcs, fvs, bcs, bvs;
+            std::vector<uint8_t> fcs, fvs, bcs, bvs, ascs;
             std::string lerr;
-            const bool ok = mh::dxil::LoadBundle(cacheRoot, d.layoutHash, m, &fcs, &fvs, &bcs, &bvs, &lerr);
+            const bool ok =
+                mh::dxil::LoadBundle(cacheRoot, d.layoutHash, m, &fcs, &fvs, &bcs, &bvs, &lerr, &ascs);
             if (ok) {
                 valid = true;
                 s.valid = true;
@@ -964,6 +965,7 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
                 s.fastVsSize = m.fast.vs_size;
                 s.fallbackCsSize = m.fallback.cs_size;
                 s.fallbackVsSize = m.fallback.vs_size;
+                s.asCsSize = static_cast<uint32_t>(ascs.size());
                 BundleArtifacts& a = artifacts[i];
                 a.meta = m;
                 a.dir = d.dirPath;
@@ -971,6 +973,7 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
                 a.fastVs = std::move(fvs);
                 a.fallbackCs = std::move(bcs);
                 a.fallbackVs = std::move(bvs);
+                a.asCs = std::move(ascs);
             } else {
                 invalidReason = "bundle_invalid";
                 haveRaw = ReadMetaRaw(d.dirPath, raw);
@@ -1064,6 +1067,11 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
         report.psoCacheWritten = wr.psoCacheWritten;
         report.psoCacheEntries = wr.psoCacheEntries;
         report.psoCacheError = wr.psoCacheError;
+        if (!wr.pipelineLibPath.empty()) report.pipelineLibPath = WideToUtf8(wr.pipelineLibPath);
+        report.pipelineLibWritten = wr.pipelineLibWritten;
+        report.pipelineLibEntries = wr.pipelineLibEntries;
+        report.pipelineLibBytes = wr.pipelineLibBytes;
+        report.pipelineLibError = wr.pipelineLibError;
         if (wr.fatal) {
             report.fatalError = wr.fatalError;
             if (!opts.quiet)
@@ -1119,6 +1127,7 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
                 case JobStage::CsFallback: bc = &a.fallbackCs; break;
                 case JobStage::VsFast: bc = &a.fastVs; break;
                 case JobStage::VsFallback: bc = &a.fallbackVs; break;
+                case JobStage::AsCs: bc = &a.asCs; break;
             }
             WriteFailureRecord(failedDir, shaderDirs, psDirs, fr, bc, j.stage, IsGraphicsStage(j.stage));
             ReportFailedEntry fe;

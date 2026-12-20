@@ -38,8 +38,20 @@ struct MsInfo {
     long long ntx = 0, nty = 0, ntz = 0;
     long long max_verts = 0;
     long long max_prims = 0;
-    long long topology_raw = 0;   // 2 = triangle en metadata DXIL
+    long long topology_raw = 0;   // 1 = line, 2 = triangle en metadata DXIL
     bool triangle = false;
+    bool is_line = false;
+    uint32_t payload_bytes = 0;
+    long long shader_flags = 0;
+    bool has_native16_types = false;
+};
+
+struct AsInfo {
+    std::string kind;
+    long long sm_major = 0;
+    long long sm_minor = 0;
+    long long ntx = 0, nty = 0, ntz = 0;
+    uint32_t payload_bytes = 0;
     long long shader_flags = 0;
     bool has_native16_types = false;
 };
@@ -53,6 +65,7 @@ struct Meta {
     std::map<long long, long long> layout;
     bool tail_fill = false;
     bool compacted = false;
+    bool is_line = false;
     long long index_size = 4;  // tamano del indice de salida en scratch (ABI 11)
 };
 
@@ -63,6 +76,12 @@ struct MsConvertResult {
     bool nan_sanitized = false;
 };
 
+struct AsConvertResult {
+    std::string ll;
+    uint32_t payload_bytes = 0;
+    long long ntx = 0, nty = 0, ntz = 0;
+};
+
 struct VsConvertResult {
     std::string ll;
     bool nan_sanitized = false;
@@ -70,6 +89,7 @@ struct VsConvertResult {
 
 // Helpers de metadata/LLVM text.
 MsInfo ParseMsInfo(const std::string& ms_ll);
+AsInfo ParseAsInfo(const std::string& as_ll);
 std::vector<SigElem> ParsePsInputs(const std::string& ps_ll);
 bool HasNative16Types(const std::string& ll);
 
@@ -78,12 +98,22 @@ std::optional<std::string> VsModeBlocker(const std::string& ms_ll);
 // sanitize_nan=false omite las comprobaciones/selects de finitud en los
 // storeVertexOutput (solo usado por la variante FAST NanFreeFast verificada).
 VsConvertResult ConvertMsToVs(const std::string& ms_ll, bool sanitize_nan = true);
+// Hito 7 Fase 3: traduce Amplification Shader (as_6_x) -> Compute Shader (cs_6_x).
+AsConvertResult ConvertAs(const std::string& as_ll, long long max_ms_groups);
 // compacted=true (solo index_only): ruta FAST ABI 11 con indices R16/R32
 // compactados (sin relleno degenerado) y argumentos DrawIndexed por grupo.
+// Hito 7 Fase 1: index_only=true, compacted=false, index_size=2 genera la
+// variante FAST_R16_DIRECT (indices R16 sin wave ops/atomicos/ExecuteIndirect).
+// Hito 7 Fase 3: has_as=true lee worklist/payload del scratch UAV y soporta
+// topologia line (topology_raw==1).
 MsConvertResult ConvertMs(const std::string& ms_ll, const std::vector<SigElem>* ps_inputs,
                           bool index_only, long long max_prims_override = 0,
                           bool sanitize_nan = true, bool compacted = false,
-                          int index_size = 4);
+                          int index_size = 4, bool has_as = false,
+                          uint32_t as_payload_bytes = 0);
+// Hito 7 Fase 1: selecciona FAST_R16_DIRECT (true) vs FAST_R16_COMPACTED
+// (false), respetando MESH_HYBRID_FAST_R16_MODE=direct|compacted|auto.
+bool ShouldPreferDirectR16(const std::string& ms_ll);
 std::string GenVs(const Meta& meta, const std::vector<SigElem>& ms_outputs,
                   const std::vector<SigElem>* ps_inputs);
 std::vector<std::string> CheckLinkage(const std::string& vs_ll, const std::string& ps_ll);

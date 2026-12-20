@@ -530,9 +530,9 @@ void TestAutoFastValidation() {
         f7.fastIndexSize = 4;  // INDEX_R16 con R32
         expectAuto(f7, FastReject::kFastIndexR16Mismatch, "auto-FAST INDEX_R16 exige index_size 2");
         FastCheckInput f8 = MakeValidAutoFast();
-        f8.fastCompacted = false;  // R16 sin compacted
+        f8.fastCompacted = false;  // Hito 7: FAST_R16_DIRECT valido
         f8.fastFlags &= ~kCompacted;
-        expectAuto(f8, FastReject::kFastIndexR16Mismatch, "auto-FAST INDEX_R16 exige COMPACTED");
+        expectAuto(f8, FastReject::kNone, "auto-FAST FAST_R16_DIRECT aceptado");
         FastCheckInput f9 = MakeValidAutoFast();
         f9.fastIndexSize = 2;
         f9.fastIndexR16 = false;

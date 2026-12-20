@@ -75,10 +75,11 @@ enum class PsoStage : uint32_t {
     CsFallback = 1,
     GfxFast = 2,
     GfxFallback = 3,
+    AsCs = 4,
 };
 
 inline constexpr bool IsValidStage(uint32_t stage) noexcept {
-    return stage <= static_cast<uint32_t>(PsoStage::GfxFallback);
+    return stage <= static_cast<uint32_t>(PsoStage::AsCs);
 }
 
 // Hito 6.1: subobjetos POD sin punteros del stream grafico que se pueden

@@ -316,9 +316,9 @@ bool ParseMsDisassembly(const std::string& text, MsMeta& out) noexcept {
         if (!ParseInt(nt[0], ntx) || !ParseInt(nt[1], nty) || !ParseInt(nt[2], ntz)) return false;
         if (!ParseInt(ms[1], maxV) || !ParseInt(ms[2], maxP) || !ParseInt(ms[3], topo)) return false;
 
-        // DXIL MeshOutputTopology: 2 = triangle (convert.py comprueba == 2);
-        // el contrato mesh_registry usa 3 = MregOutputTopology::TRIANGLE.
-        if (topo != 2) return false;
+        // DXIL MeshOutputTopology: 1 = line, 2 = triangle;
+        // el contrato mesh_registry usa 2 = LINE, 3 = TRIANGLE.
+        if (topo != 1 && topo != 2) return false;
         if (ntx < 1 || nty < 1 || ntz < 1 || ntx > 1024 || nty > 1024 || ntz > 1024) return false;
         if (ntx * nty * ntz > 1024) return false;
         if (maxV < 1 || maxV > 256 || maxP < 1 || maxP > 256) return false;
@@ -328,7 +328,7 @@ bool ParseMsDisassembly(const std::string& text, MsMeta& out) noexcept {
         out.numthreadsZ = static_cast<uint16_t>(ntz);
         out.shaderMaxVerts = static_cast<uint16_t>(maxV);
         out.shaderMaxPrims = static_cast<uint16_t>(maxP);
-        out.outputTopology = 3;  // MregOutputTopology::TRIANGLE
+        out.outputTopology = (topo == 1) ? 2 : 3;  // 2=LINE, 3=TRIANGLE
         out.needsLower16 = DisassemblyHasNative16Types(text) || (shaderFlags & 0x20LL) != 0;
         out.parsed = true;
         return true;
@@ -390,8 +390,8 @@ bool ExtractMsMetaFromDxbc(const void* bytecode, size_t len, MsMeta& out) noexce
             if (infoSz < 48 || static_cast<size_t>(infoSz) + 4 > static_cast<size_t>(partSz)) continue;
             const uint8_t* d = p + off + 12;
             const uint8_t stage = d[24];
-            const uint8_t topo = d[27];  // PSVRuntimeInfo1::MS::MeshOutputTopology (2 = triangle)
-            if (stage != 13u || topo != 2u) return false;
+            const uint8_t topo = d[27];  // PSVRuntimeInfo1::MS::MeshOutputTopology (1 = line, 2 = triangle)
+            if (stage != 13u || (topo != 1u && topo != 2u)) return false;
             uint16_t maxV = 0, maxP = 0;
             std::memcpy(&maxV, d + 12, sizeof maxV);
             std::memcpy(&maxP, d + 14, sizeof maxP);
@@ -407,7 +407,7 @@ bool ExtractMsMetaFromDxbc(const void* bytecode, size_t len, MsMeta& out) noexce
             out.numthreadsZ = static_cast<uint16_t>(ntz);
             out.shaderMaxVerts = maxV;
             out.shaderMaxPrims = maxP;
-            out.outputTopology = 3;  // MregOutputTopology::TRIANGLE
+            out.outputTopology = (topo == 1u) ? 2 : 3;  // 2=LINE, 3=TRIANGLE
             havePsv = true;
         }
     }

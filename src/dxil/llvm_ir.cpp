@@ -34,6 +34,18 @@ constexpr long long MAX_FAST_GROUPS =
     (DRAW_ARGS_REGION_BYTES - INDIRECT_COUNT_RESERVE_BYTES) / INDIRECT_DRAW_ARG_STRIDE;  // 3264
 constexpr long long INDIRECT_COUNT_OFFSET = DRAW_ARGS + DRAW_ARGS_REGION_BYTES - 16;
 constexpr long long TRASH = SCRATCH_CAP + DRAW_ARGS_REGION_BYTES;
+// Hito 7 Fase 3: region AS dentro del mismo scratch u0/t0 (space 999).
+constexpr long long TRASH_REGION_BYTES = 1LL << 20;
+constexpr long long AS_HEADER_OFFSET = TRASH + TRASH_REGION_BYTES;
+constexpr long long AS_HEADER_BYTES = 256LL;
+constexpr long long AS_DISPATCH_ARGS_OFFSET = AS_HEADER_OFFSET + 16LL;
+constexpr long long AS_WORKLIST_OFFSET = AS_HEADER_OFFSET + AS_HEADER_BYTES;
+constexpr long long AS_WORKLIST_ENTRY_BYTES = 16LL;
+constexpr long long AS_WORKLIST_BYTES = 4LL << 20;
+constexpr long long AS_MAX_WORKLIST_ENTRIES = AS_WORKLIST_BYTES / AS_WORKLIST_ENTRY_BYTES;
+constexpr long long AS_PAYLOAD_POOL_OFFSET = AS_WORKLIST_OFFSET + AS_WORKLIST_BYTES;
+constexpr long long AS_PAYLOAD_POOL_BYTES = 16LL << 20;
+constexpr long long AS_MAX_PAYLOAD_BYTES = 16384LL;
 
 const char* const kSystemGeneratedPsInputs[8] = {
     "SV_PrimitiveID", "SV_SampleIndex", "SV_IsFrontFace", "SV_Coverage",
@@ -1200,9 +1212,544 @@ MsInfo ParseMsInfo(const std::string& ms_ll_raw) {
     info.max_prims = ParseInt((*ms_state)[2]);
     info.topology_raw = ParseInt((*ms_state)[3]);
     info.triangle = (info.topology_raw == 2);
+    info.is_line = (info.topology_raw == 1);
+    if (ms_state->size() >= 5) {
+        const long long pb = ParseInt((*ms_state)[4]);
+        if (pb > 0 && pb <= AS_MAX_PAYLOAD_BYTES) info.payload_bytes = static_cast<uint32_t>(pb);
+    }
     info.shader_flags = flags;
     info.has_native16_types = HasNative16Types(ms_ll);
     return info;
+}
+
+AsInfo ParseAsInfo(const std::string& as_ll_raw) {
+    const std::string as_ll = StripDebugInfo(as_ll_raw);
+    Module m(as_ll);
+    ShaderKind k = ShaderKindOf(m);
+    EntryInfo ei = EntryInfoOf(m);
+    auto propsRef = MdRef(ei.eitems[4]);
+    if (!propsRef) throw IrError("AS: no shader flags");
+    auto props_opt = Module::MdItems(m.md_at(*propsRef));
+    if (!props_opt) throw IrError("AS: no shader flags");
+    const auto& props = *props_opt;
+    std::optional<std::vector<std::string>> as_state;
+    long long flags = 0;
+    for (size_t i = 0; i + 1 < props.size(); i += 2) {
+        long long t = ParseInt(props[i]);
+        if (t == 10) {
+            auto r = MdRef(props[i + 1]);
+            if (!r) throw IrError("AS: amplification state reference invalido");
+            auto st = Module::MdItems(m.md_at(*r));
+            if (!st) throw IrError("AS: amplification state tuple invalido");
+            as_state = *st;
+        } else if (t == 0) {
+            flags = ParseInt(props[i + 1]);
+        }
+    }
+    if (!as_state || as_state->size() < 2) throw IrError("AS: amplification shader state incompleto");
+    auto dimsRef = MdRef((*as_state)[0]);
+    if (!dimsRef) throw IrError("AS: numthreads reference invalido");
+    auto dimsOpt = Module::MdItems(m.md_at(*dimsRef));
+    if (!dimsOpt) throw IrError("AS: numthreads tuple invalido");
+    std::vector<long long> dims;
+    for (const std::string& x : *dimsOpt) dims.push_back(ParseInt(x));
+    while (dims.size() < 3) dims.push_back(1);
+    const long long pb = ParseInt((*as_state)[1]);
+    if (pb < 0 || pb > AS_MAX_PAYLOAD_BYTES) throw IrError("AS: payload_bytes out of range");
+    AsInfo info;
+    info.kind = k.kind;
+    info.sm_major = k.major;
+    info.sm_minor = k.minor;
+    info.ntx = dims[0];
+    info.nty = dims[1];
+    info.ntz = dims[2];
+    info.payload_bytes = static_cast<uint32_t>(pb);
+    info.shader_flags = flags;
+    info.has_native16_types = HasNative16Types(as_ll);
+    return info;
+}
+
+namespace {
+
+struct PayloadField {
+    std::vector<int> gepPath;  // indices after the leading i32 0
+    std::string scalarTy;      // "i32" or "float"
+    int arrayLen = 0;          // 0 = single scalar, >0 = [arrayLen x scalarTy]
+    int dwordOffset = 0;       // offset in dwords from start of payload struct
+};
+
+std::string LookupStructDef(const std::vector<std::string>& lines, const std::string& structTy) {
+    const std::string needle = structTy + " = type {";
+    for (const std::string& ln : lines) {
+        const std::string t = Trim(ln);
+        if (t.rfind(needle, 0) == 0) {
+            const size_t open = t.find('{');
+            const size_t close = t.rfind('}');
+            if (open != std::string::npos && close != std::string::npos && close > open) {
+                return Trim(t.substr(open + 1, close - open - 1));
+            }
+        }
+    }
+    return {};
+}
+
+std::vector<std::string> SplitStructMembers(const std::string& body) {
+    std::vector<std::string> parts;
+    int depth = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < body.size(); ++i) {
+        const char c = body[i];
+        if (c == '{' || c == '[' || c == '<') ++depth;
+        else if (c == '}' || c == ']' || c == '>') --depth;
+        else if (c == ',' && depth == 0) {
+            const std::string p = Trim(body.substr(start, i - start));
+            if (!p.empty()) parts.push_back(p);
+            start = i + 1;
+        }
+    }
+    const std::string last = Trim(body.substr(start));
+    if (!last.empty()) parts.push_back(last);
+    return parts;
+}
+
+void CollectPayloadFields(const std::vector<std::string>& lines, const std::string& tyRaw,
+                          std::vector<int>& path, int& dwordCursor, std::vector<PayloadField>& out,
+                          int depth = 0) {
+    if (depth > 8) throw IrError("Payload struct nesting too deep: " + tyRaw);
+    const std::string ty = Trim(tyRaw);
+    if (ty == "i32" || ty == "float") {
+        PayloadField f;
+        f.gepPath = path;
+        f.scalarTy = ty;
+        f.arrayLen = 0;
+        f.dwordOffset = dwordCursor++;
+        out.push_back(std::move(f));
+        return;
+    }
+    static const std::regex re_arr(R"(^\[\s*(\d+)\s*x\s*(.+)\s*\]$)");
+    std::smatch am;
+    if (std::regex_match(ty, am, re_arr)) {
+        const int count = std::stoi(am[1].str());
+        const std::string inner = Trim(am[2].str());
+        if (inner == "i32" || inner == "float") {
+            PayloadField f;
+            f.gepPath = path;
+            f.scalarTy = inner;
+            f.arrayLen = count;
+            f.dwordOffset = dwordCursor;
+            dwordCursor += count;
+            out.push_back(std::move(f));
+            return;
+        }
+        for (int i = 0; i < count; ++i) {
+            path.push_back(i);
+            CollectPayloadFields(lines, inner, path, dwordCursor, out, depth + 1);
+            path.pop_back();
+        }
+        return;
+    }
+    if (!ty.empty() && ty[0] == '%') {
+        const std::string body = LookupStructDef(lines, ty);
+        if (body.empty()) throw IrError("Payload struct definition not found: " + ty);
+        const auto members = SplitStructMembers(body);
+        for (size_t i = 0; i < members.size(); ++i) {
+            path.push_back(static_cast<int>(i));
+            CollectPayloadFields(lines, members[i], path, dwordCursor, out, depth + 1);
+            path.pop_back();
+        }
+        return;
+    }
+    throw IrError("Unsupported payload field type: " + ty);
+}
+
+std::string FormatGepIndices(const std::vector<int>& path, const std::string& extraIdx) {
+    std::string s = "i32 0";
+    for (int idx : path) s += ", i32 " + std::to_string(idx);
+    if (!extraIdx.empty()) s += ", i32 " + extraIdx;
+    return s;
+}
+
+}  // namespace
+
+AsConvertResult ConvertAs(const std::string& as_ll_raw, long long max_ms_groups) {
+    const std::string as_ll = StripDebugInfo(as_ll_raw);
+    Module m(as_ll);
+    ShaderKind sk = ShaderKindOf(m);
+    if (sk.kind != "as") throw IrError("not an amplification shader (" + sk.kind + ")");
+    if (sk.major < 6 || (sk.major == 6 && sk.minor < 5))
+        throw IrError("amplification shaders below SM 6.5 not supported");
+    const bool legacyHandles = (sk.major < 6) || (sk.major == 6 && sk.minor < 6);
+
+    EntryInfo ei = EntryInfoOf(m);
+    auto propsRef = MdRef(ei.eitems[4]);
+    if (!propsRef) throw IrError("AS: no shader flags");
+    auto props_opt = Module::MdItems(m.md_at(*propsRef));
+    if (!props_opt) throw IrError("AS: no shader flags");
+    const auto& props = *props_opt;
+    std::optional<std::vector<std::string>> as_state;
+    long long flags = 0;
+    std::vector<std::string> other_props;
+    for (size_t i = 0; i + 1 < props.size(); i += 2) {
+        long long t = ParseInt(props[i]);
+        if (t == 10) {
+            auto r = MdRef(props[i + 1]);
+            if (!r) throw IrError("AS: amplification state reference invalido");
+            auto st = Module::MdItems(m.md_at(*r));
+            if (!st) throw IrError("AS: amplification state tuple invalido");
+            as_state = *st;
+        } else if (t == 0) {
+            flags = ParseInt(props[i + 1]);
+        } else {
+            other_props.push_back(props[i]);
+            other_props.push_back(props[i + 1]);
+        }
+    }
+    if (!as_state || as_state->size() < 2) throw IrError("AS: amplification shader state incompleto");
+    const long long payload_bytes = ParseInt((*as_state)[1]);
+    if (payload_bytes < 0 || payload_bytes > AS_MAX_PAYLOAD_BYTES)
+        throw IrError("AS: payload_bytes out of range");
+    const long long payload_dwords = (payload_bytes + 3) / 4;
+    const long long payload_stride = (payload_bytes > 0) ? ((payload_bytes + 15) & ~15LL) : 16LL;
+    const long long max_payload_slots = AS_PAYLOAD_POOL_BYTES / payload_stride;
+    long long capped_ms_groups = max_ms_groups;
+    if (capped_ms_groups <= 0 || capped_ms_groups > 65535LL) capped_ms_groups = 65535LL;
+    if (capped_ms_groups > AS_MAX_WORKLIST_ENTRIES) capped_ms_groups = AS_MAX_WORKLIST_ENTRIES;
+
+    auto dimsRef = MdRef((*as_state)[0]);
+    if (!dimsRef) throw IrError("AS: numthreads reference invalido");
+    auto tdims_opt = Module::MdItems(m.md_at(*dimsRef));
+    if (!tdims_opt) throw IrError("AS: numthreads tuple invalido");
+    std::vector<long long> tdims;
+    for (const std::string& x : *tdims_opt) tdims.push_back(ParseInt(x));
+    while (tdims.size() < 3) tdims.push_back(1);
+    const long long nthreads = tdims[0] * tdims[1] * tdims[2];
+    if (nthreads <= 0) throw IrError("AS: invalid numthreads");
+
+    auto sm_name = m.named_md("dx.shaderModel");
+    if (!sm_name) throw IrError("AS: dx.shaderModel metadata not found");
+    auto sm_id = MdRef(*sm_name);
+    if (!sm_id) throw IrError("AS: dx.shaderModel reference invalido");
+    m.set_md(*sm_id, "!{!\"cs\", i32 " + std::to_string(sk.major) + ", i32 " + std::to_string(sk.minor) + "}");
+
+    const long long out_flags = flags | 0x10LL;
+    std::vector<std::string> new_props;
+    new_props.push_back("i32 0");
+    new_props.push_back("i64 " + std::to_string(out_flags));
+    new_props.push_back("i32 4");
+    new_props.push_back((*as_state)[0]);
+    for (const std::string& p : other_props) new_props.push_back(p);
+    const long long props_id = m.add_md("!{" + Join(new_props, ", ") + "}");
+
+    EnsureType(m, "%struct.RWByteAddressBuffer", "{ i32 }");
+    EnsureType(m, "%struct.ByteAddressBuffer", "{ i32 }");
+    EnsureType(m, "%dx.types.Handle", "{ i8* }");
+    EnsureType(m, "%dx.types.ResBind", "{ i32, i32, i32, i8 }");
+    EnsureType(m, "%dx.types.ResourceProperties", "{ i32, i32 }");
+    EnsureType(m, "%dx.types.CBufRet.i32", "{ i32, i32, i32, i32 }");
+
+    long long res_ref = 0;
+    if (auto r = MdRef(ei.eitems[3])) {
+        res_ref = *r;
+    } else {
+        res_ref = m.add_md("!{null, null, null, null}");
+        m.lines.push_back("!dx.resources = !{!" + std::to_string(res_ref) + "}");
+    }
+    std::vector<std::string> res = m.items_of("!" + std::to_string(res_ref));
+    if (res.size() < 4) res.resize(4, "null");
+    auto append_res = [&](size_t slot, const std::string& fmt) -> long long {
+        auto lst = ListOf(m, res[slot]);
+        long long rid = static_cast<long long>(lst.size());
+        std::string entry = ReplaceAll(fmt, "{id}", std::to_string(rid));
+        long long nid = m.add_md(entry);
+        lst.push_back("!" + std::to_string(nid));
+        res[slot] = "!" + std::to_string(m.add_md("!{" + Join(lst, ", ") + "}"));
+        return rid;
+    };
+    const long long uavId = append_res(1,
+        "!{i32 {id}, %struct.RWByteAddressBuffer* undef, !\"\", i32 " + std::to_string(EMU_SPACE) +
+            ", i32 0, i32 1, i32 11, i1 false, i1 false, i1 false, null}");
+    m.set_md(res_ref, "!{" + Join(res, ", ") + "}");
+    ei.eitems[2] = "null";
+    ei.eitems[3] = "!" + std::to_string(res_ref);
+    ei.eitems[4] = "!" + std::to_string(props_id);
+    m.set_md(ei.eid, "!{" + Join(ei.eitems, ", ") + "}");
+    {
+        std::vector<std::string> kept;
+        for (const std::string& ln : m.lines)
+            if (!StartsWith(ln, "!dx.viewIdState")) kept.push_back(ln);
+        m.lines = std::move(kept);
+    }
+
+    const long long nounwind = AttrGroup(m, "nounwind");
+    const long long readnone = AttrGroup(m, "nounwind readnone");
+    const long long readonly = AttrGroup(m, "nounwind readonly");
+    const long long nodup = AttrGroup(m, "noduplicate nounwind");
+    EnsureDecl(m, "dx.op.rawBufferStore.i32",
+               "declare void @dx.op.rawBufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8, i32) #" +
+                   std::to_string(nounwind));
+    EnsureDecl(m, "dx.op.atomicBinOp.i32",
+               "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) #" +
+                   std::to_string(nounwind));
+    EnsureDecl(m, "dx.op.barrier", "declare void @dx.op.barrier(i32, i32) #" + std::to_string(nodup));
+    EnsureDecl(m, "dx.op.flattenedThreadIdInGroup.i32",
+               "declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #" + std::to_string(readnone));
+    if (legacyHandles) {
+        EnsureDecl(m, "dx.op.createHandle",
+                   "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #" +
+                       std::to_string(readonly));
+    } else {
+        EnsureDecl(m, "dx.op.createHandleFromBinding",
+                   "declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1) #" +
+                       std::to_string(readnone));
+        EnsureDecl(m, "dx.op.annotateHandle",
+                   "declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties) #" +
+                       std::to_string(readnone));
+    }
+    {
+        static const std::regex re_drop(R"(^declare .*@dx\.op\.dispatchMesh\.)");
+        std::vector<std::string> kept;
+        for (const std::string& ln : m.lines)
+            if (!std::regex_search(ln, re_drop)) kept.push_back(ln);
+        m.lines = std::move(kept);
+    }
+
+    std::string entry_fn;
+    {
+        static const std::regex re_fn(R"(@([\w.$]+))");
+        std::smatch fm;
+        if (!std::regex_search(ei.eitems[0], fm, re_fn)) throw IrError("AS: entry function name invalido");
+        entry_fn = fm[1].str();
+    }
+    const std::string define = "define void @" + entry_fn + "()";
+
+    static const std::regex re_dm(
+        R"(^\s*call void @dx\.op\.dispatchMesh\.[\w.$]+\(i32 173,\s*i32 ([^,]+),\s*i32 ([^,]+),\s*i32 ([^,]+),\s*(.+)\)$)");
+    static const std::regex re_leftover(R"(@dx\.op\.dispatchMesh\.)");
+
+    std::vector<std::string> out;
+    bool injectedGlobals = false;
+    bool in_main = false;
+    int dmSeq = 0;
+
+    for (const std::string& origLn : m.lines) {
+        if (!injectedGlobals && StartsWith(origLn, "define ")) {
+            injectedGlobals = true;
+            out.push_back("@emu.as_pslot = internal addrspace(3) global i32 undef, align 4");
+            out.push_back("@emu.as_wbase = internal addrspace(3) global i32 undef, align 4");
+            out.push_back("@emu.as_mcount = internal addrspace(3) global i32 undef, align 4");
+        }
+        if (StartsWith(origLn, define)) {
+            in_main = true;
+            out.push_back(origLn);
+            if (legacyHandles) {
+                out.push_back("  %emu.uav = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 " +
+                              std::to_string(uavId) + ", i32 0, i1 false)");
+            } else {
+                out.push_back("  %emu.hu = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind "
+                              "{ i32 0, i32 0, i32 " + std::to_string(EMU_SPACE) + ", i8 1 }, i32 0, i1 false)");
+                out.push_back("  %emu.uav = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.hu, "
+                              "%dx.types.ResourceProperties { i32 4107, i32 0 })");
+            }
+            out.push_back("  %emu.tid = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)");
+            continue;
+        }
+        if (in_main && StartsWith(origLn, "}")) {
+            in_main = false;
+            out.push_back(origLn);
+            continue;
+        }
+        if (!in_main) {
+            out.push_back(origLn);
+            continue;
+        }
+        std::string code = origLn;
+        if (origLn.find("@dx.op.") != std::string::npos) {
+            size_t semi = origLn.find(';');
+            code = RTrim(semi == std::string::npos ? origLn : origLn.substr(0, semi));
+        }
+        std::smatch dm;
+        if (std::regex_match(code, dm, re_dm)) {
+            const std::string mx = Trim(dm[1].str());
+            const std::string my = Trim(dm[2].str());
+            const std::string mz = Trim(dm[3].str());
+            const std::string payloadArg = Trim(dm[4].str());
+            // Extraer tipo puntero (hasta '*' inclusive) y operando (ultimo token).
+            const size_t starPos = payloadArg.find('*');
+            if (starPos == std::string::npos) throw IrError("AS: dispatchMesh payload arg invalid: " + payloadArg);
+            const std::string ptrType = Trim(payloadArg.substr(0, starPos + 1));
+            const bool isGs = ptrType.find("addrspace(3)") != std::string::npos;
+            const size_t lastSp = payloadArg.find_last_of(" \t");
+            const std::string payloadVal = Trim(lastSp == std::string::npos ? payloadArg : payloadArg.substr(lastSp + 1));
+            const std::string p = "emu.dm" + std::to_string(++dmSeq);
+
+            // Sincronizar payload en groupshared antes de leerlo desde tid==0 / grupo.
+            out.push_back("  call void @dx.op.barrier(i32 80, i32 9)");
+            out.push_back("  %" + p + ".xy = mul i32 " + mx + ", " + my);
+            out.push_back("  %" + p + ".tot = mul i32 %" + p + ".xy, " + mz);
+            out.push_back("  %" + p + ".is0 = icmp eq i32 %emu.tid, 0");
+            out.push_back("  br i1 %" + p + ".is0, label %" + p + ".lead, label %" + p + ".sync");
+
+            out.push_back(p + ".lead:");
+            out.push_back("  %" + p + ".pos = icmp ugt i32 %" + p + ".tot, 0");
+            out.push_back("  br i1 %" + p + ".pos, label %" + p + ".alloc, label %" + p + ".zero");
+
+            out.push_back(p + ".zero:");
+            out.push_back("  store i32 0, i32 addrspace(3)* @emu.as_mcount, align 4");
+            out.push_back("  store i32 0, i32 addrspace(3)* @emu.as_pslot, align 4");
+            out.push_back("  store i32 0, i32 addrspace(3)* @emu.as_wbase, align 4");
+            out.push_back("  br label %" + p + ".sync");
+
+            out.push_back(p + ".alloc:");
+            out.push_back("  %" + p + ".ps = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %emu.uav, i32 0, i32 " +
+                          std::to_string(AS_HEADER_OFFSET + 4) + ", i32 undef, i32 undef, i32 1)");
+            out.push_back("  %" + p + ".pok = icmp ult i32 %" + p + ".ps, " + std::to_string(max_payload_slots));
+            out.push_back("  %" + p + ".wb = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %emu.uav, i32 0, i32 " +
+                          std::to_string(AS_HEADER_OFFSET) + ", i32 undef, i32 undef, i32 %" + p + ".tot)");
+            out.push_back("  %" + p + ".wfit = icmp ult i32 %" + p + ".wb, " + std::to_string(capped_ms_groups));
+            out.push_back("  %" + p + ".both = and i1 %" + p + ".pok, %" + p + ".wfit");
+            out.push_back("  %" + p + ".rem = sub i32 " + std::to_string(capped_ms_groups) + ", %" + p + ".wb");
+            out.push_back("  %" + p + ".cl = icmp ult i32 %" + p + ".tot, %" + p + ".rem");
+            out.push_back("  %" + p + ".mc0 = select i1 %" + p + ".cl, i32 %" + p + ".tot, i32 %" + p + ".rem");
+            out.push_back("  %" + p + ".mc = select i1 %" + p + ".both, i32 %" + p + ".mc0, i32 0");
+            out.push_back("  %" + p + ".ov = icmp ult i32 %" + p + ".mc, %" + p + ".tot");
+            out.push_back("  br i1 %" + p + ".ov, label %" + p + ".ovset, label %" + p + ".ovok");
+            out.push_back(p + ".ovset:");
+            out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " +
+                          std::to_string(AS_HEADER_OFFSET + 8) + ", i32 undef, i32 1, i32 undef, i32 undef, i32 undef, i8 1, i32 4)");
+            out.push_back("  br label %" + p + ".ovok");
+            out.push_back(p + ".ovok:");
+            out.push_back("  %" + p + ".endw = add i32 %" + p + ".wb, %" + p + ".mc");
+            out.push_back("  %" + p + ".hasm = icmp ugt i32 %" + p + ".mc, 0");
+            out.push_back("  br i1 %" + p + ".hasm, label %" + p + ".dargs, label %" + p + ".st");
+            out.push_back(p + ".dargs:");
+            // AtomicUMax (op=7) sobre dispatchArgs.x para evitar carrera entre grupos AS.
+            out.push_back("  %" + p + ".dummy = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %emu.uav, i32 7, i32 " +
+                          std::to_string(AS_DISPATCH_ARGS_OFFSET) + ", i32 undef, i32 undef, i32 %" + p + ".endw)");
+            out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " +
+                          std::to_string(AS_DISPATCH_ARGS_OFFSET + 4) +
+                          ", i32 undef, i32 1, i32 1, i32 undef, i32 undef, i8 3, i32 4)");
+            out.push_back("  br label %" + p + ".st");
+            out.push_back(p + ".st:");
+            out.push_back("  store i32 %" + p + ".ps, i32 addrspace(3)* @emu.as_pslot, align 4");
+            out.push_back("  store i32 %" + p + ".wb, i32 addrspace(3)* @emu.as_wbase, align 4");
+            out.push_back("  store i32 %" + p + ".mc, i32 addrspace(3)* @emu.as_mcount, align 4");
+            out.push_back("  br label %" + p + ".sync");
+
+            out.push_back(p + ".sync:");
+            out.push_back("  call void @dx.op.barrier(i32 80, i32 9)");
+            out.push_back("  %" + p + ".mc_t = load i32, i32 addrspace(3)* @emu.as_mcount, align 4");
+            out.push_back("  %" + p + ".go = icmp ugt i32 %" + p + ".mc_t, 0");
+            out.push_back("  br i1 %" + p + ".go, label %" + p + ".work, label %" + p + ".done");
+
+            out.push_back(p + ".work:");
+            out.push_back("  %" + p + ".ps_t = load i32, i32 addrspace(3)* @emu.as_pslot, align 4");
+            out.push_back("  %" + p + ".wb_t = load i32, i32 addrspace(3)* @emu.as_wbase, align 4");
+            if (payload_dwords > 0) {
+                std::string elemTy = Trim(ptrType.substr(0, starPos));
+                const size_t asPos = elemTy.find("addrspace(");
+                if (asPos != std::string::npos) elemTy = Trim(elemTy.substr(0, asPos));
+                const std::string scalarPtrSuffix = isGs ? " addrspace(3)*" : "*";
+                std::vector<int> path;
+                int cursor = 0;
+                std::vector<PayloadField> fields;
+                CollectPayloadFields(m.lines, elemTy, path, cursor, fields);
+                out.push_back("  %" + p + ".pb = mul i32 %" + p + ".ps_t, " + std::to_string(payload_stride));
+                out.push_back("  %" + p + ".po = add i32 %" + p + ".pb, " + std::to_string(AS_PAYLOAD_POOL_OFFSET));
+                std::string prevBlk = p + ".work";
+                for (size_t fi = 0; fi < fields.size(); ++fi) {
+                    const PayloadField& f = fields[fi];
+                    const std::string fp = p + ".f" + std::to_string(fi);
+                    const int byteBase = f.dwordOffset * 4;
+                    if (f.arrayLen <= 0) {
+                        out.push_back("  %" + fp + ".ok = icmp eq i32 %emu.tid, 0");
+                        out.push_back("  br i1 %" + fp + ".ok, label %" + fp + ".st, label %" + fp + ".nx");
+                        out.push_back(fp + ".st:");
+                        out.push_back("  %" + fp + ".sp = getelementptr inbounds " + elemTy + ", " + ptrType + " " +
+                                      payloadVal + ", " + FormatGepIndices(f.gepPath, ""));
+                        out.push_back("  %" + fp + ".sv = load " + f.scalarTy + ", " + f.scalarTy + scalarPtrSuffix +
+                                      " %" + fp + ".sp, align 4");
+                        std::string vReg = "%" + fp + ".sv";
+                        if (f.scalarTy != "i32") {
+                            out.push_back("  %" + fp + ".si = bitcast " + f.scalarTy + " " + vReg + " to i32");
+                            vReg = "%" + fp + ".si";
+                        }
+                        out.push_back("  %" + fp + ".da = add i32 %" + p + ".po, " + std::to_string(byteBase));
+                        out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %" +
+                                      fp + ".da, i32 undef, i32 " + vReg +
+                                      ", i32 undef, i32 undef, i32 undef, i8 1, i32 4)");
+                        out.push_back("  br label %" + fp + ".nx");
+                        out.push_back(fp + ".nx:");
+                        prevBlk = fp + ".nx";
+                    } else {
+                        out.push_back("  br label %" + fp + ".lp");
+                        out.push_back(fp + ".lp:");
+                        out.push_back("  %" + fp + ".k = phi i32 [ %emu.tid, %" + prevBlk + " ], [ %" + fp +
+                                      ".kn, %" + fp + ".bd ]");
+                        out.push_back("  %" + fp + ".c = icmp ult i32 %" + fp + ".k, " + std::to_string(f.arrayLen));
+                        out.push_back("  br i1 %" + fp + ".c, label %" + fp + ".bd, label %" + fp + ".nx");
+                        out.push_back(fp + ".bd:");
+                        out.push_back("  %" + fp + ".sp = getelementptr inbounds " + elemTy + ", " + ptrType + " " +
+                                      payloadVal + ", " + FormatGepIndices(f.gepPath, "%" + fp + ".k"));
+                        out.push_back("  %" + fp + ".sv = load " + f.scalarTy + ", " + f.scalarTy + scalarPtrSuffix +
+                                      " %" + fp + ".sp, align 4");
+                        std::string vReg = "%" + fp + ".sv";
+                        if (f.scalarTy != "i32") {
+                            out.push_back("  %" + fp + ".si = bitcast " + f.scalarTy + " " + vReg + " to i32");
+                            vReg = "%" + fp + ".si";
+                        }
+                        out.push_back("  %" + fp + ".do = mul i32 %" + fp + ".k, 4");
+                        out.push_back("  %" + fp + ".do2 = add i32 %" + fp + ".do, " + std::to_string(byteBase));
+                        out.push_back("  %" + fp + ".da = add i32 %" + p + ".po, %" + fp + ".do2");
+                        out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %" +
+                                      fp + ".da, i32 undef, i32 " + vReg +
+                                      ", i32 undef, i32 undef, i32 undef, i8 1, i32 4)");
+                        out.push_back("  %" + fp + ".kn = add i32 %" + fp + ".k, " + std::to_string(nthreads));
+                        out.push_back("  br label %" + fp + ".lp");
+                        out.push_back(fp + ".nx:");
+                        prevBlk = fp + ".nx";
+                    }
+                }
+                out.push_back("  br label %" + p + ".wstart");
+                out.push_back(p + ".wstart:");
+            } else {
+                out.push_back("  br label %" + p + ".wstart");
+                out.push_back(p + ".wstart:");
+            }
+            out.push_back("  br label %" + p + ".wloop");
+            out.push_back(p + ".wloop:");
+            out.push_back("  %" + p + ".wk = phi i32 [ %emu.tid, %" + p + ".wstart ], [ %" + p + ".wkn, %" + p + ".wbody ]");
+            out.push_back("  %" + p + ".wc = icmp ult i32 %" + p + ".wk, %" + p + ".mc_t");
+            out.push_back("  br i1 %" + p + ".wc, label %" + p + ".wbody, label %" + p + ".done");
+            out.push_back(p + ".wbody:");
+            out.push_back("  %" + p + ".lx = urem i32 %" + p + ".wk, " + mx);
+            out.push_back("  %" + p + ".tq = udiv i32 %" + p + ".wk, " + mx);
+            out.push_back("  %" + p + ".ly = urem i32 %" + p + ".tq, " + my);
+            out.push_back("  %" + p + ".lz = udiv i32 %" + p + ".tq, " + my);
+            out.push_back("  %" + p + ".wi = add i32 %" + p + ".wb_t, %" + p + ".wk");
+            out.push_back("  %" + p + ".wbo = mul i32 %" + p + ".wi, 16");
+            out.push_back("  %" + p + ".wa = add i32 %" + p + ".wbo, " + std::to_string(AS_WORKLIST_OFFSET));
+            out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %" + p +
+                          ".wa, i32 undef, i32 %" + p + ".ps_t, i32 %" + p + ".lx, i32 %" + p + ".ly, i32 %" + p +
+                          ".lz, i8 15, i32 4)");
+            out.push_back("  %" + p + ".wkn = add i32 %" + p + ".wk, " + std::to_string(nthreads));
+            out.push_back("  br label %" + p + ".wloop");
+            out.push_back(p + ".done:");
+            continue;
+        }
+        if (std::regex_search(code, re_leftover)) {
+            throw IrError("AS: unhandled dispatchMesh form: " + Trim(code));
+        }
+        out.push_back(origLn);
+    }
+
+    m.lines = DropUnusedDecls(out);
+    AsConvertResult r;
+    r.ll = m.text();
+    r.payload_bytes = static_cast<uint32_t>(payload_bytes);
+    r.ntx = tdims[0];
+    r.nty = tdims[1];
+    r.ntz = tdims[2];
+    return r;
 }
 
 std::vector<SigElem> ParsePsInputs(const std::string& ps_ll_raw) {
@@ -1300,7 +1847,8 @@ bool CountsCanExceedPrims(const std::string& ms_ll_raw, long long bound_prims, l
 }
 
 MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigElem>* ps_inputs, bool index_only,
-                          long long max_prims_override, bool sanitize_nan, bool compacted, int index_size) {
+                          long long max_prims_override, bool sanitize_nan, bool compacted, int index_size,
+                          bool has_as, uint32_t as_payload_bytes) {
     const std::string ms_ll = StripDebugInfo(ms_ll_raw);
     Module m(ms_ll);
     ShaderKind sk = ShaderKindOf(m);
@@ -1313,10 +1861,10 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     // SM 6.5 no admite createHandleFromBinding/annotateHandle (introducidos en
     // 6.6): se usa el createHandle legacy con el id de rango de dx.resources.
     const bool legacyHandles = (sk.major < 6) || (sk.major == 6 && sk.minor < 6);
-    for (const char* bad : {"getMeshPayload", "storePrimitiveOutput"}) {
-        if (ms_ll.find(std::string("@dx.op.") + bad) != std::string::npos)
-            throw IrError(std::string("unsupported op ") + bad);
-    }
+    if (ms_ll.find("@dx.op.storePrimitiveOutput") != std::string::npos)
+        throw IrError("unsupported op storePrimitiveOutput");
+    if (!has_as && ms_ll.find("@dx.op.getMeshPayload") != std::string::npos)
+        throw IrError("unsupported op getMeshPayload");
 
     EntryInfo ei = EntryInfoOf(m);
     std::vector<SigElem> outputs = ParseSigElements(m, MdRef(ei.sig[1]));
@@ -1359,7 +1907,21 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     long long max_prims = declared_max_prims;
     if (max_prims_override > 0 && max_prims_override <= declared_max_prims) max_prims = max_prims_override;
     if (max_verts <= 0 || max_prims <= 0) throw IrError("invalid mesh shader output limits");
-    if (ParseInt((*ms_state)[3]) != 2) throw IrError("only triangle topology supported");
+    const long long topology_raw = ParseInt((*ms_state)[3]);
+    if (topology_raw != 1 && topology_raw != 2)
+        throw IrError("only triangle/line topology supported");
+    const bool is_line = (topology_raw == 1);
+    const long long verts_per_prim = is_line ? 2LL : 3LL;
+    if (is_line && (index_only || compacted))
+        throw IrError("line topology only supported in FALLBACK mode");
+    long long ms_payload_bytes = static_cast<long long>(as_payload_bytes);
+    if (has_as && ms_payload_bytes == 0 && ms_state->size() >= 5) {
+        ms_payload_bytes = ParseInt((*ms_state)[4]);
+    }
+    if (has_as && (ms_payload_bytes < 0 || ms_payload_bytes > AS_MAX_PAYLOAD_BYTES))
+        throw IrError("AS payload_bytes out of range");
+    const long long payload_dwords = has_as ? ((ms_payload_bytes + 3) / 4) : 0;
+    const long long payload_stride = (ms_payload_bytes > 0) ? ((ms_payload_bytes + 15) & ~15LL) : 16LL;
     auto dimsRef = MdRef((*ms_state)[0]);
     if (!dimsRef) throw IrError("numthreads reference invalido");
     auto tdims_opt = Module::MdItems(m.md_at(*dimsRef));
@@ -1369,18 +1931,20 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     while (tdims.size() < 3) tdims.push_back(1);
     long long nthreads = tdims[0] * tdims[1] * tdims[2];
     if (nthreads <= 0) throw IrError("invalid numthreads");
-    long long idx_bytes = compacted ? (max_prims * 3 * static_cast<long long>(index_size)) : (max_prims * 12);
+    const bool use_r16 = index_only && index_size == 2;
+    const int out_index_size = use_r16 ? 2 : 4;
+    long long idx_bytes = max_prims * verts_per_prim * static_cast<long long>(out_index_size);
     long long vtx_bytes = max_verts * vertex_bytes;
     long long max_groups = 0;
     long long idx_region = 0;
-    if (compacted) {
-        if (vtx_bytes != 0) throw IrError("compacted mode requires vertex_bytes == 0");
+    if (compacted || use_r16) {
+        if (vtx_bytes != 0) throw IrError("R16/compacted mode requires vertex_bytes == 0");
         // Cota por rango de indice de salida uint16 (no por BaseVertexLocation:
         // el indice escrito ya es g_local*max_verts + v).
         uint64_t groupLimit = static_cast<uint64_t>(MAX_FAST_GROUPS);
-        if (index_size == 2) {
+        if (out_index_size == 2) {
             if (max_verts <= 0 || max_verts > 65536)
-                throw IrError("compacted R16: max_verts out of uint16 index range");
+                throw IrError("FAST R16: max_verts out of uint16 index range");
             const uint64_t lim16 = 65536ull / static_cast<uint64_t>(max_verts);
             if (lim16 < groupLimit) groupLimit = lim16;
         }
@@ -1396,7 +1960,7 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
         if (max_groups <= 0) throw IrError("scratch layout: max_groups <= 0");
         // El indice global g*max_verts+v se escribe como i32 (o i16 si R16).
         if (static_cast<uint64_t>(max_groups) * static_cast<uint64_t>(max_verts) > 0x7FFFFFFFull)
-            throw IrError("compacted index product overflows i32");
+            throw IrError("FAST index product overflows i32");
     } else {
         max_groups = SCRATCH_CAP / (idx_bytes + vtx_bytes);
         if (max_groups <= 0) throw IrError("scratch layout: max_groups <= 0");
@@ -1413,10 +1977,12 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     m.set_md(*sm_id, "!{!\"cs\", i32 " + std::to_string(sk.major) + ", i32 " + std::to_string(sk.minor) + "}");
     long long out_flags = flags | 0x10LL;
     if (compacted) {
-        // Wave ops (WavePrefixCountBits/WaveActiveCountBits/WaveReadLaneFirst)
-        // y, para R16, UseNativeLowPrecision exigido por rawBufferStore.i16.
+        // Wave ops (WavePrefixCountBits/WaveActiveCountBits/WaveReadLaneFirst).
         out_flags |= 0x80000LL;
-        if (index_size == 2) out_flags |= 0x20LL;
+    }
+    if (use_r16) {
+        // UseNativeLowPrecision exigido por rawBufferStore.i16 (compacted o direct R16).
+        out_flags |= 0x20LL;
     }
     std::vector<std::string> new_props;
     new_props.push_back("i32 0");
@@ -1530,12 +2096,12 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
         EnsureDecl(m, "dx.op.atomicBinOp.i32",
                    "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) #" +
                        std::to_string(nounwind));
-        if (index_size == 2) {
-            EnsureDecl(m, "dx.op.rawBufferStore.i16",
-                       "declare void @dx.op.rawBufferStore.i16(i32, %dx.types.Handle, i32, i32, i16, i16, i16, "
-                       "i16, i8, i32) #" +
-                           std::to_string(nounwind));
-        }
+    }
+    if (use_r16) {
+        EnsureDecl(m, "dx.op.rawBufferStore.i16",
+                   "declare void @dx.op.rawBufferStore.i16(i32, %dx.types.Handle, i32, i32, i16, i16, i16, "
+                   "i16, i8, i32) #" +
+                       std::to_string(nounwind));
     }
     if (compacted || !tail_fill) {
         long long nodup = AttrGroup(m, "noduplicate nounwind");
@@ -1556,7 +2122,7 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     EnsureType(m, "%dx.types.ResBind", "{ i32, i32, i32, i8 }");
     EnsureType(m, "%dx.types.ResourceProperties", "{ i32, i32 }");
     {
-        static const std::regex re_drop(R"(^declare .*@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput))");
+        static const std::regex re_drop(R"(^declare .*@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput|getMeshPayload))");
         std::vector<std::string> kept;
         for (const std::string& ln : m.lines)
             if (!std::regex_search(ln, re_drop)) kept.push_back(ln);
@@ -1588,6 +2154,7 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     };
 
     long long fill_steps = (max_prims + nthreads - 1) / nthreads;
+    const long long prim_idx_stride = verts_per_prim * static_cast<long long>(out_index_size);
     auto degenerate_fill = [&](const std::string& tag, const std::optional<std::string>& lo) {
         std::vector<std::string> lines;
         for (long long j = 0; j < fill_steps; ++j) {
@@ -1602,19 +2169,31 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 lines.push_back("  br i1 %emu." + tag + "k" + std::to_string(j) + ", label %emu." + tag + "s" +
                                 std::to_string(j) + ", label %emu." + tag + "n" + std::to_string(j));
                 lines.push_back("emu." + tag + "s" + std::to_string(j) + ":");
-                lines.push_back("  %emu." + tag + "a" + std::to_string(j) + "x = mul i32 " + p + ", 12");
+                lines.push_back("  %emu." + tag + "a" + std::to_string(j) + "x = mul i32 " + p + ", " +
+                                std::to_string(prim_idx_stride));
                 lines.push_back("  %emu." + tag + "a" + std::to_string(j) + " = add i32 %emu.ib, %emu." + tag + "a" +
                                 std::to_string(j) + "x");
             } else {
-                lines.push_back("  %emu." + tag + "a" + std::to_string(j) + "x = mul i32 " + p + ", 12");
+                lines.push_back("  %emu." + tag + "a" + std::to_string(j) + "x = mul i32 " + p + ", " +
+                                std::to_string(prim_idx_stride));
                 lines.push_back("  %emu." + tag + "a" + std::to_string(j) + "y = add i32 %emu.ib, %emu." + tag +
                                 "a" + std::to_string(j) + "x");
                 lines.push_back("  %emu." + tag + "a" + std::to_string(j) + " = select i1 " + cond + ", i32 %emu." +
                                 tag + "a" + std::to_string(j) + "y, i32 " + std::to_string(TRASH));
             }
-            lines.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %emu." + tag +
-                            "a" + std::to_string(j) +
-                            ", i32 undef, i32 %emu.gv, i32 %emu.gv, i32 %emu.gv, i32 undef, i8 7, i32 4)");
+            if (is_line) {
+                lines.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %emu." +
+                                tag + "a" + std::to_string(j) +
+                                ", i32 undef, i32 %emu.gv, i32 %emu.gv, i32 undef, i32 undef, i8 3, i32 4)");
+            } else if (use_r16) {
+                lines.push_back("  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 %emu." +
+                                tag + "a" + std::to_string(j) +
+                                ", i32 undef, i16 %emu.gv16, i16 %emu.gv16, i16 %emu.gv16, i16 undef, i8 7, i32 2)");
+            } else {
+                lines.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 %emu." +
+                                tag + "a" + std::to_string(j) +
+                                ", i32 undef, i32 %emu.gv, i32 %emu.gv, i32 %emu.gv, i32 undef, i8 7, i32 4)");
+            }
             if (lo) {
                 lines.push_back("  br label %emu." + tag + "n" + std::to_string(j));
                 lines.push_back("emu." + tag + "n" + std::to_string(j) + ":");
@@ -1777,12 +2356,15 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
         R"(^\s*call void @dx\.op\.storeVertexOutput\.(\w+)\(i32 171, i32 (\d+), i32 ([^,]+), i8 (\d+), (\w+) ([^,]+), i32 ([^)]+)\)$)");
     static const std::regex re_set_counts(R"(^\s*call void @dx\.op\.setMeshOutputCounts\(i32 168, i32 ([^,]+), i32 ([^)]+)\)$)");
     static const std::regex re_emit(R"(^\s*call void @dx\.op\.emitIndices\(i32 169, i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^)]+)\)$)");
-    static const std::regex re_leftover(R"(@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput))");
+    static const std::regex re_leftover(R"(@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput|getMeshPayload))");
+    static const std::regex re_get_payload(
+        R"(^\s*(%[\w.]+) = call ([^@]+) @dx\.op\.getMeshPayload\.[\w.$]+\(i32 170\)$)");
 
     bool in_main = false;
     std::string cur_block = "%emu.cont";
     std::optional<std::string> split_block;
     int compact_emit_seq = 0;
+    int payload_seq = 0;
     std::map<std::string, std::string> block_redirect;
     std::set<size_t> protected_phi_lines;
     auto redirect_block = [&](const std::string& oldLabel, const std::string& newLabel) {
@@ -1810,25 +2392,53 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 out.push_back("  %emu.args = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.ha, "
                               "%dx.types.ResourceProperties { i32 11, i32 0 })");
             }
-            out.push_back("  %emu.d = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle "
-                          "%emu.args, i32 0, i32 undef, i8 7, i32 4)");
-            out.push_back("  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.d, 0");
-            out.push_back("  %emu.dimy = extractvalue %dx.types.ResRet.i32 %emu.d, 1");
-            out.push_back("  %emu.dimz = extractvalue %dx.types.ResRet.i32 %emu.d, 2");
-            out.push_back("  %emu.gx = call i32 @dx.op.groupId.i32(i32 94, i32 0)");
-            out.push_back("  %emu.gy = call i32 @dx.op.groupId.i32(i32 94, i32 1)");
-            out.push_back("  %emu.gz = call i32 @dx.op.groupId.i32(i32 94, i32 2)");
-            out.push_back("  %emu.l0 = mul i32 %emu.gz, %emu.dimy");
-            out.push_back("  %emu.l1 = add i32 %emu.l0, %emu.gy");
-            out.push_back("  %emu.l2 = mul i32 %emu.l1, %emu.dimx");
-            out.push_back("  %emu.g = add i32 %emu.l2, %emu.gx");
-            out.push_back("  %emu.ok = icmp ult i32 %emu.g, " + std::to_string(max_groups));
+            if (has_as) {
+                // Hito 7 Fase 3: cuando hay Amplification Shader, MS se lanza
+                // en 1D indirecto (totalMsGroups, 1, 1); groupId logico y
+                // payloadSlot vienen de worklist[g_global].
+                out.push_back("  %emu.as_d = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle "
+                              "%emu.uav, i32 " + std::to_string(AS_DISPATCH_ARGS_OFFSET) + ", i32 undef, i8 1, i32 4)");
+                out.push_back("  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.as_d, 0");
+                out.push_back("  %emu.dimy = add i32 0, 1");
+                out.push_back("  %emu.dimz = add i32 0, 1");
+                out.push_back("  %emu.gx = call i32 @dx.op.groupId.i32(i32 94, i32 0)");
+                out.push_back("  %emu.gy = add i32 0, 0");
+                out.push_back("  %emu.gz = add i32 0, 0");
+                out.push_back("  %emu.g = add i32 %emu.gx, 0");
+                out.push_back("  %emu.ok = icmp ult i32 %emu.g, " + std::to_string(max_groups));
+                out.push_back("  %emu.wbo = mul i32 %emu.g, 16");
+                out.push_back("  %emu.wa0 = add i32 %emu.wbo, " + std::to_string(AS_WORKLIST_OFFSET));
+                out.push_back("  %emu.wa = select i1 %emu.ok, i32 %emu.wa0, i32 " + std::to_string(TRASH));
+                out.push_back("  %emu.wl = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle "
+                              "%emu.uav, i32 %emu.wa, i32 undef, i8 15, i32 4)");
+                out.push_back("  %emu.as_pslot = extractvalue %dx.types.ResRet.i32 %emu.wl, 0");
+                out.push_back("  %emu.as_lgx = extractvalue %dx.types.ResRet.i32 %emu.wl, 1");
+                out.push_back("  %emu.as_lgy = extractvalue %dx.types.ResRet.i32 %emu.wl, 2");
+                out.push_back("  %emu.as_lgz = extractvalue %dx.types.ResRet.i32 %emu.wl, 3");
+            } else {
+                out.push_back("  %emu.d = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle "
+                              "%emu.args, i32 0, i32 undef, i8 7, i32 4)");
+                out.push_back("  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.d, 0");
+                out.push_back("  %emu.dimy = extractvalue %dx.types.ResRet.i32 %emu.d, 1");
+                out.push_back("  %emu.dimz = extractvalue %dx.types.ResRet.i32 %emu.d, 2");
+                out.push_back("  %emu.gx = call i32 @dx.op.groupId.i32(i32 94, i32 0)");
+                out.push_back("  %emu.gy = call i32 @dx.op.groupId.i32(i32 94, i32 1)");
+                out.push_back("  %emu.gz = call i32 @dx.op.groupId.i32(i32 94, i32 2)");
+                out.push_back("  %emu.l0 = mul i32 %emu.gz, %emu.dimy");
+                out.push_back("  %emu.l1 = add i32 %emu.l0, %emu.gy");
+                out.push_back("  %emu.l2 = mul i32 %emu.l1, %emu.dimx");
+                out.push_back("  %emu.g = add i32 %emu.l2, %emu.gx");
+                out.push_back("  %emu.ok = icmp ult i32 %emu.g, " + std::to_string(max_groups));
+            }
             out.push_back("  %emu.ib0 = mul i32 %emu.g, " + std::to_string(idx_bytes));
             out.push_back("  %emu.ib = select i1 %emu.ok, i32 %emu.ib0, i32 " + std::to_string(TRASH));
             out.push_back("  %emu.vb0 = mul i32 %emu.g, " + std::to_string(vtx_bytes));
             out.push_back("  %emu.vb1 = add i32 %emu.vb0, " + std::to_string(idx_region));
             out.push_back("  %emu.vb = select i1 %emu.ok, i32 %emu.vb1, i32 " + std::to_string(TRASH));
             out.push_back("  %emu.gv = mul i32 %emu.g, " + std::to_string(max_verts));
+            if (use_r16 && !compacted) {
+                out.push_back("  %emu.gv16 = trunc i32 %emu.gv to i16");
+            }
             out.push_back("  %emu.tid = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)");
             // offset_lines es multi-linea: separar.
             {
@@ -1896,7 +2506,7 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
             out.push_back("  %emu.n1 = mul i32 %emu.n0, %emu.dimz");
             out.push_back("  %emu.n2 = icmp ult i32 %emu.n1, " + std::to_string(max_groups));
             out.push_back("  %emu.n3 = select i1 %emu.n2, i32 %emu.n1, i32 " + std::to_string(max_groups));
-            out.push_back("  %emu.ic = mul i32 %emu.n3, " + std::to_string(max_prims * 3));
+            out.push_back("  %emu.ic = mul i32 %emu.n3, " + std::to_string(max_prims * verts_per_prim));
             out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " +
                           std::to_string(DRAW_ARGS) + ", i32 undef, i32 %emu.ic, i32 1, i32 0, i32 0, i8 15, i32 4)");
             out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " +
@@ -1928,11 +2538,93 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
             size_t semi = ln.find(';');
             code = RTrim(semi == std::string::npos ? ln : ln.substr(0, semi));
         }
+        std::smatch pm;
+        if (has_as && std::regex_match(code, pm, re_get_payload)) {
+            const std::string lhs = pm[1].str();
+            std::string ptrTy = Trim(pm[2].str());
+            const size_t starPos = ptrTy.find('*');
+            if (starPos == std::string::npos) throw IrError("MS: getMeshPayload invalid return type: " + ptrTy);
+            const std::string elemTy = Trim(ptrTy.substr(0, starPos));
+            const std::string pl = "emu.pl" + std::to_string(++payload_seq);
+            const std::string curBlkLabel = cur_block;
+            out.push_back("  %" + pl + ".buf = alloca " + elemTy + ", align 4");
+            if (payload_dwords > 0) {
+                std::vector<int> path;
+                int cursor = 0;
+                std::vector<PayloadField> fields;
+                CollectPayloadFields(m.lines, elemTy, path, cursor, fields);
+                out.push_back("  %" + pl + ".pb = mul i32 %emu.as_pslot, " + std::to_string(payload_stride));
+                out.push_back("  %" + pl + ".po = add i32 %" + pl + ".pb, " + std::to_string(AS_PAYLOAD_POOL_OFFSET));
+                std::string prevBlk = curBlkLabel;
+                for (size_t fi = 0; fi < fields.size(); ++fi) {
+                    const PayloadField& f = fields[fi];
+                    const std::string fp = pl + ".f" + std::to_string(fi);
+                    const int byteBase = f.dwordOffset * 4;
+                    if (f.arrayLen <= 0) {
+                        out.push_back("  %" + fp + ".sa = add i32 %" + pl + ".po, " + std::to_string(byteBase));
+                        out.push_back("  %" + fp + ".ld = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, "
+                                      "%dx.types.Handle %emu.uav, i32 %" + fp + ".sa, i32 undef, i8 1, i32 4)");
+                        out.push_back("  %" + fp + ".lv = extractvalue %dx.types.ResRet.i32 %" + fp + ".ld, 0");
+                        std::string vReg = "%" + fp + ".lv";
+                        if (f.scalarTy != "i32") {
+                            out.push_back("  %" + fp + ".lf = bitcast i32 " + vReg + " to " + f.scalarTy);
+                            vReg = "%" + fp + ".lf";
+                        }
+                        out.push_back("  %" + fp + ".dp = getelementptr inbounds " + elemTy + ", " + elemTy + "* %" +
+                                      pl + ".buf, " + FormatGepIndices(f.gepPath, ""));
+                        out.push_back("  store " + f.scalarTy + " " + vReg + ", " + f.scalarTy + "* %" + fp +
+                                      ".dp, align 4");
+                    } else {
+                        const std::string loopLbl = fp + ".loop";
+                        const std::string bodyLbl = fp + ".body";
+                        const std::string doneLbl = fp + ".done";
+                        out.push_back("  br label %" + loopLbl);
+                        out.push_back(loopLbl + ":");
+                        protected_phi_lines.insert(out.size());
+                        out.push_back("  %" + fp + ".k = phi i32 [ 0, " + prevBlk + " ], [ %" + fp + ".kn, %" +
+                                      bodyLbl + " ]");
+                        out.push_back("  %" + fp + ".c = icmp ult i32 %" + fp + ".k, " + std::to_string(f.arrayLen));
+                        out.push_back("  br i1 %" + fp + ".c, label %" + bodyLbl + ", label %" + doneLbl);
+                        out.push_back(bodyLbl + ":");
+                        out.push_back("  %" + fp + ".ko = mul i32 %" + fp + ".k, 4");
+                        out.push_back("  %" + fp + ".ko2 = add i32 %" + fp + ".ko, " + std::to_string(byteBase));
+                        out.push_back("  %" + fp + ".sa = add i32 %" + pl + ".po, %" + fp + ".ko2");
+                        out.push_back("  %" + fp + ".ld = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, "
+                                      "%dx.types.Handle %emu.uav, i32 %" + fp + ".sa, i32 undef, i8 1, i32 4)");
+                        out.push_back("  %" + fp + ".lv = extractvalue %dx.types.ResRet.i32 %" + fp + ".ld, 0");
+                        std::string vReg = "%" + fp + ".lv";
+                        if (f.scalarTy != "i32") {
+                            out.push_back("  %" + fp + ".lf = bitcast i32 " + vReg + " to " + f.scalarTy);
+                            vReg = "%" + fp + ".lf";
+                        }
+                        out.push_back("  %" + fp + ".dp = getelementptr inbounds " + elemTy + ", " + elemTy + "* %" +
+                                      pl + ".buf, " + FormatGepIndices(f.gepPath, "%" + fp + ".k"));
+                        out.push_back("  store " + f.scalarTy + " " + vReg + ", " + f.scalarTy + "* %" + fp +
+                                      ".dp, align 4");
+                        out.push_back("  %" + fp + ".kn = add i32 %" + fp + ".k, 1");
+                        out.push_back("  br label %" + loopLbl);
+                        out.push_back(doneLbl + ":");
+                        prevBlk = "%" + doneLbl;
+                    }
+                }
+                if (prevBlk != curBlkLabel) {
+                    redirect_block(cur_block, prevBlk);
+                    cur_block = prevBlk;
+                }
+            }
+            out.push_back("  " + lhs + " = getelementptr inbounds " + elemTy + ", " + elemTy + "* %" + pl + ".buf, i32 0");
+            continue;
+        }
         std::smatch gm;
         if (std::regex_match(code, gm, re_gid)) {
             std::string lhs = gm[1].str();
             std::string op = gm[2].str();
             int comp = std::stoi(gm[3].str());
+            if (has_as && op == "groupId") {
+                static const char* xyz = "xyz";
+                out.push_back("  " + lhs + " = add i32 %emu.as_lg" + std::string(1, xyz[comp]) + ", 0");
+                continue;
+            }
             std::string raw = tmp();
             static const char* xyz = "xyz";
             std::string a(1, xyz[comp]);
@@ -2063,8 +2755,19 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 cur_block = "%" + afterLbl;
                 continue;
             }
+            if (is_line) {
+                std::string t = tmp();
+                out.push_back("  " + t + " = mul i32 " + p + ", " + std::to_string(prim_idx_stride));
+                std::string a = addr_expr(out, "%emu.ib", 0, {t});
+                std::string g0 = tmp(), g1 = tmp();
+                out.push_back("  " + g0 + " = add i32 " + v0 + ", %emu.gv");
+                out.push_back("  " + g1 + " = add i32 " + v1 + ", %emu.gv");
+                out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " + a +
+                              ", i32 undef, i32 " + g0 + ", i32 " + g1 + ", i32 undef, i32 undef, i8 3, i32 4)");
+                continue;
+            }
             std::string t = tmp();
-            out.push_back("  " + t + " = mul i32 " + p + ", 12");
+            out.push_back("  " + t + " = mul i32 " + p + ", " + std::to_string(prim_idx_stride));
             std::string a = addr_expr(out, "%emu.ib", 0, {t});
             std::vector<std::string> gvs;
             for (const std::string& v : {v0, v1, v2}) {
@@ -2072,9 +2775,19 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 out.push_back("  " + g + " = add i32 " + v + ", %emu.gv");
                 gvs.push_back(g);
             }
-            out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " + a +
-                          ", i32 undef, i32 " + gvs[0] + ", i32 " + gvs[1] + ", i32 " + gvs[2] +
-                          ", i32 undef, i8 7, i32 4)");
+            if (use_r16) {
+                std::string t0 = tmp(), t1 = tmp(), t2 = tmp();
+                out.push_back("  " + t0 + " = trunc i32 " + gvs[0] + " to i16");
+                out.push_back("  " + t1 + " = trunc i32 " + gvs[1] + " to i16");
+                out.push_back("  " + t2 + " = trunc i32 " + gvs[2] + " to i16");
+                out.push_back("  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 " + a +
+                              ", i32 undef, i16 " + t0 + ", i16 " + t1 + ", i16 " + t2 +
+                              ", i16 undef, i8 7, i32 2)");
+            } else {
+                out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " + a +
+                              ", i32 undef, i32 " + gvs[0] + ", i32 " + gvs[1] + ", i32 " + gvs[2] +
+                              ", i32 undef, i8 7, i32 4)");
+            }
             continue;
         }
         if (std::regex_search(code, re_leftover)) {
@@ -2132,10 +2845,61 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     outRes.meta.layout = std::move(layout);
     outRes.meta.tail_fill = tail_fill;
     outRes.meta.compacted = compacted;
-    outRes.meta.index_size = compacted ? index_size : 4;
+    outRes.meta.is_line = is_line;
+    outRes.meta.index_size = out_index_size;
     outRes.outputs = std::move(outputs);
     outRes.nan_sanitized = nan_sanitized;
     return outRes;
+}
+
+bool ShouldPreferDirectR16(const std::string& ms_ll) {
+    // Env override para A/B benchmark: MESH_HYBRID_FAST_R16_MODE=direct|compacted|auto.
+    if (const char* env = std::getenv("MESH_HYBRID_FAST_R16_MODE")) {
+        std::string mode = env;
+        std::transform(mode.begin(), mode.end(), mode.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (mode == "direct") return true;
+        if (mode == "compacted") return false;
+    }
+    // Heuristica estatica conservadora: si el MS usa compactacion wave/atomic
+    // o setMeshOutputCounts con valor dinamico calculado tras operaciones de
+    // wave/ballot/culling, preferir COMPACTED. En geometria densa (como
+    // ms_game.hlsl o D3D12MeshletRender), DIRECT R16 evita wave ops, atomicos,
+    // udiv 3, escritura de draw args por grupo e indireccion ExecuteIndirect.
+    const bool hasWaveOrAtomic =
+        ms_ll.find("@dx.op.wave") != std::string::npos ||
+        ms_ll.find("@dx.op.atomicBinOp") != std::string::npos;
+    if (hasWaveOrAtomic) return false;
+    try {
+        const std::string clean = StripDebugInfo(ms_ll);
+        Module m(clean);
+        EntryInfo ei = EntryInfoOf(m);
+        static const std::regex re_fn(R"(@([\w.$]+))");
+        std::smatch fm;
+        if (!std::regex_search(ei.eitems[0], fm, re_fn)) return false;
+        const std::string define = "define void @" + fm[1].str() + "()";
+        size_t start = m.lines.size(), end = m.lines.size();
+        for (size_t i = 0; i < m.lines.size(); ++i) {
+            if (StartsWith(m.lines[i], define)) {
+                start = i;
+                break;
+            }
+        }
+        for (size_t k = start; k < m.lines.size(); ++k) {
+            if (StartsWith(m.lines[k], "}")) {
+                end = k;
+                break;
+            }
+        }
+        if (start < end) {
+            std::vector<std::string> body(m.lines.begin() + static_cast<std::ptrdiff_t>(start + 1),
+                                          m.lines.begin() + static_cast<std::ptrdiff_t>(end));
+            static const std::regex re_counts(R"(@dx\.op\.setMeshOutputCounts\()");
+            return CallPostDominates(body, re_counts);
+        }
+    } catch (...) {
+    }
+    return false;
 }
 
 VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw, bool sanitize_nan) {

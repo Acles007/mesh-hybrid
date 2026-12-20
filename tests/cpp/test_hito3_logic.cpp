@@ -516,11 +516,11 @@ void TestFastCompactedValidation() {
         f.fastIndexSize = 4;
         expectFast(f, FastReject::kFastIndexR16Mismatch, "INDEX_R16 exige index_size==2");
     }
-    // INDEX_R16 sin COMPACTED no es valido (solo compacted R16 usa indice 2).
+    // Hito 7 Fase 1: INDEX_R16 sin COMPACTED es valido (FAST_R16_DIRECT).
     {
         FastCheckInput f = makeCompactedR16();
         f.fastCompacted = false;
-        expectFast(f, FastReject::kFastIndexR16Mismatch, "INDEX_R16 sin COMPACTED rechazado");
+        expectFast(f, FastReject::kNone, "FAST_R16_DIRECT (INDEX_R16 sin COMPACTED) aceptado");
     }
     {
         FastCheckInput f = MakeValidFast();

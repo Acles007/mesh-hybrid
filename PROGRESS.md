@@ -20,9 +20,15 @@
   - **Hooks `ID3D12PipelineLibrary`/`1`:** `CreatePipelineLibrary` (44), `StorePipeline` (8, omite stand-ins vía `IsEmuPso`), `LoadGraphicsPipeline` (9), `LoadComputePipeline` (10), `LoadPipeline` (13, delega MS y rechaza AS+MS `0x80070057`).
   - **Auditoría:** Release `/W4` 0 errores/0 warnings, `d3d12.dll` sin imports de `d3d12.dll`/`dxcompiler.dll`, `refs/` limpio, `ctest` 1/1, Python 89/89, `selftest` OK, `validate_samples.ps1` OK (`MeshletInstancing` 24/24 FAST), `build_and_warm.ps1` OK (`D3D12MeshletRender` 22/22 emulados, `from_cache=1`, `nan_free=1`), 7 benchmarks PASS.
 
-## Backlog / Hito 7
+- [x] **Hito 7 (ABI 11, `pipeline_lib.bin` + `AS + MS` — rama `hito-7`, 20/12/2026):** cerrado y verificado (`docs/HITO7_CONTRACT.md`, `docs/HITO7_AS_DESIGN.md`, `docs/BENCHMARK.md`, `docs/benchmark_results.json`, `d3d12.dll` sha256 `85cd8354...2379abf`), listo para revisión y release `v0.8.0` (sin merge/push a `master`).
+  - **Fase 1 (Hot-path GPU/CPU):** dirty-tracking + lazy restore en `ClState`/`FlushEmuStateIfActive`, variante **`FAST_R16_DIRECT`** (sin wave ops/atómicos/`ExecuteIndirect` cuando no hay culling dinámico) y benchmark intercalado. `Large` (27×30): `mh_fast` **57.56 µs** vs `meshemu_vs` **74.02 µs** (**−22.24%**) y `mh_fallback` **142.29 µs** (**−59.55%**); `IndirectLarge`: **58.43 µs** (**−58.52%**); `Standard` (9×9): 16.09 vs 15.08 µs (CPU 1.76 vs 1.67 µs).
+  - **Fase 2 (Precarga SCSKiller):** `OnDeviceCreated`, stand-in `CachedPSO` reuse, dedup RS, **`ID3D12PipelineLibrary1`** (`shared/pipeline_lib_cache.h`, `cache/pipeline_lib.bin` con fallback a `pso_cache.bin` v2), `--pipeline-lib`/`--target-exe`, y `ColdStartHeavy` (16 shaders no triviales). `ColdStart` `PsoCount=1`: **1.328 ms** (−34.9% vs v0.7.1; rep1 **1.44 ms** vs 6.08 ms `meshemu_cold`); `ColdStartHeavy` rep1: **15.96 ms** vs 83.13 ms `mh_cold` (**5.21×**) y 25.82 ms `meshemu_cold`. 0 blobs rechazados.
+  - **Fase 3 (Amplification Shaders `AS + MS` + `LINE`):** `ConvertAs` + `ConvertMs(has_as=true)` con copia tipada `CollectPayloadFields` (sin `bitcast` TGSM), `asDispatchArgBuf` (sin conflicto `UAV`/`INDIRECT_ARGUMENT`), `MetaFile::reserved[0..2]`, `PsoStage::AsCs=4`/`JobStage::AsCs=4`, `Hk_PlLoadPipeline`, `test_hito7_as.cpp`, `test_hito7_as_bundle.py`, y `-Mode AsMs` (49.11% culling real, GPU **17.48 µs**).
+  - **Auditoría Fase 4:** Release x64 `/W4` 0 errores/0 warnings, `dumpbin /imports` sin `d3d12.dll`/`dxcompiler.dll`, `refs/` intacto, `ctest` 1/1, Python **91/91**, `registry_schema.py --selftest` OK, `validate_samples.ps1` **4/4 OK** (`MeshletRender`, `MeshletInstancing`, `MeshletCull`, `DynamicLOD`, `skipped=0`, `logs/failed/` vacío), `build_and_warm.ps1` OK, 7 modos de benchmark OK.
 
-- [ ] Emulación de Amplification Shaders (`MeshletCull`, `DynamicLOD`).
+## Backlog / Hito 8
+
 - [ ] Multi-cola real más allá de fail-safe skip.
 - [ ] Persistencia `gfx_state.bin` integrada en `scripts/build_and_warm.ps1` para `D3D12MeshletRender`.
+- [ ] Optimización `FAST` / `R16` sobre `AS + MS` y eliminación de `ExecuteIndirect` intermedio cuando el payload sea estático.
 - [ ] Validación en juego / motor GPU-driven real.

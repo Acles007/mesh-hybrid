@@ -583,6 +583,9 @@ enum ClSlot {
     kClClose = 9,
     kClReset = 10,
     kClClearState = 11,
+    kClDrawInstanced = 12,
+    kClDrawIndexedInstanced = 13,
+    kClDispatch = 14,
     kClCopyBufferRegion = 15,
     kClCopyTextureRegion = 16,
     kClCopyResource = 17,
@@ -628,7 +631,8 @@ SlotTab t_devCreateCommandQueue, t_devCreateGraphicsPipelineState, t_devCreateCo
 
 SlotTab t_plStorePipeline, t_plLoadGraphicsPipeline, t_plLoadComputePipeline, t_plLoadPipeline;
 
-SlotTab t_clClose, t_clReset, t_clClearState, t_clCopyBufferRegion, t_clCopyTextureRegion, t_clCopyResource,
+SlotTab t_clClose, t_clReset, t_clClearState, t_clDrawInstanced, t_clDrawIndexedInstanced, t_clDispatch,
+    t_clCopyBufferRegion, t_clCopyTextureRegion, t_clCopyResource,
     t_clIASetPrimitiveTopology, t_clSetPipelineState, t_clResourceBarrier, t_clSetComputeRootSignature,
     t_clSetGraphicsRootSignature, t_clSetRoot[12], t_clIASetIndexBuffer, t_clIASetVertexBuffers,
     t_clClearUavUint, t_clClearUavFloat, t_clExecuteIndirect, t_clDispatchMesh;
@@ -919,15 +923,6 @@ HRESULT STDMETHODCALLTYPE Hk_PlLoadPipeline(ID3D12PipelineLibrary1* self, LPCWST
     try {
         mh::StreamView sv(pDesc);
         if (sv.ok && sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) != nullptr) {
-            if (sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS) != nullptr) {
-                // Rechazo seguro fail-safe para Amplification Shaders (reservado Hito 7).
-                mh::DiagLog("warn", "PipelineLibrary1::LoadPipeline(AS+MS) rechazado fail-safe (0x80070057)");
-                mh::QueuePsoFailure(std::string(), std::string(), std::string(),
-                                    static_cast<int32_t>(E_INVALIDARG),
-                                    "PipelineLibrary1::LoadPipeline(amplification_unsupported)");
-                mh::track::OnPsoCreated(nullptr, pDesc, E_INVALIDARG);
-                return E_INVALIDARG;
-            }
             ID3D12Device2* dev2 = nullptr;
             if (FAILED(self->GetDevice(IID_PPV_ARGS(&dev2))) || !dev2) {
                 if (dev2) dev2->Release();
@@ -1535,7 +1530,7 @@ void STDMETHODCALLTYPE Hk_ClClearUavFloat(ID3D12GraphicsCommandList* self,
     mh::track::OnCmdWrite(self, pResource, mh::track::kWkClearUavFloat);
 }
 
-mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList6* self) {
+mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList* self) {
     mh::emu::EmuClOps o;
     void* s = self;
     o.resourceBarrier = ORIG(t_clResourceBarrier, s, decltype(o.resourceBarrier));
@@ -1554,10 +1549,8 @@ mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList6* self) {
     o.setGraphicsRootUnorderedAccessView = ORIG(t_clSetRoot[11], s, decltype(o.setGraphicsRootUnorderedAccessView));
     o.iasetIndexBuffer = ORIG(t_clIASetIndexBuffer, s, decltype(o.iasetIndexBuffer));
     o.iasetPrimitiveTopology = ORIG(t_clIASetPrimitiveTopology, s, decltype(o.iasetPrimitiveTopology));
-    if (self) {
-        o.dispatch = (decltype(o.dispatch))((*(void***)self)[14]);
-        o.drawIndexedInstanced = (decltype(o.drawIndexedInstanced))((*(void***)self)[13]);
-    }
+    o.dispatch = ORIG(t_clDispatch, s, decltype(o.dispatch));
+    o.drawIndexedInstanced = ORIG(t_clDrawIndexedInstanced, s, decltype(o.drawIndexedInstanced));
     o.executeIndirect = ORIG(t_clExecuteIndirect, s, decltype(o.executeIndirect));
     o.copyBufferRegion = ORIG(t_clCopyBufferRegion, s, decltype(o.copyBufferRegion));
     o.createBuffer = &OrigEmuCreateBuffer;
@@ -1571,7 +1564,7 @@ mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList6* self) {
 // Hito 5A: cache thread-local de EmuClOps por vtable de command list. ORIG()
 // resuelve el original por vtable (SlotTab); el resultado solo depende de la
 // vtable, asi que se reutiliza sin 17 busquedas por DispatchMesh.
-const mh::emu::EmuClOps& GetClOpsCached(ID3D12GraphicsCommandList6* self) {
+const mh::emu::EmuClOps& GetClOpsCached(ID3D12GraphicsCommandList* self) {
     thread_local void* cachedVt = nullptr;
     thread_local mh::emu::EmuClOps cachedOps{};
     void* vt = self ? *(void***)self : nullptr;
@@ -1579,6 +1572,31 @@ const mh::emu::EmuClOps& GetClOpsCached(ID3D12GraphicsCommandList6* self) {
     cachedOps = MakeClOps(self);
     cachedVt = vt;
     return cachedOps;
+}
+
+void STDMETHODCALLTYPE Hk_ClDrawInstanced(ID3D12GraphicsCommandList* self, UINT VertexCountPerInstance,
+                                          UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation) {
+    if (mh::track::AnyEmuActive()) mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
+    auto o = ORIG(t_clDrawInstanced, self, decltype(&Hk_ClDrawInstanced));
+    if (!o) return;
+    o(self, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+}
+
+void STDMETHODCALLTYPE Hk_ClDrawIndexedInstanced(ID3D12GraphicsCommandList* self, UINT IndexCountPerInstance,
+                                                 UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation,
+                                                 UINT StartInstanceLocation) {
+    if (mh::track::AnyEmuActive()) mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
+    auto o = ORIG(t_clDrawIndexedInstanced, self, decltype(&Hk_ClDrawIndexedInstanced));
+    if (!o) return;
+    o(self, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+}
+
+void STDMETHODCALLTYPE Hk_ClDispatch(ID3D12GraphicsCommandList* self, UINT ThreadGroupCountX, UINT ThreadGroupCountY,
+                                     UINT ThreadGroupCountZ) {
+    if (mh::track::AnyEmuActive()) mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
+    auto o = ORIG(t_clDispatch, self, decltype(&Hk_ClDispatch));
+    if (!o) return;
+    o(self, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 }
 
 void STDMETHODCALLTYPE Hk_ClExecuteIndirect(ID3D12GraphicsCommandList* self, ID3D12CommandSignature* pCommandSignature,
@@ -1622,6 +1640,7 @@ void STDMETHODCALLTYPE Hk_ClExecuteIndirect(ID3D12GraphicsCommandList* self, ID3
                                         pCountBuffer, CountBufferOffset);
         return;
     }
+    if (mh::track::AnyEmuActive()) mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
     auto o = ORIG(t_clExecuteIndirect, self, decltype(&Hk_ClExecuteIndirect));
     if (!o) return;
     o(self, pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer,
@@ -1704,6 +1723,9 @@ void HookBaseClSlots(void* obj) {
     HookSlot(t_clClose, obj, kClClose, (void*)&Hk_ClClose);
     HookSlot(t_clReset, obj, kClReset, (void*)&Hk_ClReset);
     HookSlot(t_clClearState, obj, kClClearState, (void*)&Hk_ClClearState);
+    HookSlot(t_clDrawInstanced, obj, kClDrawInstanced, (void*)&Hk_ClDrawInstanced);
+    HookSlot(t_clDrawIndexedInstanced, obj, kClDrawIndexedInstanced, (void*)&Hk_ClDrawIndexedInstanced);
+    HookSlot(t_clDispatch, obj, kClDispatch, (void*)&Hk_ClDispatch);
     HookSlot(t_clCopyBufferRegion, obj, kClCopyBufferRegion, (void*)&Hk_ClCopyBufferRegion);
     HookSlot(t_clCopyTextureRegion, obj, kClCopyTextureRegion, (void*)&Hk_ClCopyTextureRegion);
     HookSlot(t_clCopyResource, obj, kClCopyResource, (void*)&Hk_ClCopyResource);
@@ -1814,6 +1836,8 @@ void HookDevice(void* obj) {
         }
     } catch (...) {
     }
+    // Hito 7 Fase 2: precargar pso_cache.bin v2 y pipeline_lib.bin en RAM.
+    mh::emu::OnDeviceCreated(dev);
     dev->Release();
     } catch (...) {
     }

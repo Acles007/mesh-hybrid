@@ -201,6 +201,19 @@ struct MeshStream {
     SubObj<UINT> mask;
 };
 
+struct MeshStreamAs {
+    SubObj<ID3D12RootSignature*> rs;
+    SubObj<D3D12_SHADER_BYTECODE> as;
+    SubObj<D3D12_SHADER_BYTECODE> ms;
+    SubObj<D3D12_SHADER_BYTECODE> ps;
+    SubObj<D3D12_RASTERIZER_DESC> rast;
+    SubObj<D3D12_BLEND_DESC> blend;
+    SubObj<D3D12_DEPTH_STENCIL_DESC> ds;
+    SubObj<D3D12_RT_FORMAT_ARRAY> rtv;
+    SubObj<DXGI_SAMPLE_DESC> sample;
+    SubObj<UINT> mask;
+};
+
 #define CHECK_HR(expr)                                                                 \
     do {                                                                               \
         HRESULT _hr = (expr);                                                          \
@@ -446,13 +459,23 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Load shaders from disk (cwd). PS variant 0 is ps_simple.dxil; variants i>=1 use
-    // ps_simple_<i>.dxil (same input/output signature and color, different bytecode).
-    const char* msFile = gameMs ? "ms_game.dxil" : "ms_simple.dxil";
+    // Load shaders from disk (cwd). Optional HARNESS_AS_SHADER / HARNESS_MS_SHADER
+    // enable the Hito 7 AsMs benchmark path with real AS culling.
+    const char* envMsShader = std::getenv("HARNESS_MS_SHADER");
+    const char* envAsShader = std::getenv("HARNESS_AS_SHADER");
+    const bool hasAsShader = envAsShader && *envAsShader;
+    const char* msFile = (envMsShader && *envMsShader) ? envMsShader : (gameMs ? "ms_game.dxil" : "ms_simple.dxil");
     std::vector<uint8_t> msBytes;
     if (!ReadAllBytes(msFile, msBytes)) {
         std::fprintf(stderr, "ERROR: cannot read shader '%s' from current directory\n", msFile);
         return 1;
+    }
+    std::vector<uint8_t> asBytes;
+    if (hasAsShader) {
+        if (!ReadAllBytes(envAsShader, asBytes)) {
+            std::fprintf(stderr, "ERROR: cannot read AS shader '%s' from current directory\n", envAsShader);
+            return 1;
+        }
     }
     std::vector<std::string> psFiles;
     std::vector<std::vector<uint8_t>> psBytesList;
@@ -477,10 +500,10 @@ int main(int argc, char** argv) {
     D3D12_ROOT_PARAMETER1 params[2] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants = {0, 0, 5};
-    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_MESH;
+    params[0].ShaderVisibility = hasAsShader ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_MESH;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[1].Constants = {1, 0, 1};
-    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_MESH;
+    params[1].ShaderVisibility = hasAsShader ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_MESH;
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsd = {};
     rsd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
     rsd.Desc_1_1.NumParameters = 2;
@@ -491,7 +514,8 @@ int main(int argc, char** argv) {
                          D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
                          D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
                          D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS |
-                         D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+                         (hasAsShader ? D3D12_ROOT_SIGNATURE_FLAG_NONE
+                                      : D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS);
     ComPtr<ID3DBlob> rsBlob, rsErr;
     CHECK_HR(serialize(&rsd, &rsBlob, &rsErr));
     ComPtr<ID3D12RootSignature> rs;
@@ -512,7 +536,19 @@ int main(int argc, char** argv) {
     s.rtv.inner.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     s.sample = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, {1, 0}};
     s.mask = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, 0xffffffffu};
-    D3D12_PIPELINE_STATE_STREAM_DESC sd = {sizeof(s), &s};
+    MeshStreamAs sas = {};
+    sas.rs = s.rs;
+    sas.as = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, {asBytes.data(), asBytes.size()}};
+    sas.ms = s.ms;
+    sas.ps = s.ps;
+    sas.rast = s.rast;
+    sas.blend = s.blend;
+    sas.ds = s.ds;
+    sas.rtv = s.rtv;
+    sas.sample = s.sample;
+    sas.mask = s.mask;
+    D3D12_PIPELINE_STATE_STREAM_DESC sd = hasAsShader ? D3D12_PIPELINE_STATE_STREAM_DESC{sizeof(sas), &sas}
+                                                      : D3D12_PIPELINE_STATE_STREAM_DESC{sizeof(s), &s};
     std::vector<ComPtr<ID3D12PipelineState>> psos;
     psos.reserve(psoCount);
     std::vector<double> psoCreateEachMs;
@@ -520,6 +556,7 @@ int main(int argc, char** argv) {
     const auto tpso0 = std::chrono::steady_clock::now();
     for (UINT i = 0; i < psoCount; ++i) {
         s.ps = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, {psBytesList[i].data(), psBytesList[i].size()}};
+        sas.ps = s.ps;
         ComPtr<ID3D12PipelineState> psoI;
         const auto ti0 = std::chrono::steady_clock::now();
         CHECK_HR(dev->CreatePipelineState(&sd, IID_PPV_ARGS(&psoI)));

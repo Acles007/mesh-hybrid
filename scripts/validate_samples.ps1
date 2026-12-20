@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 validate_samples.ps1 — Hito 6 (Objetivo 1.B): compila y ejecuta en copia
 temporal fuera de refs/ los samples MeshletCull, DynamicLOD y
@@ -20,7 +20,7 @@ Parametros: -Config Release, -SampleNames @(...), -TimeoutSec 8,
 param(
     [ValidateSet('Release', 'Debug')]
     [string]$Config = 'Release',
-    [string[]]$SampleNames = @('MeshletCull', 'DynamicLOD', 'MeshletInstancing'),
+    [string[]]$SampleNames = @('MeshletRender', 'MeshletInstancing', 'MeshletCull', 'DynamicLOD'),
     [int]$TimeoutSec = 8,
     [switch]$SkipBuild,
     [switch]$KeepStage
@@ -226,6 +226,7 @@ try {
 
     # CSO esperados por sample (derivados de los CustomBuild *.hlsl del vcxproj).
     $requiredCso = @{
+        MeshletRender = @('MeshletMS.cso', 'MeshletPS.cso')
         MeshletCull = @('BoundingSphereMS.cso', 'DebugDrawPS.cso', 'FrustumMS.cso', 'MeshletAS.cso',
             'MeshletMS.cso', 'MeshletPS.cso', 'NormalConeMS.cso')
         DynamicLOD = @('MeshletAS.cso', 'MeshletMS.cso', 'MeshletPS.cso')
@@ -369,56 +370,24 @@ try {
             $status = 'NO_ATTACH'; $hardFail = $true
             $hardFailures.Add("$sample`: capture sin proxy_attach/session_start")
         }
-        # logs/failed esperado solo en samples con rechazo seguro por AS o
-        # topologia, y SOLO si cada fallo justifica un motivo concreto:
-        # AS/amplification, feature/topologia no soportada (E_INVALIDARG) o el
-        # texto de skip equivalente. Cualquier otro fallo es inesperado.
+        # Hito 7 Fase 3: los 4 samples (incluidos AS+MS y LINE) deben emularse
+        # sin logs/failed y sin dispatches omitidos.
         $expectedFail = $false
         if ($failJsons.Count -gt 0) {
-            $allowedSamples = @('MeshletCull', 'DynamicLOD')
-            $unexpected = New-Object System.Collections.Generic.List[string]
-            $allAllowed = $true
-            foreach ($fj in $failJsons) {
-                $txt = ''
-                try { $txt = Get-Content -Raw -Path $fj.FullName -ErrorAction Stop } catch { $txt = '' }
-                $obj = $null
-                try { if ($txt -and $txt.Trim().Length -gt 0) { $obj = $txt | ConvertFrom-Json } } catch { $obj = $null }
-                $type = ''; $reason = ''; $stage = ''; $source = ''; $hresult = ''
-                if ($obj) {
-                    $names = @($obj.PSObject.Properties.Name)
-                    if ($names -contains 'type' -and $null -ne $obj.type) { $type = [string]$obj.type }
-                    if ($names -contains 'reason' -and $null -ne $obj.reason) { $reason = [string]$obj.reason }
-                    if ($names -contains 'stage' -and $null -ne $obj.stage) { $stage = [string]$obj.stage }
-                    if ($names -contains 'source' -and $null -ne $obj.source) { $source = [string]$obj.source }
-                    if ($names -contains 'hresult' -and $null -ne $obj.hresult) { $hresult = [string]$obj.hresult }
-                    elseif ($names -contains 'hr' -and $null -ne $obj.hr) { $hresult = [string]$obj.hr }
-                }
-                if (-not $reason -and $txt -match '"reason"\s*:\s*"([^"]*)"') { $reason = $Matches[1] }
-                if (-not $stage -and $txt -match '"stage"\s*:\s*"([^"]*)"') { $stage = $Matches[1] }
-                if (-not $type -and $txt -match '"type"\s*:\s*"([^"]*)"') { $type = $Matches[1] }
-                if (-not $hresult -and $txt -match '"(?:hresult|hr)"\s*:\s*"([^"]*)"') { $hresult = $Matches[1] }
-
-                $classText = ($reason + ' ' + $stage + ' ' + $type + ' ' + $source).ToLowerInvariant()
-                $hrOk = ($hresult -eq '' -or $hresult -match '^(0x)?80070057$')
-                $isAsReason = ($classText -match 'amplification|as_present|invalid_as|as shader|as_unsupported')
-                $isStageAs = ($stage -match '^(as|amplification)$')
-                $isTopoReason = ($classText -match 'topology|topolog|triangle')
-                $isFeatureReason = ($classText -match '(unsupported|not supported).*(feature|mesh shader|amplification|topology)|(feature|extent).*(unsupported|not supported)')
-                $isSkipText = ($txt -match 'amplification shader unsupported|output topology != triangle|as_present|invalid_as|topology != triangle')
-                $reasonOk = ($isAsReason -or $isStageAs -or $isTopoReason -or $isFeatureReason -or $isSkipText)
-                if (($sample -in $allowedSamples) -and $hrOk -and $reasonOk) {
-                    $expectedFail = $true
-                } else {
-                    $allAllowed = $false
-                    $unexpected.Add($fj.Name)
-                }
-            }
-            if (-not $allAllowed) {
-                $expectedFail = $false
-                $hardFail = $true
-                $hardFailures.Add("$sample`: logs/failed inesperado ($($unexpected -join ', '))")
-                if ($status -eq 'OK') { $status = 'UNEXPECTED_FAILED' }
-            }
+            $unexpected = @($failJsons | ForEach-Object { $_.Name })
+            $hardFail = $true
+            $hardFailures.Add("$sample`: logs/failed no vacio ($($unexpected -join ', '))")
+            if ($status -eq 'OK') { $status = 'UNEXPECTED_FAILED' }
+        }
+        if ($emulatedDispatches -lt 1) {
+            $hardFail = $true
+            $hardFailures.Add("$sample`: emulated_dispatches=0")
+            if ($status -eq 'OK') { $status = 'NO_EMULATION' }
+        }
+        if ($skippedDispatches -gt 0) {
+            $hardFail = $true
+            $hardFailures.Add("$sample`: skipped_dispatches=$skippedDispatches")
+            if ($status -eq 'OK') { $status = 'SKIPPED_DISPATCHES' }
         }
 
         $noteText = ($notes -join ' | ')

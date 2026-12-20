@@ -1,11 +1,11 @@
 # mesh-hybrid
 
-Proxy híbrido de DirectX 12 para ejecutar contenido con **Mesh Shaders** (`DispatchMesh`) en GPUs sin soporte hardware de DirectX 12 Ultimate (AMD Vega/GCN, Polaris, RDNA 1, NVIDIA Pascal/GTX 10, etc.). Estado actual: **Hito 6.1** (ABI 11, `pso_cache.bin` v2), verificado y auditado.
+Proxy híbrido de DirectX 12 para ejecutar contenido con **Mesh Shaders** (`DispatchMesh`) y **Amplification Shaders** (`AS + MS`, incluyendo topología `LINE`) en GPUs sin soporte hardware de DirectX 12 Ultimate (AMD Vega/GCN, Polaris, RDNA 1, NVIDIA Pascal/GTX 10, etc.). Estado actual: **Hito 7** (ABI 11, `pipeline_lib.bin` + `pso_cache.bin` v2, `FAST_R16_DIRECT`, `AS + MS`), verificado y auditado (`v0.8.0`).
 
 `mesh-hybrid` unifica en un único `d3d12.dll` tres capas:
 
 1. **Emulación DXIL (base MeshEmu):** intercepta `CheckFeatureSupport` y `CreatePipelineState`/`DispatchMesh`, traduce DXIL a Compute + Vertex Shader con DXC, sanea `NaN`/Inf, aplica `lower16` y emula el draw con barreras UAV correctas. Incluye `ExecuteIndirect(DISPATCH_MESH)` completo (firmas con prefijos `ROOT_CONSTANT`/CBV/SRV/UAV, `pCountBuffer` con pre-pass GPU `cs_6_0`, caché thread-local y degradaciones fail-safe a FALLBACK legacy o skip).
-2. **Precalentamiento offline (base SCSKiller):** `mesh_warmer.exe` precompila en paralelo los PSOs ya traducidos en la caché del driver antes de lanzar el juego y persiste `cache/pso_cache.bin` v2 (los 4 stages: `CsFast`, `CsFallback`, `GfxFast` y `GfxFallback` mediante sidecar POD seguro `gfx_state.bin`).
+2. **Precalentamiento offline (base SCSKiller):** `mesh_warmer.exe` precompila en paralelo los PSOs ya traducidos (`CsFast`, `CsFallback`, `GfxFast`, `GfxFallback`, `AsCs`), soporta `--target-exe` / `--exe-name` para calentar la caché nativa del ejecutable objetivo, y persiste `cache/pipeline_lib.bin` (`ID3D12PipelineLibrary1` serializada, `MHPL` v1) con fallback automático a `cache/pso_cache.bin` v2.
 3. **Análisis geométrico offline y despacho por `MeshGroupID`:** `tools/analyze_meshes.py` genera `mesh_registry.bin` (formato binario versionado y con CRC) con presupuestos exactos (`max_vertices`, `max_primitives`), *layout hash*, *root signature hash* y clasificación `STATIC_FAST_PATH` / `DYNAMIC_FALLBACK`. En runtime el proxy resuelve el grupo en O(1) por *layout hash* + patrón de búferes/root signature (tablas hash, sin escanear memoria GPU en el hilo de render); la variante FAST escribe índices compactos en vez de vértices completos. Cualquier duda con una entrada de registro (grupo desconocido/deformado, layout no coincidente, CRC inválido) cae al fallback completo; el Zero-Config Fast Path (auto-FAST, `MESH_HYBRID_AUTO_FAST` ON por defecto) solo promociona FAST para PSOs **sin entrada de registro** (`kReasonNotFound`) tras validación estática completa y con bundle saneado (`NAN_SANITIZED`, nunca `NAN_FREE_FAST`). La variante FALLBACK se crea de forma perezosa (lazy) solo si un dispatch la necesita.
 
 ## Estructura del repositorio
@@ -66,8 +66,8 @@ python tools/registry_schema.py --selftest
 # con el nombre del proceso del juego y lanza el sample con el proxy.
 scripts/build_and_warm.ps1 -Config Release
 
-# Samples MeshletCull / DynamicLOD / MeshletInstancing con el proxy
-# (copia temporal fuera de refs/, tolerancia estricta de logs/failed).
+# Samples oficiales MeshletRender / MeshletInstancing / MeshletCull / DynamicLOD
+# (copia temporal fuera de refs/, AS+MS y LINE incluidos, logs/failed vacio).
 scripts/validate_samples.ps1 -Config Release
 
 # Herramientas por separado

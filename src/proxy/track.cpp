@@ -105,6 +105,7 @@ std::vector<HeapRec> g_heaps;
 
 std::atomic<uint64_t> g_dispatchSeq{0};
 std::atomic<uint64_t> g_writeSeq{0};
+std::atomic<int64_t> g_activeEmuCls{0};
 
 // -------------------------------------------------------- command list state --
 std::shared_mutex g_clMu;
@@ -1025,6 +1026,37 @@ void OnUavCreated(ID3D12Resource* res, const D3D12_UNORDERED_ACCESS_VIEW_DESC* d
 }
 
 // -------------------------------------------------------- command list ------
+void ClState::emuDirtyReset() noexcept {
+    if (emuActive) {
+        emuActive = false;
+        g_activeEmuCls.fetch_sub(1, std::memory_order_relaxed);
+    }
+    emuBoundTopoTri = false;
+    emuBoundOffValid = false;
+    emuBoundIbSize = 0;
+    emuBoundIbFmt = 0;
+    emuBoundOffX = 0;
+    emuBoundOffY = 0;
+    emuBoundOffZ = 0;
+    emuBoundComputeRs = nullptr;
+    emuBoundGfxRs = nullptr;
+    emuBoundArgsVer = 0;
+    emuBoundScratchVA = 0;
+}
+
+bool AnyEmuActive() noexcept {
+    return g_activeEmuCls.load(std::memory_order_relaxed) > 0;
+}
+
+void SetEmuActive(ClState& s, bool active) noexcept {
+    if (s.emuActive == active) return;
+    s.emuActive = active;
+    if (active)
+        g_activeEmuCls.fetch_add(1, std::memory_order_relaxed);
+    else
+        g_activeEmuCls.fetch_sub(1, std::memory_order_relaxed);
+}
+
 void OnCmdReset(void* cl, void* pso) {
     try {
         bool evicted = false;
@@ -1067,6 +1099,14 @@ void OnCmdSetRootSignature(void* cl, bool graphics, void* rs) {
     try {
         if (auto s = FindCl(cl)) {
             (graphics ? s->gfx : s->cmp).reset(rs);
+            if (graphics) {
+                s->emuBoundGfxRs = nullptr;
+                s->emuBoundArgsVer = 0;
+                s->emuBoundOffValid = false;
+            } else {
+                s->emuBoundComputeRs = nullptr;
+                s->emuBoundOffValid = false;
+            }
             s->bump();
         }
     } catch (...) {
@@ -1136,6 +1176,7 @@ void OnCmdTopology(void* cl, D3D12_PRIMITIVE_TOPOLOGY topo) {
     try {
         if (auto s = FindCl(cl)) {
             s->topo = (uint32_t)topo;
+            s->emuBoundTopoTri = false;
             s->bump();
         }
     } catch (...) {
@@ -1147,6 +1188,8 @@ void OnCmdIndexBuffer(void* cl, const D3D12_INDEX_BUFFER_VIEW* view) {
             s->hasIb = view != nullptr;
             if (view) s->ib = *view;
             else s->ib = {};
+            s->emuBoundIbSize = 0;
+            s->emuBoundIbFmt = 0;
             s->bump();
         }
     } catch (...) {

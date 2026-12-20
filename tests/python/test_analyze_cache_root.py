@@ -966,13 +966,6 @@ class TestHito5BFlagsAbi11(unittest.TestCase):
                 {"fast_flags": V_AVAILABLE | V_COMPACTED},
             ),
             (
-                "index_r16_without_compacted",
-                {
-                    "fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_INDEX_R16,
-                    "fast_overrides": {"index_size": 2},
-                },
-            ),
-            (
                 "index_r16_with_index_size_4",
                 {
                     "fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_INDEX_R16,

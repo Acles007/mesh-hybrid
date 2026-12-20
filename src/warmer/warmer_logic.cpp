@@ -184,8 +184,9 @@ std::string UsageText() {
            "                [--failed-dir <dir>] [--report <path>] [--threads N]\n"
            "                [--priority normal|below|idle] [--exe-name <game.exe>]\n"
            "                [--staged] [--shaders-dir <dir>] [--rs-dir <dir>]\n"
-           "                [--ps-dir <dir>] [--pso-cache <path>] [--commit-timeout-ms N]\n"
-           "                [--dry-run] [--quiet] [--prepare] [--emit-sample-rs <dir>]\n";
+           "                [--ps-dir <dir>] [--pso-cache <path>] [--pipeline-lib <path>]\n"
+           "                [--commit-timeout-ms N] [--dry-run] [--quiet] [--prepare]\n"
+           "                [--emit-sample-rs <dir>] [--target-exe <game.exe>]\n";
 }
 
 CliResult ParseCli(const std::vector<std::wstring>& args, WarmerOptions& out, std::string& err) {
@@ -236,7 +237,7 @@ CliResult ParseCli(const std::vector<std::wstring>& args, WarmerOptions& out, st
                 err = "invalid --priority value (expected normal|below|idle)";
                 return CliResult::Error;
             }
-        } else if (a == L"--exe-name") {
+        } else if (a == L"--exe-name" || a == L"--target-exe") {
             if (!needValue(out.exeName, "--exe-name")) return CliResult::Error;
         } else if (a == L"--staged") {
             out.staged = true;
@@ -248,6 +249,8 @@ CliResult ParseCli(const std::vector<std::wstring>& args, WarmerOptions& out, st
             if (!needValue(out.psDir, "--ps-dir")) return CliResult::Error;
         } else if (a == L"--pso-cache") {
             if (!needValue(out.psoCache, "--pso-cache")) return CliResult::Error;
+        } else if (a == L"--pipeline-lib") {
+            if (!needValue(out.pipelineLib, "--pipeline-lib")) return CliResult::Error;
         } else if (a == L"--commit-timeout-ms") {
             std::wstring v;
             if (!needValue(v, "--commit-timeout-ms")) return CliResult::Error;
@@ -554,6 +557,7 @@ const char* StageName(JobStage s) noexcept {
         case JobStage::CsFallback: return "cs_fallback";
         case JobStage::VsFast: return "vs_fast";
         case JobStage::VsFallback: return "vs_fallback";
+        case JobStage::AsCs: return "as_cs";
     }
     return "unknown";
 }
@@ -563,7 +567,8 @@ const char* StageVariant(JobStage s) noexcept {
         case JobStage::CsFast:
         case JobStage::VsFast: return "fast";
         case JobStage::CsFallback:
-        case JobStage::VsFallback: return "fallback";
+        case JobStage::VsFallback:
+        case JobStage::AsCs: return "fallback";
     }
     return "unknown";
 }
@@ -592,6 +597,9 @@ std::vector<PlannedJob> PlanBundleJobs(const BundleSummary& b, size_t bundleInde
     }
     if (b.fallbackAvailable) {
         if (b.fallbackCsSize > 0) add(JobStage::CsFallback);
+    }
+    if (b.asCsSize > 0) {
+        add(JobStage::AsCs);
     }
     if (b.fastAvailable) {
         if (b.fastVsSize > 0) add(JobStage::VsFast);
@@ -769,6 +777,11 @@ std::string BuildReportJson(const WarmerReport& r) {
         arr += ']';
         AddField(s, first, "jobs", arr);
     }
+    AddField(s, first, "pipeline_lib_bytes", JNum(r.pipelineLibBytes));
+    AddField(s, first, "pipeline_lib_entries", JNum(r.pipelineLibEntries));
+    AddField(s, first, "pipeline_lib_error", JStr(r.pipelineLibError));
+    AddField(s, first, "pipeline_lib_path", JStr(r.pipelineLibPath));
+    AddField(s, first, "pipeline_lib_written", JBool(r.pipelineLibWritten));
     AddField(s, first, "prepare_converted", JNum(r.prepareConverted));
     AddField(s, first, "prepare_failed", JNum(r.prepareFailed));
     AddField(s, first, "priority", JStr(r.priority));

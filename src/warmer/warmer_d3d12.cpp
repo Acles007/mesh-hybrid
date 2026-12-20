@@ -65,6 +65,7 @@ const D3D12RealApi& RealD3D12() {
 
 }  // namespace
 
+#include "pipeline_lib_cache.h"
 #include "pso_cache.h"
 #include "pso_cache_identity.h"
 #include "sha256.h"
@@ -160,13 +161,14 @@ std::string HrHex(HRESULT hr) {
     return "0x" + FormatHex32(static_cast<uint32_t>(hr));
 }
 
-// Mapeo JobStage -> stage del contrato pso_cache.bin (0..3).
+// Mapeo JobStage -> stage del contrato pso_cache.bin (0..4).
 uint32_t PsoStageForJob(JobStage s) noexcept {
     switch (s) {
         case JobStage::CsFast: return static_cast<uint32_t>(mh::pso_cache::PsoStage::CsFast);
         case JobStage::CsFallback: return static_cast<uint32_t>(mh::pso_cache::PsoStage::CsFallback);
         case JobStage::VsFast: return static_cast<uint32_t>(mh::pso_cache::PsoStage::GfxFast);
         case JobStage::VsFallback: return static_cast<uint32_t>(mh::pso_cache::PsoStage::GfxFallback);
+        case JobStage::AsCs: return static_cast<uint32_t>(mh::pso_cache::PsoStage::AsCs);
     }
     return static_cast<uint32_t>(mh::pso_cache::PsoStage::CsFast);
 }
@@ -656,7 +658,11 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
     std::vector<ID3D12PipelineState*> createdPsos;
     std::mutex createdMu;
     std::vector<ID3D12RootSignature*> createdRs;
+    Com<ID3D12PipelineLibrary1> pipeLib;
+    std::mutex pipeLibMu;
+    uint32_t pipeLibStored = 0;
     auto releaseAll = [&]() noexcept {
+        pipeLib.Reset();
         for (ID3D12PipelineState* p : createdPsos) {
             if (p) p->Release();
         }
@@ -685,6 +691,20 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
             res.identityOk = mh::pso_cache::QueryPsoCacheIdentity(
                 devInfo.dev.Get(), res.adapterLuid, res.driverVersion, &idErr);
             res.identityError = res.identityOk ? std::string() : idErr;
+        }
+        // Hito 7 Fase 2: crear ID3D12PipelineLibrary1 vacia para serializar
+        // cache/pipeline_lib.bin (fallback limpio a pso_cache.bin v2 si falla).
+        if (res.identityOk) {
+            Com<ID3D12Device1> dev1;
+            if (SUCCEEDED(devInfo.dev->QueryInterface(IID_PPV_ARGS(dev1.Put()))) && dev1) {
+                const HRESULT lhr = dev1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(pipeLib.Put()));
+                if (FAILED(lhr)) {
+                    pipeLib.Reset();
+                    res.pipelineLibError = "create_pipeline_library_failed_" + HrHex(lhr);
+                }
+            } else {
+                res.pipelineLibError = "no_id3d12device1";
+            }
         }
 
         // Root signatures minimas (4 params emu space999).
@@ -781,6 +801,14 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                                uint32_t bundleCrc32, uint64_t auxHash) {
             try {
                 if (!pso) return;
+                if (pipeLib) {
+                    const std::wstring key =
+                        mh::pipeline_lib::MakePipelineKey(layoutHash, stage, bundleCrc32, auxHash);
+                    std::lock_guard<std::mutex> plk(pipeLibMu);
+                    if (SUCCEEDED(pipeLib->StorePipeline(key.c_str(), pso))) {
+                        ++pipeLibStored;
+                    }
+                }
                 Com<ID3DBlob> cb;
                 const HRESULT ghr = pso->GetCachedBlob(cb.Put());
                 if (FAILED(ghr) || !cb) return;
@@ -821,6 +849,7 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                     case JobStage::CsFallback: bytecode = &a.fallbackCs; break;
                     case JobStage::VsFast: bytecode = &a.fastVs; break;
                     case JobStage::VsFallback: bytecode = &a.fallbackVs; break;
+                    case JobStage::AsCs: bytecode = &a.asCs; break;
                 }
                 if (!bytecode || bytecode->empty()) {
                     o.ok = false;
@@ -1079,13 +1108,75 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
             res.psoCacheError.clear();
         }
 
+        // Hito 7 Fase 2: serializar ID3D12PipelineLibrary1 en pipeline_lib.bin.
+        const std::wstring pipeLibPath =
+            opts.pipelineLib.empty() ? mh::pipeline_lib::DefaultPipelineLibPath(cacheRoot) : opts.pipelineLib;
+        res.pipelineLibPath = pipeLibPath;
+        if (res.identityOk && pipeLib && pipeLibStored > 0) {
+            try {
+                const SIZE_T sz = pipeLib->GetSerializedSize();
+                if (sz > 0 && static_cast<uint64_t>(sz) <= mh::pipeline_lib::kMaxBlobBytes) {
+                    std::vector<uint8_t> libBlob(static_cast<size_t>(sz));
+                    const HRESULT shr = pipeLib->Serialize(libBlob.data(), sz);
+                    if (SUCCEEDED(shr)) {
+                        std::string serr;
+                        const bool saved = mh::pipeline_lib::SavePipelineLibrary(
+                            pipeLibPath, res.adapterLuid, res.driverVersion,
+                            mh::registry::kConvertAbiCurrent, pipeLibStored,
+                            libBlob.data(), libBlob.size(), &serr);
+                        res.pipelineLibWritten = saved;
+                        res.pipelineLibEntries = saved ? pipeLibStored : 0u;
+                        res.pipelineLibBytes = saved ? static_cast<uint64_t>(libBlob.size()) : 0ull;
+                        res.pipelineLibError = saved ? std::string() : serr;
+                    } else {
+                        res.pipelineLibError = "serialize_failed_" + HrHex(shr);
+                    }
+                } else {
+                    res.pipelineLibError = (sz == 0) ? "serialized_size_zero" : "serialized_size_too_large";
+                }
+            } catch (...) {
+                res.pipelineLibError = "exception";
+            }
+        }
+
         releaseAll();
         return res;
     } catch (...) {
         res.fatal = true;
         res.fatalError = "exception in RunD3D12Warm";
         try {
-            releaseAll();
+            // Hito 7 Fase 2: serializar ID3D12PipelineLibrary1 en pipeline_lib.bin.
+        const std::wstring pipeLibPath =
+            opts.pipelineLib.empty() ? mh::pipeline_lib::DefaultPipelineLibPath(cacheRoot) : opts.pipelineLib;
+        res.pipelineLibPath = pipeLibPath;
+        if (res.identityOk && pipeLib && pipeLibStored > 0) {
+            try {
+                const SIZE_T sz = pipeLib->GetSerializedSize();
+                if (sz > 0 && static_cast<uint64_t>(sz) <= mh::pipeline_lib::kMaxBlobBytes) {
+                    std::vector<uint8_t> libBlob(static_cast<size_t>(sz));
+                    const HRESULT shr = pipeLib->Serialize(libBlob.data(), sz);
+                    if (SUCCEEDED(shr)) {
+                        std::string serr;
+                        const bool saved = mh::pipeline_lib::SavePipelineLibrary(
+                            pipeLibPath, res.adapterLuid, res.driverVersion,
+                            mh::registry::kConvertAbiCurrent, pipeLibStored,
+                            libBlob.data(), libBlob.size(), &serr);
+                        res.pipelineLibWritten = saved;
+                        res.pipelineLibEntries = saved ? pipeLibStored : 0u;
+                        res.pipelineLibBytes = saved ? static_cast<uint64_t>(libBlob.size()) : 0ull;
+                        res.pipelineLibError = saved ? std::string() : serr;
+                    } else {
+                        res.pipelineLibError = "serialize_failed_" + HrHex(shr);
+                    }
+                } else {
+                    res.pipelineLibError = (sz == 0) ? "serialized_size_zero" : "serialized_size_too_large";
+                }
+            } catch (...) {
+                res.pipelineLibError = "exception";
+            }
+        }
+
+        releaseAll();
         } catch (...) {
         }
         return res;

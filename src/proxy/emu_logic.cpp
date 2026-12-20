@@ -143,13 +143,12 @@ FastReject ValidateFastVariant(const FastCheckInput& in) noexcept {
         return FastReject::kMetaLayoutHashMismatch;
     if (!in.fastAvailable) return FastReject::kFastNotAvailable;
     if (!in.fastIndexOnly) return FastReject::kFastNotIndexOnly;
-    // Hito 5B (ABI 11): index_size de FAST en {2,4}; INDEX_R16 exige
-    // AVAILABLE|INDEX_ONLY, COMPACTED e index_size==2; sin INDEX_R16 exige
-    // index_size==4 (R32 legacy non-compacted).
+    // Hito 5B/7 (ABI 11): index_size de FAST en {2,4}; INDEX_R16 exige
+    // AVAILABLE|INDEX_ONLY e index_size==2 (valido tanto COMPACTED como DIRECT);
+    // sin INDEX_R16 exige index_size==4 (R32 legacy non-compacted).
     if (in.fastIndexSize != 2 && in.fastIndexSize != 4) return FastReject::kFastIndexSizeInvalid;
     if (in.fastIndexR16) {
         if (!in.fastAvailable || !in.fastIndexOnly) return FastReject::kFastIndexR16Mismatch;
-        if (!in.fastCompacted) return FastReject::kFastIndexR16Mismatch;
         if (in.fastIndexSize != 2) return FastReject::kFastIndexR16Mismatch;
     } else if (in.fastIndexSize != 4) {
         return FastReject::kFastIndexR16Mismatch;
@@ -198,7 +197,7 @@ FastReject ValidateFastVariant(const FastCheckInput& in) noexcept {
     // con gv = g_local*max_verts, deben caber en uint16).
     // max_groups = min(kScratchCap / idx_bytes, limit)
     // idx_region = align256(max_groups * idx_bytes) <= kScratchCap
-    if (in.fastCompacted) {
+    if (in.fastCompacted || in.fastIndexR16) {
         if (!in.fastAvailable || !in.fastIndexOnly) return FastReject::kFastCompactedInvalid;
         const uint64_t idxBytes = static_cast<uint64_t>(in.fastMaxPrims) * 3ull *
                                   static_cast<uint64_t>(in.fastIndexSize);
@@ -279,10 +278,10 @@ FastReject ValidateAutoFastVariant(const FastCheckInput& in) noexcept {
         in.actualVsSize != in.fastVsSize)
         return FastReject::kVariantSizeMismatch;
 
-    // index_size / INDEX_R16 / COMPACTED coherentes.
+    // index_size / INDEX_R16 / COMPACTED coherentes (Hito 7: R16 valido tanto
+    // COMPACTED como DIRECT).
     if (in.fastIndexSize != 2 && in.fastIndexSize != 4) return FastReject::kFastIndexSizeInvalid;
     if (in.fastIndexR16) {
-        if (!in.fastCompacted) return FastReject::kFastIndexR16Mismatch;
         if (in.fastIndexSize != 2) return FastReject::kFastIndexR16Mismatch;
     } else if (in.fastIndexSize != 4) {
         return FastReject::kFastIndexR16Mismatch;
@@ -298,11 +297,12 @@ FastReject ValidateAutoFastVariant(const FastCheckInput& in) noexcept {
     const uint64_t maxVerts = static_cast<uint64_t>(in.fastMaxVerts);
     const uint64_t maxPrims = static_cast<uint64_t>(in.fastMaxPrims);
     const uint64_t indexSize = static_cast<uint64_t>(in.fastIndexSize);
-    const uint64_t idxBytes = in.fastCompacted ? (maxPrims * 3ull * indexSize) : (maxPrims * 12ull);
+    const uint64_t idxBytes =
+        (in.fastCompacted || in.fastIndexR16) ? (maxPrims * 3ull * indexSize) : (maxPrims * 12ull);
     if (idxBytes == 0ull) return FastReject::kFastLayoutMismatch;
     const uint64_t groups = static_cast<uint64_t>(in.fastMaxGroups);
     if (groups > kFastScratchCap / idxBytes) return FastReject::kFastLayoutMismatch;
-    if (in.fastCompacted) {
+    if (in.fastCompacted || in.fastIndexR16) {
         uint64_t limit = kFastMaxGroupsCap;
         if (in.fastIndexSize == 2) {
             if (in.fastMaxVerts == 0) return FastReject::kFastLayoutMismatch;
@@ -327,6 +327,7 @@ FastReject ValidateAutoFastVariant(const FastCheckInput& in) noexcept {
 }
 
 FastReject ValidateFallbackVariant(const FallbackCheckInput& in) noexcept {
+    constexpr uint16_t kLineTopo = 2u;  // Hito 7 Fase 3: topologia LINE (DXIL raw 1)
     constexpr uint16_t kTriangleTopo = static_cast<uint16_t>(registry::MregOutputTopology::TRIANGLE);
     if (!in.convertOk) return FastReject::kConvertNotOk;
     if (in.metaMagic != 0x544D484Du || in.metaVersion != 1u || in.metaHeaderSize != 208u)
@@ -334,11 +335,12 @@ FastReject ValidateFallbackVariant(const FallbackCheckInput& in) noexcept {
     if (in.metaConvertAbi != in.convertAbiCurrent) return FastReject::kConvertAbiMismatch;
     if (in.metaLayoutHash != in.computedLayoutHash) return FastReject::kMetaLayoutHashMismatch;
     if (!in.fallbackAvailable) return FastReject::kFastNotAvailable;
-    // B4: el FALLBACK exige AVAILABLE|NAN_SANITIZED y no puede llevar flags
-    // exclusivos de FAST (NAN_FREE_FAST 0x40, INDEX_R16 0x80, COMPACTED 0x100,
-    // INDEX_ONLY 0x2) ni bits desconocidos; NEEDS_LOWER16 (0x8) si es legitimo.
+    // B4 + Hito 7 Fase 3: FALLBACK exige AVAILABLE|NAN_SANITIZED y no puede
+    // llevar flags exclusivos de FAST (NAN_FREE_FAST 0x40, INDEX_R16 0x80,
+    // COMPACTED 0x100, INDEX_ONLY 0x2) ni bits desconocidos; NEEDS_LOWER16 (0x8)
+    // y AMPLIFICATION (0x10) si son legitimos.
     if ((in.fallbackFlags & 0x5u) != 0x5u) return FastReject::kFallbackFlagsInvalid;
-    if ((in.fallbackFlags & ~0xDu) != 0u) return FastReject::kFallbackFlagsInvalid;
+    if ((in.fallbackFlags & ~0x1Du) != 0u) return FastReject::kFallbackFlagsInvalid;
     if (in.actualCsSize == 0 || in.actualVsSize == 0 || in.actualCsSize != in.fallbackCsSize ||
         in.actualVsSize != in.fallbackVsSize)
         return FastReject::kVariantSizeMismatch;
@@ -371,7 +373,8 @@ FastReject ValidateFallbackVariant(const FallbackCheckInput& in) noexcept {
         return FastReject::kMetaVertexBytesMismatch;
     const uint64_t scratchCap = in.scratchCap;
     if (static_cast<uint64_t>(in.fallbackIdxRegion) > scratchCap) return FastReject::kMetaVertsMismatch;
-    const uint64_t idxPerGroup = static_cast<uint64_t>(in.fallbackMaxPrims) * 12ull;
+    const uint64_t idxPerPrim = (in.metaParsed && in.parsedOutputTopology == kLineTopo) ? 8ull : 12ull;
+    const uint64_t idxPerGroup = static_cast<uint64_t>(in.fallbackMaxPrims) * idxPerPrim;
     if (idxPerGroup == 0 || static_cast<uint64_t>(in.fallbackMaxGroups) >
                                  static_cast<uint64_t>(in.fallbackIdxRegion) / idxPerGroup)
         return FastReject::kMetaVertsMismatch;
@@ -391,7 +394,8 @@ FastReject ValidateFallbackVariant(const FallbackCheckInput& in) noexcept {
         if (in.parsedNumThreadsX != in.fallbackNumThreadsX || in.parsedNumThreadsY != in.fallbackNumThreadsY ||
             in.parsedNumThreadsZ != in.fallbackNumThreadsZ)
             return FastReject::kMetaNumThreadsMismatch;
-        if (in.parsedOutputTopology != kTriangleTopo) return FastReject::kParsedMetaMismatch;
+        if (in.parsedOutputTopology != kTriangleTopo && in.parsedOutputTopology != kLineTopo)
+            return FastReject::kParsedMetaMismatch;
     }
     return FastReject::kNone;
 }

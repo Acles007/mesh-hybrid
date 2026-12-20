@@ -87,7 +87,26 @@ struct ClState {
         return n.fetch_add(1, std::memory_order_relaxed) + 1;
     }
 
+    // Hito 7 Fase 1: dirty-tracking del estado emulado en la CL (evita
+    // re-enlazar RS/root args/SRV/UAV/IB/topo y restaurar estado entre
+    // DispatchMesh consecutivos). Se vacia via FlushEmuStateIfActive antes de
+    // cualquier draw/dispatch/executeIndirect no-mesh del juego.
+    bool emuActive = false;
+    bool emuBoundTopoTri = false;
+    bool emuBoundOffValid = false;
+    uint32_t emuBoundIbSize = 0;
+    uint32_t emuBoundIbFmt = 0;
+    UINT emuBoundOffX = 0;
+    UINT emuBoundOffY = 0;
+    UINT emuBoundOffZ = 0;
+    void* emuBoundComputeRs = nullptr;
+    void* emuBoundGfxRs = nullptr;
+    uint64_t emuBoundArgsVer = 0;
+    uint64_t emuBoundScratchVA = 0;
+
     void bump() { ++stateVer; }
+
+    void emuDirtyReset() noexcept;
 
     void fullReset(void* p) {
         pso = p;
@@ -97,6 +116,7 @@ struct ClState {
         vbs.clear();
         gfx.reset(nullptr);
         cmp.reset(nullptr);
+        emuDirtyReset();
         bump();
         // emuUploadSlots/emuDevice se conservan tras Close para que el hook de
         // ExecuteCommandLists asigne el fence; Reset/ClearState los limpian via
@@ -111,8 +131,13 @@ struct ClState {
         emuDrawRecStateAfter = D3D12_RESOURCE_STATE_COMMON;
         emuTouchedNorm = false;
         emuTouchedDrawRec = false;
+        emuDirtyReset();
     }
 };
+
+// Hito 7 Fase 1: contador global de CLs con emuActive=true (fast-path de 1 load).
+bool AnyEmuActive() noexcept;
+void SetEmuActive(ClState& s, bool active) noexcept;
 
 // Devuelve (creando si hace falta) el estado O(1) de la command list.
 // Nunca lanza; thread-safe via shared_ptr y mapa protegido por shared_mutex.
