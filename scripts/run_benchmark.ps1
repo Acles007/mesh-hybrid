@@ -27,7 +27,7 @@ upload ring: 200 + 1000 dispatches.)
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Standard', 'ColdStart', 'ColdStartHeavy', 'Large', 'Indirect', 'IndirectLarge', 'AsMs')]
+    [ValidateSet('Standard', 'ColdStart', 'ColdStartHeavy', 'Large', 'Indirect', 'IndirectLarge', 'AsMs', 'MultiDispatch')]
     [string]$Mode = 'Standard',
     [int]$Frames = 1000,
     [int]$Repeats = 5,
@@ -57,7 +57,10 @@ $isIndirectMode = ($Mode -eq 'Indirect' -or $Mode -eq 'IndirectLarge')
 $isColdStartMode = ($Mode -eq 'ColdStart' -or $Mode -eq 'ColdStartHeavy')
 $isColdHeavy = ($Mode -eq 'ColdStartHeavy')
 $isAsMsMode = ($Mode -eq 'AsMs')
+$isMultiDispatchMode = ($Mode -eq 'MultiDispatch')
 if ($isColdHeavy -and -not $PSBoundParameters.ContainsKey('PsoCount')) { $PsoCount = 16 }
+if ($isMultiDispatchMode -and -not $PSBoundParameters.ContainsKey('Frames')) { $Frames = 32 }
+if ($isMultiDispatchMode -and -not $PSBoundParameters.ContainsKey('Warmup')) { $Warmup = 32 }
 $gridX = 9
 $gridY = 9
 if ($isLargeScene) { $gridX = 27; $gridY = 30 }
@@ -321,6 +324,7 @@ function Get-CaptureSummary {
         variant_fast_count = 0
         variant_fallback_count = 0
         fast_abi11_evidence = $false
+        barrier_fusion_flushes = 0
         indirect_fast_count = 0
         indirect_fast_evidence = $false
         fast_lines = @()
@@ -379,6 +383,9 @@ function Get-CaptureSummary {
                     if ($msg -match 'idx_size=(\d+)') { if ($Matches[1] -ne '2') { $ok = $false } }
                     if ($ok -and $hasCompacted -and $hasIndexR16) { $res.indirect_fast_evidence = $true }
                 }
+            }
+            if ($msg -match 'emu: barrier_fusion flush batch=(\d+)') {
+                $res.barrier_fusion_flushes++
             }
             if ($msg -match 'ConvertMeshShader') { $converts.Add($msg) }
             if ($msg -match 'emu: mesh PSO') { $psoLines.Add($msg) }
@@ -1706,11 +1713,12 @@ if ($isColdStartMode) {
 Write-Host "[5/7] Preparando configuraciones (conversion/bundle/registro) ..."
 $configOrder = @('meshemu_vs', 'meshemu_fallback', 'mh_fallback', 'mh_fast')
 if ($isIndirectMode) { $configOrder = @('mh_fallback', 'mh_fast') }
+if ($isMultiDispatchMode) { $configOrder = @('mh_fast_nofusion', 'mh_fast') }
 $configStates = @{}
 
 # --- MeshEmu configs (VS mode and forced fallback) ---
-# Indirect solo compara las configs mesh-hybrid (mh_fallback, mh_fast).
-if (-not $isIndirectMode) {
+# Indirect/MultiDispatch solo comparan las configs mesh-hybrid.
+if (-not $isIndirectMode -and -not $isMultiDispatchMode) {
 foreach ($cfg in @(
         @{ Name = 'meshemu_vs'; ForceFallback = $false; Label = 'MeshEmu v0.3.1 VS mode (ABI v10)'; ExpectMode = 'VS mode' },
         @{ Name = 'meshemu_fallback'; ForceFallback = $true; Label = 'MeshEmu v0.3.1 FALLBACK (MESHEMU_NO_VS_MODE=1)'; ExpectMode = 'fallback' }
@@ -1875,8 +1883,8 @@ Copy-Item $mhFastRegistry (Join-Path $LogsDir 'mesh_registry.bin') -Force
 
 $mhFastWarmLog = Join-Path $mhFastRun 'logs\warmup_fast'
 New-Item -ItemType Directory -Force -Path $mhFastWarmLog | Out-Null
-$mhFastWarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $mhFastCache; MESH_HYBRID_LOG_DIR = $mhFastWarmLog; MESH_HYBRID_REGISTRY = $mhFastRegistry; MESH_HYBRID_CAPTURE = '1' }
-$mhFastWarm = Invoke-HarnessRun -RunDir $mhFastRun -DllPath $mhFastDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $mhFastRun 'warmup.rgba') -EnvVars $mhFastWarmEnv -StdoutLog (Join-Path $LogsDir 'mh_fast_warmup.log') -Name 'mh_fast warmup'
+$mhFastWarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $mhFastCache; MESH_HYBRID_LOG_DIR = $mhFastWarmLog; MESH_HYBRID_REGISTRY = $mhFastRegistry; MESH_HYBRID_CAPTURE = '1'; MESH_HYBRID_BARRIER_FUSION = $(if ($isMultiDispatchMode) { 'auto' } else { $null }) }
+$mhFastWarm = Invoke-HarnessRun -RunDir $mhFastRun -DllPath $mhFastDll -Adapter 'gpu' -Mode 'direct' -FrameCount $(if ($isMultiDispatchMode) { $Frames } else { 1 }) -OutFile (Join-Path $mhFastRun 'warmup.rgba') -EnvVars $mhFastWarmEnv -StdoutLog (Join-Path $LogsDir 'mh_fast_warmup.log') -Name 'mh_fast warmup'
 $mhFastWarmCap = Get-CaptureSummary -Path (Join-Path $mhFastWarmLog 'capture.jsonl')
 Assert-True ($mhFastWarmCap.exists) 'mesh-hybrid fast: no se creo capture.jsonl de warmup'
 Assert-True ($mhFastWarmCap.variant_fast_count -ge 1) 'mesh-hybrid fast warmup NO registro variant=FAST (revisar registro/bundle)'
@@ -1898,6 +1906,9 @@ if ($isIndirectMode) {
 } else {
     Assert-True ($mhFastWarmCap.fast_abi11_evidence) ("mesh-hybrid fast warmup: falta evidencia ABI11 (index_r16=1 idx_size=2) en 'DispatchMesh emulado variant=FAST' (ver {0})" -f $mhFastWarmCap.path)
 }
+if ($isMultiDispatchMode) {
+    Assert-True ($mhFastWarmCap.barrier_fusion_flushes -ge 1) ("mesh-hybrid fast MultiDispatch warmup: falta evidencia 'emu: barrier_fusion flush batch=' (ver {0})" -f $mhFastWarmCap.path)
+}
 $mhFastWarmFailedDir = Join-Path $mhFastWarmLog 'failed'
 $mhFastWarmFailedFiles = @(Get-ChildItem $mhFastWarmFailedDir -File -ErrorAction SilentlyContinue)
 Assert-True ($mhFastWarmFailedFiles.Count -eq 0) ("mesh-hybrid fast warmup tiene ficheros en failed/: {0}" -f (($mhFastWarmFailedFiles | ForEach-Object { $_.Name }) -join ', '))
@@ -1916,10 +1927,31 @@ $configStates['mh_fast'] = [pscustomobject]@{
     RegistryPath = $mhFastRegistry
     RegistrySummary = $regJson2
     AutoFast = $null
+    BarrierFusion = $(if ($isMultiDispatchMode) { 'auto' } else { $null })
     PrewarmCapture = $mhFastPrewarmCap
     WarmupCompare = $mhFastWarmCmp
     WarmupCapture = $mhFastWarmCap
     Reps = New-Object System.Collections.ArrayList
+}
+
+if ($isMultiDispatchMode) {
+    $configStates['mh_fast_nofusion'] = [pscustomobject]@{
+        Name = 'mh_fast_nofusion'
+        Label = 'mesh-hybrid FAST (Barrier Fusion OFF)'
+        Kind = 'meshhybrid'
+        ExpectedVariant = 'FAST'
+        RunDir = $mhFastRun
+        Dll = $mhFastDll
+        CacheRoot = $mhFastCache
+        RegistryPath = $mhFastRegistry
+        RegistrySummary = $regJson2
+        AutoFast = $null
+        BarrierFusion = 'off'
+        PrewarmCapture = $mhFastPrewarmCap
+        WarmupCompare = $mhFastWarmCmp
+        WarmupCapture = $mhFastWarmCap
+        Reps = New-Object System.Collections.ArrayList
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -1947,6 +1979,11 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
                 $envOver['MESH_HYBRID_AUTO_FAST'] = [string]$st.AutoFast
             } else {
                 $envOver['MESH_HYBRID_AUTO_FAST'] = $null
+            }
+            if ($st.PSObject.Properties.Name -contains 'BarrierFusion' -and $null -ne $st.BarrierFusion) {
+                $envOver['MESH_HYBRID_BARRIER_FUSION'] = [string]$st.BarrierFusion
+            } else {
+                $envOver['MESH_HYBRID_BARRIER_FUSION'] = $null
             }
         } else {
             $envOver['MESHEMU_NO_VS_MODE'] = $null
@@ -2029,7 +2066,7 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
                     Assert-True ($wcap.variant_fast_count -eq 0) "mesh-hybrid FALLBACK indirect warmup registro variant=FAST (ver $($wcap.path))"
                     Assert-True ($wcap.registry_missing) "mesh-hybrid FALLBACK indirect warmup cargo un registro inesperado (ver $($wcap.path))"
                 }
-            } elseif ($name -eq 'mh_fast') {
+            } elseif ($name -eq 'mh_fast' -or $name -eq 'mh_fast_nofusion') {
                 Assert-True ($wcap.variant_fast_count -ge 1) "mesh-hybrid FAST warmup NO registro variant=FAST (ver $($wcap.path))"
                 Assert-True ($wcap.variant_fallback_count -eq 0) "mesh-hybrid FAST warmup registro variant=FALLBACK (ver $($wcap.path))"
                 Assert-True ($wcap.registry_loaded) "mesh-hybrid FAST warmup no cargo mesh_registry.bin (ver $($wcap.path))"
@@ -2318,6 +2355,7 @@ foreach ($name in $configOrder) {
     if ($name -eq 'meshemu_vs') { $variantShort = 'VS-mode' }
     elseif ($name -eq 'meshemu_fallback') { $variantShort = 'FALLBACK(forced)' }
     elseif ($name -eq 'mh_fallback') { $variantShort = 'FALLBACK' }
+    elseif ($name -eq 'mh_fast_nofusion') { $variantShort = 'FAST(nofusion)' }
     elseif ($name -eq 'mh_fast') { $variantShort = 'FAST' }
     $line = '{0,-17} {1,-18} {2,12:F2} {3,12:F6} {4,12:F2} {5,15} {6,15} {7,15} {8}' -f $name, $variantShort, $us, $ms, $fps, $dVsTxt, $dMeTxt, $dMhTxt, $pixTxt
     $summaryLines.Add($line)
@@ -2354,6 +2392,11 @@ Write-Host $summaryText
 Assert-True (Test-Path $ResultsPath) "no se escribio $ResultsPath"
 $parsed = Get-Content -Raw $ResultsPath | ConvertFrom-Json
 Assert-True ($null -ne $parsed.configs.mh_fast) 'results.json sin config mh_fast'
+if ($isMultiDispatchMode) {
+    Assert-True ($null -ne $parsed.configs.mh_fast_nofusion) 'results.json MultiDispatch sin config mh_fast_nofusion'
+    Assert-True ([bool]$parsed.configs.mh_fast_nofusion.pixel_match.pass_all) 'results.json MultiDispatch mh_fast_nofusion pixel_match.pass_all != true'
+    Assert-True ([bool]$parsed.configs.mh_fast.pixel_match.pass_all) 'results.json MultiDispatch mh_fast pixel_match.pass_all != true'
+}
 if ($isIndirectMode) {
     Assert-True ([string]$parsed.mode -eq $Mode) "results.json sin mode=$Mode (mode=$($parsed.mode))"
     Assert-True ([string]$parsed.dispatch_mode -eq 'indirect') "results.json sin dispatch_mode=indirect (dispatch_mode=$($parsed.dispatch_mode))"

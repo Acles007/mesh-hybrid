@@ -152,6 +152,9 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
 
 // M1: estado de upload ring por command list + fence por cola.
 void OnClReset(void* cl) noexcept;
+// Hito 8A: flush seguro de dispatches diferidos (Barrier Fusion) sin restaurar
+// el estado del juego.
+void FlushPendingDispatches(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept;
 // Hito 7 Fase 1: restaura el estado completo del juego en la CL si quedo sucio
 // por un DispatchMesh/ExecuteIndirect(DISPATCH_MESH) emulado previo.
 void FlushEmuStateIfActive(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept;

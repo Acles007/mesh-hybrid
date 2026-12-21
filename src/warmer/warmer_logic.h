@@ -300,6 +300,13 @@ struct WarmerReport {
     uint32_t pipelineLibEntries = 0;
     uint64_t pipelineLibBytes = 0;
     std::string pipelineLibError;
+    // Hito 8A: indice Zero-Parse O(1) (cache/meta_index.bin, MHMI v1).
+    std::string metaIndexPath;
+    bool metaIndexWritten = false;
+    uint32_t metaIndexEntries = 0;
+    uint32_t metaIndexBlobs = 0;
+    uint64_t metaIndexBytes = 0;
+    std::string metaIndexError;
     uint64_t totalTimeMs = 0;
     std::vector<ReportFailedEntry> failed;
     std::vector<ReportJobEntry> jobs;

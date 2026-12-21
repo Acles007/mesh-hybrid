@@ -65,9 +65,11 @@ const D3D12RealApi& RealD3D12() {
 
 }  // namespace
 
+#include "meta_index.h"
 #include "pipeline_lib_cache.h"
 #include "pso_cache.h"
 #include "pso_cache_identity.h"
+#include "registry_loader.h"
 #include "sha256.h"
 
 namespace mh::warmer {
@@ -489,7 +491,8 @@ std::vector<std::wstring> DedupDirs(const std::vector<std::wstring>& dirs) {
     return out;
 }
 
-std::map<uint64_t, std::vector<uint8_t>> IndexPsSidecars(const std::vector<std::wstring>& dirs) {
+std::map<uint64_t, std::vector<uint8_t>> IndexShaderSidecarsBySuffix(
+    const std::vector<std::wstring>& dirs, const std::vector<std::wstring>& suffixes) {
     std::map<uint64_t, std::vector<uint8_t>> map;
     try {
         for (const std::wstring& dir : DedupDirs(dirs)) {
@@ -500,19 +503,17 @@ std::map<uint64_t, std::vector<uint8_t>> IndexPsSidecars(const std::vector<std::
             for (std::filesystem::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
                 std::error_code sec;
                 if (!it->is_regular_file(sec) || sec) continue;
-                const std::wstring name = it->path().filename().wstring();
-                const size_t dot = name.find_last_of(L'.');
-                std::wstring ext = dot == std::wstring::npos ? L"" : name.substr(dot);
-                for (wchar_t& c : ext) c = static_cast<wchar_t>(towlower(c));
-                if (ext != L".dxil" && ext != L".cso") continue;
-                const std::wstring lower = [&] {
-                    std::wstring l = name;
-                    for (wchar_t& c : l) c = static_cast<wchar_t>(towlower(c));
-                    return l;
-                }();
-                if (lower.size() < 8 || lower.substr(lower.size() - 8) != L".ps.dxil" &&
-                                                  lower.substr(lower.size() - 7) != L".ps.cso")
-                    continue;
+                std::wstring lower = it->path().filename().wstring();
+                for (wchar_t& c : lower) c = static_cast<wchar_t>(towlower(c));
+                bool match = false;
+                for (const std::wstring& suf : suffixes) {
+                    if (lower.size() >= suf.size() &&
+                        lower.compare(lower.size() - suf.size(), suf.size(), suf) == 0) {
+                        match = true;
+                        break;
+                    }
+                }
+                if (!match) continue;
                 files.push_back(it->path());
             }
             std::sort(files.begin(), files.end());
@@ -526,6 +527,178 @@ std::map<uint64_t, std::vector<uint8_t>> IndexPsSidecars(const std::vector<std::
     } catch (...) {
     }
     return map;
+}
+
+std::map<uint64_t, std::vector<uint8_t>> IndexPsSidecars(const std::vector<std::wstring>& dirs) {
+    return IndexShaderSidecarsBySuffix(dirs, {L".ps.dxil", L".ps.cso"});
+}
+
+bool DxbcNeedsNative16Sfi0(const void* bytecode, size_t len) noexcept {
+    if (!bytecode || len < 32u) return false;
+    const uint8_t* p = static_cast<const uint8_t*>(bytecode);
+    if (std::memcmp(p, "DXBC", 4) != 0) return false;
+    uint32_t parts = 0;
+    std::memcpy(&parts, p + 28, sizeof parts);
+    if (parts > 64u) return false;
+    for (uint32_t i = 0; i < parts; ++i) {
+        const size_t offSlot = 32u + static_cast<size_t>(i) * 4u;
+        if (offSlot + 4u > len) break;
+        uint32_t off = 0;
+        std::memcpy(&off, p + offSlot, sizeof off);
+        if (static_cast<size_t>(off) + 16u > len) continue;
+        if (std::memcmp(p + off, "SFI0", 4) == 0) {
+            uint64_t flags = 0;
+            std::memcpy(&flags, p + off + 8, sizeof flags);
+            return (flags & 0x40000ull) != 0ull;
+        }
+    }
+    return false;
+}
+
+bool WriteMetaIndexForWarm(const std::wstring& pipelineLibPath, uint64_t adapterLuid, uint64_t driverVersion,
+                           const std::wstring& registryPath, const std::vector<BundleArtifacts>& artifacts,
+                           const std::vector<std::wstring>& shaderDirs, const std::vector<std::wstring>& psDirs,
+                           std::wstring& outPath, uint32_t& outEntries, uint32_t& outBlobs,
+                           uint64_t& outBytes, std::string& outErr) {
+    outEntries = 0;
+    outBlobs = 0;
+    outBytes = 0;
+    outErr.clear();
+    outPath = mh::meta_index::DefaultMetaIndexPath(pipelineLibPath);
+
+    mh::registry::RegistryTable table;
+    const bool hasReg = !registryPath.empty() && table.LoadFromFile(registryPath.c_str());
+
+    const auto msMap = IndexShaderSidecarsBySuffix(shaderDirs, {L".ms.dxil", L".ms.cso"});
+    const auto asMap = IndexShaderSidecarsBySuffix(shaderDirs, {L".as.dxil", L".as.cso"});
+    const auto psMap = IndexPsSidecars(psDirs);
+
+    mh::meta_index::MetaIndexBuilder builder;
+    for (const BundleArtifacts& a : artifacts) {
+        if (a.meta.layout_hash == 0 || a.dir.empty()) continue;
+        std::vector<uint8_t> gfxState;
+        if (!ReadAllBytes(JoinPathW(a.dir, L"gfx_state.bin"), gfxState)) continue;
+        if (gfxState.empty() || (gfxState.size() & 7u) != 0u) continue;
+
+        auto msIt = msMap.find(a.meta.dxil_ms_hash);
+        if (msIt == msMap.end() || msIt->second.empty()) continue;
+        const std::vector<uint8_t>& msBytes = msIt->second;
+
+        const std::vector<uint8_t>* psPtr = nullptr;
+        if (a.meta.dxil_ps_hash != 0) {
+            auto psIt = psMap.find(a.meta.dxil_ps_hash);
+            if (psIt == psMap.end() || psIt->second.empty()) continue;
+            psPtr = &psIt->second;
+        }
+        const std::vector<uint8_t>* asPtr = nullptr;
+        if (a.meta.dxil_as_hash != 0) {
+            auto asIt = asMap.find(a.meta.dxil_as_hash);
+            if (asIt == asMap.end() || asIt->second.empty()) continue;
+            asPtr = &asIt->second;
+        }
+
+        const uint64_t msFast = mh::meta_index::FastHash64(msBytes.data(), msBytes.size());
+        const uint64_t psFast = psPtr ? mh::meta_index::FastHash64(psPtr->data(), psPtr->size()) : 0ull;
+        const uint64_t asFast = asPtr ? mh::meta_index::FastHash64(asPtr->data(), asPtr->size()) : 0ull;
+        const uint64_t gfxStateFast = mh::meta_index::FastHash64(gfxState.data(), gfxState.size());
+        const uint64_t streamHash64 = mh::meta_index::ComputeStreamFastHash(
+            asFast, msFast, psFast, a.meta.root_sig_hash, gfxStateFast, 0u);
+        const uint64_t gfxAuxHash = mh::pso_cache::ComputeGfxAuxHash(
+            gfxState.data(), gfxState.size(), psPtr ? psPtr->data() : nullptr, psPtr ? psPtr->size() : 0u);
+
+        mh::meta_index::MetaIndexEntry entry{};
+        entry.stream_hash64 = streamHash64;
+        entry.ms_fast_hash = msFast;
+        entry.ps_fast_hash = psFast;
+        entry.as_fast_hash = asFast;
+        entry.gfx_state_fast_hash = gfxStateFast;
+        entry.root_sig_hash64 = a.meta.root_sig_hash;
+        entry.ms_len = static_cast<uint32_t>(msBytes.size());
+        entry.ps_len = psPtr ? static_cast<uint32_t>(psPtr->size()) : 0u;
+        entry.as_len = asPtr ? static_cast<uint32_t>(asPtr->size()) : 0u;
+        entry.gfx_state_len = static_cast<uint32_t>(gfxState.size());
+        entry.layout_hash = a.meta.layout_hash;
+        entry.mesh_group_id = a.meta.mesh_group_id;
+        entry.ms_hash64 = a.meta.dxil_ms_hash;
+        entry.ps_hash64 = a.meta.dxil_ps_hash;
+        entry.as_hash64 = a.meta.dxil_as_hash;
+        entry.gfx_aux_hash = gfxAuxHash;
+        entry.bundle_crc32 = a.meta.bundle_crc32;
+        entry.output_topology = 3u;
+
+        if (hasReg) {
+            const mh::registry::Resolution r = table.Resolve(a.meta.layout_hash);
+            if (r.rejected) continue;
+            if (r.found && r.entry) {
+                entry.flags |= mh::meta_index::entry_flags::kHasRegistryEntry;
+                if (r.useFastPath) entry.flags |= mh::meta_index::entry_flags::kUseFastPath;
+                entry.entry_index_size = r.entry->geometry.index_size;
+                entry.entry_uvi_size = r.entry->geometry.unique_vertex_index_size;
+                entry.output_topology = r.entry->geometry.output_topology;
+                entry.mesh_group_id = r.entry->identity.mesh_group_id;
+            }
+        }
+        if (asPtr) entry.flags |= mh::meta_index::entry_flags::kHasAs;
+        if (entry.output_topology == 2u) entry.flags |= mh::meta_index::entry_flags::kIsLine;
+        if (DxbcNeedsNative16Sfi0(msBytes.data(), msBytes.size())) {
+            entry.flags |= mh::meta_index::entry_flags::kMsNeedsLower16;
+        }
+        if (psPtr && DxbcNeedsNative16Sfi0(psPtr->data(), psPtr->size())) {
+            entry.flags |= mh::meta_index::entry_flags::kPsNeedsNative16;
+        }
+
+        const bool fastAvail = (a.meta.fast.flags & mh::dxil::kVariantFlagAvailable) != 0u &&
+                               !a.fastCs.empty() && !a.fastVs.empty();
+        if (fastAvail) {
+            entry.flags |= mh::meta_index::entry_flags::kFastAvailable;
+            if ((a.meta.fast.flags & mh::dxil::kVariantFlagCompacted) != 0u) {
+                entry.flags |= mh::meta_index::entry_flags::kFastCompacted;
+            }
+            if ((a.meta.fast.flags & mh::dxil::kVariantFlagIndexR16) != 0u) {
+                entry.flags |= mh::meta_index::entry_flags::kFastIndexR16;
+            }
+            if (!builder.InternBlob(a.fastCs.data(), a.fastCs.size(), entry.fast_cs_blob_idx,
+                                    entry.fast_cs_crc32, &outErr) ||
+                !builder.InternBlob(a.fastVs.data(), a.fastVs.size(), entry.fast_vs_blob_idx,
+                                    entry.fast_vs_crc32, &outErr)) {
+                return false;
+            }
+        }
+        if (!a.asCs.empty()) {
+            if (!builder.InternBlob(a.asCs.data(), a.asCs.size(), entry.as_cs_blob_idx,
+                                    entry.as_cs_crc32, &outErr)) {
+                return false;
+            }
+        }
+        const bool fbAvail = (a.meta.fallback.flags & mh::dxil::kVariantFlagAvailable) != 0u &&
+                             !a.fallbackCs.empty() && !a.fallbackVs.empty();
+        if (fbAvail) entry.flags |= mh::meta_index::entry_flags::kFallbackAvailable;
+        entry.fast_max_prims = a.meta.fast.max_prims;
+        entry.fast_max_groups = a.meta.fast.max_groups;
+        entry.fast_idx_region = a.meta.fast.idx_region;
+        entry.fb_max_prims = a.meta.fallback.max_prims;
+        entry.fb_max_groups = a.meta.fallback.max_groups;
+        entry.fb_idx_region = a.meta.fallback.idx_region;
+        entry.fb_max_verts = a.meta.fallback.max_verts;
+        entry.fb_vertex_bytes = a.meta.fallback.vertex_bytes;
+        entry.reserved_tail = 0u;
+
+        if (!builder.PushEntry(entry, &outErr)) return false;
+    }
+
+    if (builder.EntryCount() == 0) {
+        outErr = "no indexable entries (missing shader sidecars or gfx_state.bin)";
+        return false;
+    }
+    size_t writtenBytes = 0;
+    if (!builder.SaveFile(outPath, adapterLuid, driverVersion, mh::registry::kConvertAbiCurrent,
+                          &writtenBytes, &outErr)) {
+        return false;
+    }
+    outEntries = static_cast<uint32_t>(builder.EntryCount());
+    outBlobs = static_cast<uint32_t>(builder.BlobCount());
+    outBytes = static_cast<uint64_t>(writtenBytes);
+    return true;
 }
 
 std::vector<std::wstring> RsSearchDirs(const WarmerOptions& opts, const std::wstring& registryPath,
@@ -1136,6 +1309,28 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                 }
             } catch (...) {
                 res.pipelineLibError = "exception";
+            }
+        }
+
+        // Hito 8A: emitir meta_index.bin (MHMI v1) junto a pipeline_lib.bin.
+        if (res.identityOk && res.pipelineLibWritten) {
+            try {
+                std::vector<std::wstring> miShaderDirsIn;
+                if (!opts.shadersDir.empty()) miShaderDirsIn.push_back(opts.shadersDir);
+                const std::vector<std::wstring> miShaderDirs = BuildSidecarDirCandidates(
+                    SidecarDirKind::Shaders, miShaderDirsIn, registryPath, cacheRoot, logDir, exeDir, cwd);
+                std::vector<std::wstring> miPsDirsIn;
+                if (!opts.psDir.empty()) miPsDirsIn.push_back(opts.psDir);
+                if (!opts.shadersDir.empty()) miPsDirsIn.push_back(opts.shadersDir);
+                const std::vector<std::wstring> miPsDirs = BuildSidecarDirCandidates(
+                    SidecarDirKind::Shaders, miPsDirsIn, registryPath, cacheRoot, logDir, exeDir, cwd);
+                res.metaIndexWritten = WriteMetaIndexForWarm(
+                    pipeLibPath, res.adapterLuid, res.driverVersion, registryPath, artifacts,
+                    miShaderDirs, miPsDirs, res.metaIndexPath, res.metaIndexEntries, res.metaIndexBlobs,
+                    res.metaIndexBytes, res.metaIndexError);
+            } catch (...) {
+                res.metaIndexWritten = false;
+                res.metaIndexError = "exception";
             }
         }
 

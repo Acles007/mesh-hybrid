@@ -1,5 +1,13 @@
 #include "emu_logic.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <utility>
+#include <vector>
+
 #include "mesh_registry.h"
 
 namespace mh::emu {
@@ -699,6 +707,124 @@ void ComputeChunkDims(uint32_t x, uint32_t y, uint32_t z, uint32_t maxGroups, ui
         cy = 1;
         cz = 1;
     }
+}
+
+namespace {
+
+bool EqualsIgnoreCaseAscii(const char* a, const char* b) noexcept {
+    while (*a && *b) {
+        if (std::tolower(static_cast<unsigned char>(*a)) != std::tolower(static_cast<unsigned char>(*b))) {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+bool RangesOverlap(uint64_t aLo, uint64_t aHi, uint64_t bLo, uint64_t bHi) noexcept {
+    return aLo < aHi && bLo < bHi && aLo < bHi && bLo < aHi;
+}
+
+}  // namespace
+
+bool BarrierFusionEnabledFromEnv(const char* value, bool present) noexcept {
+    if (!present || !value) return true;
+    while (*value && std::isspace(static_cast<unsigned char>(*value))) ++value;
+    if (*value == '\0') return true;
+    size_t len = std::strlen(value);
+    while (len > 0 && std::isspace(static_cast<unsigned char>(value[len - 1]))) --len;
+    if (len == 0) return true;
+    char buf[16]{};
+    if (len >= sizeof(buf)) return true;
+    std::memcpy(buf, value, len);
+    buf[len] = '\0';
+    return !(EqualsIgnoreCaseAscii(buf, "off") || std::strcmp(buf, "0") == 0 ||
+             EqualsIgnoreCaseAscii(buf, "false"));
+}
+
+bool TryAllocScratchSlot(const ScratchSlotAlloc* existing, size_t existingCount, uint32_t maxSlots,
+                         uint64_t slotStride, uint64_t totalScratchBytes, uint64_t scratchLayoutTotal,
+                         uint64_t usedIdxBytes, uint64_t idxRegion, uint64_t usedVtxBytes,
+                         bool indexOnly, ScratchSlotAlloc& out) noexcept {
+    out = ScratchSlotAlloc{};
+    constexpr uint64_t kScratchCapBytes = 256ull << 20;
+    const uint32_t slot = static_cast<uint32_t>(existingCount);
+    if (slot >= maxSlots || usedIdxBytes == 0u) return false;
+    if (existingCount > 0 && !existing) return false;
+
+    uint64_t base = 0;
+    if (indexOnly) {
+        if (existingCount > 0) {
+            const uint64_t prevHi = existing[existingCount - 1].idxHi;
+            if (prevHi > (std::numeric_limits<uint64_t>::max)() - 255ull) return false;
+            base = (prevHi + 255ull) & ~255ull;
+        }
+    } else {
+        if (usedIdxBytes > slotStride) return false;
+        if (slotStride > 0 && static_cast<uint64_t>(slot) > (std::numeric_limits<uint64_t>::max)() / slotStride) {
+            return false;
+        }
+        base = static_cast<uint64_t>(slot) * slotStride;
+    }
+
+    if (base > (std::numeric_limits<uint64_t>::max)() - scratchLayoutTotal) return false;
+    if (base + scratchLayoutTotal > totalScratchBytes) return false;
+    if (base > (std::numeric_limits<uint64_t>::max)() - usedIdxBytes) return false;
+    const uint64_t idxLo = base;
+    const uint64_t idxHi = base + usedIdxBytes;
+    if (indexOnly && idxHi > kScratchCapBytes) return false;
+
+    uint64_t vtxLo = 0;
+    uint64_t vtxHi = 0;
+    if (!indexOnly && usedVtxBytes > 0u) {
+        if (usedVtxBytes > slotStride) return false;
+        if (base > (std::numeric_limits<uint64_t>::max)() - idxRegion) return false;
+        const uint64_t vlo = base + idxRegion;
+        if (vlo > (std::numeric_limits<uint64_t>::max)() - usedVtxBytes) return false;
+        const uint64_t vhi = vlo + usedVtxBytes;
+        if (base > (std::numeric_limits<uint64_t>::max)() - kScratchCapBytes) return false;
+        if (vhi > base + kScratchCapBytes) return false;
+        vtxLo = vlo;
+        vtxHi = vhi;
+    }
+
+    for (size_t i = 0; i < existingCount; ++i) {
+        const ScratchSlotAlloc& e = existing[i];
+        if (RangesOverlap(idxLo, idxHi, e.idxLo, e.idxHi) ||
+            RangesOverlap(idxLo, idxHi, e.vtxLo, e.vtxHi) ||
+            RangesOverlap(vtxLo, vtxHi, e.idxLo, e.idxHi) ||
+            RangesOverlap(vtxLo, vtxHi, e.vtxLo, e.vtxHi)) {
+            return false;
+        }
+    }
+
+    out.slot = slot;
+    out.baseOffset = base;
+    out.idxLo = idxLo;
+    out.idxHi = idxHi;
+    out.vtxLo = vtxLo;
+    out.vtxHi = vtxHi;
+    return true;
+}
+
+std::vector<size_t> PlanCsEmissionOrder(const std::vector<std::pair<uint64_t, uintptr_t>>& keys,
+                                        bool hasGameUav) {
+    std::vector<size_t> order(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) order[i] = i;
+    if (hasGameUav || keys.size() <= 1u) return order;
+    const auto first = keys[0];
+    bool allSame = true;
+    for (size_t i = 1; i < keys.size(); ++i) {
+        if (keys[i] != first) {
+            allSame = false;
+            break;
+        }
+    }
+    if (allSame) return order;
+    std::stable_sort(order.begin(), order.end(),
+                     [&keys](size_t a, size_t b) { return keys[a] < keys[b]; });
+    return order;
 }
 
 }  // namespace mh::emu

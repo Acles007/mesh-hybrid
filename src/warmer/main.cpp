@@ -1072,6 +1072,12 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
         report.pipelineLibEntries = wr.pipelineLibEntries;
         report.pipelineLibBytes = wr.pipelineLibBytes;
         report.pipelineLibError = wr.pipelineLibError;
+        if (!wr.metaIndexPath.empty()) report.metaIndexPath = WideToUtf8(wr.metaIndexPath);
+        report.metaIndexWritten = wr.metaIndexWritten;
+        report.metaIndexEntries = wr.metaIndexEntries;
+        report.metaIndexBlobs = wr.metaIndexBlobs;
+        report.metaIndexBytes = wr.metaIndexBytes;
+        report.metaIndexError = wr.metaIndexError;
         if (wr.fatal) {
             report.fatalError = wr.fatalError;
             if (!opts.quiet)

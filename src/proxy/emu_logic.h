@@ -432,4 +432,27 @@ uint32_t CountPrepChunkGroups(uint32_t remainingCommands, uint32_t threadsPerGro
 bool IndirectNormRange(uint32_t maxCommandCount, uint32_t byteStride, uint64_t capacity,
                        uint64_t* outBytes) noexcept;
 
+// ---------------------------------------------------------------------------
+// Hito 8A: Barrier Fusion y anillo scratch multi-slot
+// (paridad exacta con refs/mesh-hybrid-rs/crates/mh-emu/src/logic.rs).
+// ---------------------------------------------------------------------------
+bool BarrierFusionEnabledFromEnv(const char* value, bool present) noexcept;
+
+struct ScratchSlotAlloc {
+    uint32_t slot = 0;
+    uint64_t baseOffset = 0;
+    uint64_t idxLo = 0;
+    uint64_t idxHi = 0;
+    uint64_t vtxLo = 0;
+    uint64_t vtxHi = 0;
+};
+
+bool TryAllocScratchSlot(const ScratchSlotAlloc* existing, size_t existingCount, uint32_t maxSlots,
+                         uint64_t slotStride, uint64_t totalScratchBytes, uint64_t scratchLayoutTotal,
+                         uint64_t usedIdxBytes, uint64_t idxRegion, uint64_t usedVtxBytes,
+                         bool indexOnly, ScratchSlotAlloc& out) noexcept;
+
+std::vector<size_t> PlanCsEmissionOrder(const std::vector<std::pair<uint64_t, uintptr_t>>& keys,
+                                        bool hasGameUav);
+
 }  // namespace mh::emu

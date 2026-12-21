@@ -104,9 +104,48 @@ struct ClState {
     uint64_t emuBoundArgsVer = 0;
     uint64_t emuBoundScratchVA = 0;
 
+    // Hito 8A: cola diferida para Barrier Fusion (CS_1..CS_N -> 1 barrera -> VS_1..VS_N).
+    struct PendingDispatch {
+        uint64_t meshGroupId = 0;
+        uint64_t layoutHash = 0;
+        void* computeRs = nullptr;
+        void* gfxRs = nullptr;
+        void* csPso = nullptr;
+        void* gfxPso = nullptr;
+        UINT emuUav = 0;
+        UINT emuSrv = 0;
+        UINT emuArgs = 0;
+        UINT emuOff = 0;
+        bool isLine = false;
+        bool compacted = false;
+        bool indexOnly = false;
+        uint32_t ibFmt = 0;
+        uint32_t idxRegion = 0;
+        uint32_t maxPrims = 0;
+        UINT nx = 0;
+        UINT ny = 0;
+        UINT nz = 0;
+        UINT ox = 0;
+        UINT oy = 0;
+        UINT oz = 0;
+        uint64_t dimsVa = 0;
+        emu::ScratchSlotAlloc slotAlloc{};
+        uint64_t scratchSlotVa = 0;
+        bool hasGfxArgsOverride = false;
+        BindState gfxArgsOverride;
+        uint64_t stateVer = 0;
+        bool hasGameUav = false;
+        bool isFast = false;
+    };
+    std::vector<PendingDispatch> pendingDispatches;
+    std::vector<emu::ScratchSlotAlloc> pendingAllocs;
+    uint64_t pendingLastStateVer = 0;
+    bool hasPendingDispatches = false;
+
     void bump() { ++stateVer; }
 
     void emuDirtyReset() noexcept;
+    void clearPendingDispatches() noexcept;
 
     void fullReset(void* p) {
         pso = p;
@@ -116,6 +155,7 @@ struct ClState {
         vbs.clear();
         gfx.reset(nullptr);
         cmp.reset(nullptr);
+        clearPendingDispatches();
         emuDirtyReset();
         bump();
         // emuUploadSlots/emuDevice se conservan tras Close para que el hook de
@@ -131,6 +171,7 @@ struct ClState {
         emuDrawRecStateAfter = D3D12_RESOURCE_STATE_COMMON;
         emuTouchedNorm = false;
         emuTouchedDrawRec = false;
+        clearPendingDispatches();
         emuDirtyReset();
     }
 };
@@ -138,6 +179,9 @@ struct ClState {
 // Hito 7 Fase 1: contador global de CLs con emuActive=true (fast-path de 1 load).
 bool AnyEmuActive() noexcept;
 void SetEmuActive(ClState& s, bool active) noexcept;
+// Hito 8A: contador global de CLs con pendingDispatches no vacio.
+bool AnyPendingDispatches() noexcept;
+void SetHasPendingDispatches(ClState& s, bool has) noexcept;
 
 // Devuelve (creando si hace falta) el estado O(1) de la command list.
 // Nunca lanza; thread-safe via shared_ptr y mapa protegido por shared_mutex.

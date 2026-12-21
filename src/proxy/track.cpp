@@ -106,6 +106,7 @@ std::vector<HeapRec> g_heaps;
 std::atomic<uint64_t> g_dispatchSeq{0};
 std::atomic<uint64_t> g_writeSeq{0};
 std::atomic<int64_t> g_activeEmuCls{0};
+std::atomic<int64_t> g_pendingDispatchCls{0};
 
 // -------------------------------------------------------- command list state --
 std::shared_mutex g_clMu;
@@ -1055,6 +1056,26 @@ void SetEmuActive(ClState& s, bool active) noexcept {
         g_activeEmuCls.fetch_add(1, std::memory_order_relaxed);
     else
         g_activeEmuCls.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void ClState::clearPendingDispatches() noexcept {
+    pendingDispatches.clear();
+    pendingAllocs.clear();
+    pendingLastStateVer = 0;
+    SetHasPendingDispatches(*this, false);
+}
+
+bool AnyPendingDispatches() noexcept {
+    return g_pendingDispatchCls.load(std::memory_order_acquire) > 0;
+}
+
+void SetHasPendingDispatches(ClState& s, bool has) noexcept {
+    if (s.hasPendingDispatches == has) return;
+    s.hasPendingDispatches = has;
+    if (has)
+        g_pendingDispatchCls.fetch_add(1, std::memory_order_release);
+    else
+        g_pendingDispatchCls.fetch_sub(1, std::memory_order_release);
 }
 
 void OnCmdReset(void* cl, void* pso) {

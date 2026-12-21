@@ -777,6 +777,12 @@ std::string BuildReportJson(const WarmerReport& r) {
         arr += ']';
         AddField(s, first, "jobs", arr);
     }
+    AddField(s, first, "meta_index_blobs", JNum(r.metaIndexBlobs));
+    AddField(s, first, "meta_index_bytes", JNum(r.metaIndexBytes));
+    AddField(s, first, "meta_index_entries", JNum(r.metaIndexEntries));
+    AddField(s, first, "meta_index_error", JStr(r.metaIndexError));
+    AddField(s, first, "meta_index_path", JStr(r.metaIndexPath));
+    AddField(s, first, "meta_index_written", JBool(r.metaIndexWritten));
     AddField(s, first, "pipeline_lib_bytes", JNum(r.pipelineLibBytes));
     AddField(s, first, "pipeline_lib_entries", JNum(r.pipelineLibEntries));
     AddField(s, first, "pipeline_lib_error", JStr(r.pipelineLibError));

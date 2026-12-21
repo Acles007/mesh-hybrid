@@ -50,6 +50,13 @@ struct D3DWarmResult {
     uint32_t pipelineLibEntries = 0;
     uint64_t pipelineLibBytes = 0;
     std::string pipelineLibError;
+    // Hito 8A: indice Zero-Parse O(1) (cache/meta_index.bin, MHMI v1).
+    std::wstring metaIndexPath;
+    bool metaIndexWritten = false;
+    uint32_t metaIndexEntries = 0;
+    uint32_t metaIndexBlobs = 0;
+    uint64_t metaIndexBytes = 0;
+    std::string metaIndexError;
     std::vector<JobOutcome> outcomes;
     uint64_t schedulerTimeMs = 0;
 };

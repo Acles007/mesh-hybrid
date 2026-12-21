@@ -589,9 +589,16 @@ enum ClSlot {
     kClCopyBufferRegion = 15,
     kClCopyTextureRegion = 16,
     kClCopyResource = 17,
+    kClResolveSubresource = 19,
     kClIASetPrimitiveTopology = 20,
+    kClRSSetViewports = 21,
+    kClRSSetScissorRects = 22,
+    kClOMSetBlendFactor = 23,
+    kClOMSetStencilRef = 24,
     kClSetPipelineState = 25,
     kClResourceBarrier = 26,
+    kClExecuteBundle = 27,
+    kClSetDescriptorHeaps = 28,
     kClSetComputeRootSignature = 29,
     kClSetGraphicsRootSignature = 30,
     kClSetComputeRootDescriptorTable = 31,
@@ -608,10 +615,20 @@ enum ClSlot {
     kClSetGraphicsRootUnorderedAccessView = 42,
     kClIASetIndexBuffer = 43,
     kClIASetVertexBuffers = 44,
+    kClOMSetRenderTargets = 46,
+    kClClearDepthStencilView = 47,
+    kClClearRenderTargetView = 48,
     kClClearUnorderedAccessViewUint = 49,
     kClClearUnorderedAccessViewFloat = 50,
+    kClDiscardResource = 51,
+    kClBeginQuery = 52,
+    kClEndQuery = 53,
+    kClResolveQueryData = 54,
+    kClSetPredication = 55,
     kClExecuteIndirect = 59,
-    kClDispatchMesh = 79,
+    kClBeginRenderPass = 68,  // ID3D12GraphicsCommandList4
+    kClEndRenderPass = 69,    // ID3D12GraphicsCommandList4
+    kClDispatchMesh = 79,     // ID3D12GraphicsCommandList6
 };
 enum PlSlot {
     kPlStorePipeline = 8,
@@ -632,10 +649,14 @@ SlotTab t_devCreateCommandQueue, t_devCreateGraphicsPipelineState, t_devCreateCo
 SlotTab t_plStorePipeline, t_plLoadGraphicsPipeline, t_plLoadComputePipeline, t_plLoadPipeline;
 
 SlotTab t_clClose, t_clReset, t_clClearState, t_clDrawInstanced, t_clDrawIndexedInstanced, t_clDispatch,
-    t_clCopyBufferRegion, t_clCopyTextureRegion, t_clCopyResource,
-    t_clIASetPrimitiveTopology, t_clSetPipelineState, t_clResourceBarrier, t_clSetComputeRootSignature,
-    t_clSetGraphicsRootSignature, t_clSetRoot[12], t_clIASetIndexBuffer, t_clIASetVertexBuffers,
-    t_clClearUavUint, t_clClearUavFloat, t_clExecuteIndirect, t_clDispatchMesh;
+    t_clCopyBufferRegion, t_clCopyTextureRegion, t_clCopyResource, t_clResolveSubresource,
+    t_clIASetPrimitiveTopology, t_clRSSetViewports, t_clRSSetScissorRects, t_clOMSetBlendFactor,
+    t_clOMSetStencilRef, t_clSetPipelineState, t_clResourceBarrier, t_clExecuteBundle,
+    t_clSetDescriptorHeaps, t_clSetComputeRootSignature, t_clSetGraphicsRootSignature, t_clSetRoot[12],
+    t_clIASetIndexBuffer, t_clIASetVertexBuffers, t_clOMSetRenderTargets, t_clClearDsv, t_clClearRtv,
+    t_clClearUavUint, t_clClearUavFloat, t_clDiscardResource, t_clBeginQuery, t_clEndQuery,
+    t_clResolveQueryData, t_clSetPredication, t_clExecuteIndirect, t_clBeginRenderPass, t_clEndRenderPass,
+    t_clDispatchMesh;
 
 SlotTab t_facCreateDevice, t_sdkCreateDeviceFactory;
 
@@ -1115,7 +1136,10 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandList(ID3D12Device* self, UINT nodeM
                                                   void** ppCommandList) {
     auto o = ORIG(t_devCreateCommandList, self, decltype(&Hk_DevCreateCommandList));
     if (!o) return E_FAIL;
-    const HRESULT hr = o(self, nodeMask, type, pCommandAllocator, pInitialState, riid, ppCommandList);
+    // Hito 8A: nunca pasar un EmuStandInPso* al driver D3D12 real.
+    ID3D12PipelineState* realInit =
+        (pInitialState && mh::emu::IsEmuPso(pInitialState)) ? nullptr : pInitialState;
+    const HRESULT hr = o(self, nodeMask, type, pCommandAllocator, realInit, riid, ppCommandList);
     if (SUCCEEDED(hr) && ppCommandList && *ppCommandList && IsGraphicsListType(type)) {
         HookCommandList(*ppCommandList);
         mh::track::OnCmdReset(*ppCommandList, pInitialState);
@@ -1309,9 +1333,18 @@ void STDMETHODCALLTYPE Hk_DevCreateUnorderedAccessView(ID3D12Device* self, ID3D1
 }
 
 // ---------------------------------------------------------------------------
-// Hooks de command list (passthrough + captura de estado)
+// Hooks de command list (passthrough + captura de estado + Barrier Fusion)
 // ---------------------------------------------------------------------------
+const mh::emu::EmuClOps& GetClOpsCached(ID3D12GraphicsCommandList* self);
+
+inline void MaybeFlushPending(ID3D12GraphicsCommandList* self) {
+    if (mh::track::AnyPendingDispatches()) {
+        mh::emu::FlushPendingDispatches(self, GetClOpsCached(self));
+    }
+}
+
 HRESULT STDMETHODCALLTYPE Hk_ClClose(ID3D12GraphicsCommandList* self) {
+    MaybeFlushPending(self);
     auto o = ORIG(t_clClose, self, decltype(&Hk_ClClose));
     if (!o) return E_FAIL;
     const HRESULT hr = o(self);
@@ -1323,7 +1356,10 @@ HRESULT STDMETHODCALLTYPE Hk_ClReset(ID3D12GraphicsCommandList* self, ID3D12Comm
                                      ID3D12PipelineState* pInitialState) {
     auto o = ORIG(t_clReset, self, decltype(&Hk_ClReset));
     if (!o) return E_FAIL;
-    const HRESULT hr = o(self, pAllocator, pInitialState);
+    // Hito 8A: nunca pasar un EmuStandInPso* al driver D3D12 real.
+    ID3D12PipelineState* realInit =
+        (pInitialState && mh::emu::IsEmuPso(pInitialState)) ? nullptr : pInitialState;
+    const HRESULT hr = o(self, pAllocator, realInit);
     if (SUCCEEDED(hr)) {
         try {
             mh::emu::OnClReset(self);
@@ -1335,22 +1371,29 @@ HRESULT STDMETHODCALLTYPE Hk_ClReset(ID3D12GraphicsCommandList* self, ID3D12Comm
 }
 
 void STDMETHODCALLTYPE Hk_ClClearState(ID3D12GraphicsCommandList* self, ID3D12PipelineState* pInitialState) {
+    MaybeFlushPending(self);
     auto o = ORIG(t_clClearState, self, decltype(&Hk_ClClearState));
     if (!o) return;
-    o(self, pInitialState);
+    ID3D12PipelineState* realInit =
+        (pInitialState && mh::emu::IsEmuPso(pInitialState)) ? nullptr : pInitialState;
+    o(self, realInit);
     mh::track::OnCmdClearState(self, pInitialState);
 }
 
 void STDMETHODCALLTYPE Hk_ClSetPipelineState(ID3D12GraphicsCommandList* self, ID3D12PipelineState* pPipelineState) {
+    const bool isEmu = (pPipelineState != nullptr) && mh::emu::IsEmuPso(pPipelineState);
+    if (!isEmu) MaybeFlushPending(self);
+    mh::track::OnCmdSetPso(self, pPipelineState);
+    if (isEmu) return;  // EmuStandInPso nunca se enlaza directamente en GPU.
     auto o = ORIG(t_clSetPipelineState, self, decltype(&Hk_ClSetPipelineState));
     if (!o) return;
     o(self, pPipelineState);
-    mh::track::OnCmdSetPso(self, pPipelineState);
 }
 
 void STDMETHODCALLTYPE Hk_ClCopyBufferRegion(ID3D12GraphicsCommandList* self, ID3D12Resource* pDstBuffer,
                                              UINT64 DstOffset, ID3D12Resource* pSrcBuffer, UINT64 SrcOffset,
                                              UINT64 NumBytes) {
+    MaybeFlushPending(self);
     auto o = ORIG(t_clCopyBufferRegion, self, decltype(&Hk_ClCopyBufferRegion));
     if (!o) return;
     o(self, pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes);
@@ -1360,6 +1403,7 @@ void STDMETHODCALLTYPE Hk_ClCopyBufferRegion(ID3D12GraphicsCommandList* self, ID
 void STDMETHODCALLTYPE Hk_ClCopyTextureRegion(ID3D12GraphicsCommandList* self,
                                               const D3D12_TEXTURE_COPY_LOCATION* pDst, UINT DstX, UINT DstY, UINT DstZ,
                                               const D3D12_TEXTURE_COPY_LOCATION* pSrc, const D3D12_BOX* pSrcBox) {
+    MaybeFlushPending(self);
     auto o = ORIG(t_clCopyTextureRegion, self, decltype(&Hk_ClCopyTextureRegion));
     if (!o) return;
     o(self, pDst, DstX, DstY, DstZ, pSrc, pSrcBox);
@@ -1368,10 +1412,154 @@ void STDMETHODCALLTYPE Hk_ClCopyTextureRegion(ID3D12GraphicsCommandList* self,
 
 void STDMETHODCALLTYPE Hk_ClCopyResource(ID3D12GraphicsCommandList* self, ID3D12Resource* pDstResource,
                                          ID3D12Resource* pSrcResource) {
+    MaybeFlushPending(self);
     auto o = ORIG(t_clCopyResource, self, decltype(&Hk_ClCopyResource));
     if (!o) return;
     o(self, pDstResource, pSrcResource);
     mh::track::OnCmdWrite(self, pDstResource, mh::track::kWkCopyResource);
+}
+
+void STDMETHODCALLTYPE Hk_ClResolveSubresource(ID3D12GraphicsCommandList* self, ID3D12Resource* pDstResource,
+                                               UINT DstSubresource, ID3D12Resource* pSrcResource,
+                                               UINT SrcSubresource, DXGI_FORMAT Format) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clResolveSubresource, self, decltype(&Hk_ClResolveSubresource));
+    if (!o) return;
+    o(self, pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
+}
+
+void STDMETHODCALLTYPE Hk_ClRSSetViewports(ID3D12GraphicsCommandList* self, UINT NumViewports,
+                                           const D3D12_VIEWPORT* pViewports) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clRSSetViewports, self, decltype(&Hk_ClRSSetViewports));
+    if (!o) return;
+    o(self, NumViewports, pViewports);
+}
+
+void STDMETHODCALLTYPE Hk_ClRSSetScissorRects(ID3D12GraphicsCommandList* self, UINT NumRects,
+                                              const D3D12_RECT* pRects) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clRSSetScissorRects, self, decltype(&Hk_ClRSSetScissorRects));
+    if (!o) return;
+    o(self, NumRects, pRects);
+}
+
+void STDMETHODCALLTYPE Hk_ClOMSetBlendFactor(ID3D12GraphicsCommandList* self, const FLOAT BlendFactor[4]) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clOMSetBlendFactor, self, decltype(&Hk_ClOMSetBlendFactor));
+    if (!o) return;
+    o(self, BlendFactor);
+}
+
+void STDMETHODCALLTYPE Hk_ClOMSetStencilRef(ID3D12GraphicsCommandList* self, UINT StencilRef) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clOMSetStencilRef, self, decltype(&Hk_ClOMSetStencilRef));
+    if (!o) return;
+    o(self, StencilRef);
+}
+
+void STDMETHODCALLTYPE Hk_ClExecuteBundle(ID3D12GraphicsCommandList* self, ID3D12GraphicsCommandList* pCommandList) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clExecuteBundle, self, decltype(&Hk_ClExecuteBundle));
+    if (!o) return;
+    o(self, pCommandList);
+}
+
+void STDMETHODCALLTYPE Hk_ClSetDescriptorHeaps(ID3D12GraphicsCommandList* self, UINT NumDescriptorHeaps,
+                                               ID3D12DescriptorHeap* const* ppDescriptorHeaps) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clSetDescriptorHeaps, self, decltype(&Hk_ClSetDescriptorHeaps));
+    if (!o) return;
+    o(self, NumDescriptorHeaps, ppDescriptorHeaps);
+}
+
+void STDMETHODCALLTYPE Hk_ClOMSetRenderTargets(ID3D12GraphicsCommandList* self, UINT NumRenderTargetDescriptors,
+                                               const D3D12_CPU_DESCRIPTOR_HANDLE* pRenderTargetDescriptors,
+                                               BOOL RTsSingleHandleToDescriptorRange,
+                                               const D3D12_CPU_DESCRIPTOR_HANDLE* pDepthStencilDescriptor) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clOMSetRenderTargets, self, decltype(&Hk_ClOMSetRenderTargets));
+    if (!o) return;
+    o(self, NumRenderTargetDescriptors, pRenderTargetDescriptors, RTsSingleHandleToDescriptorRange,
+      pDepthStencilDescriptor);
+}
+
+void STDMETHODCALLTYPE Hk_ClClearDsv(ID3D12GraphicsCommandList* self,
+                                     D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView,
+                                     D3D12_CLEAR_FLAGS ClearFlags, FLOAT Depth, UINT8 Stencil,
+                                     UINT NumRects, const D3D12_RECT* pRects) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clClearDsv, self, decltype(&Hk_ClClearDsv));
+    if (!o) return;
+    o(self, DepthStencilView, ClearFlags, Depth, Stencil, NumRects, pRects);
+}
+
+void STDMETHODCALLTYPE Hk_ClClearRtv(ID3D12GraphicsCommandList* self,
+                                     D3D12_CPU_DESCRIPTOR_HANDLE RenderTargetView,
+                                     const FLOAT ColorRGBA[4], UINT NumRects, const D3D12_RECT* pRects) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clClearRtv, self, decltype(&Hk_ClClearRtv));
+    if (!o) return;
+    o(self, RenderTargetView, ColorRGBA, NumRects, pRects);
+}
+
+void STDMETHODCALLTYPE Hk_ClDiscardResource(ID3D12GraphicsCommandList* self, ID3D12Resource* pResource,
+                                            const D3D12_DISCARD_REGION* pRegion) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clDiscardResource, self, decltype(&Hk_ClDiscardResource));
+    if (!o) return;
+    o(self, pResource, pRegion);
+}
+
+void STDMETHODCALLTYPE Hk_ClBeginQuery(ID3D12GraphicsCommandList* self, ID3D12QueryHeap* pQueryHeap,
+                                       D3D12_QUERY_TYPE Type, UINT Index) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clBeginQuery, self, decltype(&Hk_ClBeginQuery));
+    if (!o) return;
+    o(self, pQueryHeap, Type, Index);
+}
+
+void STDMETHODCALLTYPE Hk_ClEndQuery(ID3D12GraphicsCommandList* self, ID3D12QueryHeap* pQueryHeap,
+                                     D3D12_QUERY_TYPE Type, UINT Index) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clEndQuery, self, decltype(&Hk_ClEndQuery));
+    if (!o) return;
+    o(self, pQueryHeap, Type, Index);
+}
+
+void STDMETHODCALLTYPE Hk_ClResolveQueryData(ID3D12GraphicsCommandList* self, ID3D12QueryHeap* pQueryHeap,
+                                             D3D12_QUERY_TYPE Type, UINT StartIndex, UINT NumQueries,
+                                             ID3D12Resource* pDestinationBuffer,
+                                             UINT64 AlignedDestinationBufferOffset) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clResolveQueryData, self, decltype(&Hk_ClResolveQueryData));
+    if (!o) return;
+    o(self, pQueryHeap, Type, StartIndex, NumQueries, pDestinationBuffer, AlignedDestinationBufferOffset);
+}
+
+void STDMETHODCALLTYPE Hk_ClSetPredication(ID3D12GraphicsCommandList* self, ID3D12Resource* pBuffer,
+                                           UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Operation) {
+    MaybeFlushPending(self);
+    auto o = ORIG(t_clSetPredication, self, decltype(&Hk_ClSetPredication));
+    if (!o) return;
+    o(self, pBuffer, AlignedBufferOffset, Operation);
+}
+
+void STDMETHODCALLTYPE Hk_ClBeginRenderPass(ID3D12GraphicsCommandList4* self, UINT NumRenderTargets,
+                                            const D3D12_RENDER_PASS_RENDER_TARGET_DESC* pRenderTargets,
+                                            const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* pDepthStencil,
+                                            D3D12_RENDER_PASS_FLAGS Flags) {
+    MaybeFlushPending(static_cast<ID3D12GraphicsCommandList*>(self));
+    auto o = ORIG(t_clBeginRenderPass, self, decltype(&Hk_ClBeginRenderPass));
+    if (!o) return;
+    o(self, NumRenderTargets, pRenderTargets, pDepthStencil, Flags);
+}
+
+void STDMETHODCALLTYPE Hk_ClEndRenderPass(ID3D12GraphicsCommandList4* self) {
+    MaybeFlushPending(static_cast<ID3D12GraphicsCommandList*>(self));
+    auto o = ORIG(t_clEndRenderPass, self, decltype(&Hk_ClEndRenderPass));
+    if (!o) return;
+    o(self);
 }
 
 void STDMETHODCALLTYPE Hk_ClIASetPrimitiveTopology(ID3D12GraphicsCommandList* self,
@@ -1384,6 +1572,7 @@ void STDMETHODCALLTYPE Hk_ClIASetPrimitiveTopology(ID3D12GraphicsCommandList* se
 
 void STDMETHODCALLTYPE Hk_ClResourceBarrier(ID3D12GraphicsCommandList* self, UINT NumBarriers,
                                             const D3D12_RESOURCE_BARRIER* pBarriers) {
+    MaybeFlushPending(self);
     auto o = ORIG(t_clResourceBarrier, self, decltype(&Hk_ClResourceBarrier));
     if (!o) return;
     o(self, NumBarriers, pBarriers);
@@ -1404,6 +1593,7 @@ void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(ID3D12GraphicsCommandList* 
 
 void STDMETHODCALLTYPE Hk_ClSetComputeRootSignature(ID3D12GraphicsCommandList* self,
                                                     ID3D12RootSignature* pRootSignature) {
+    MaybeFlushPending(self);
     auto o = ORIG(t_clSetComputeRootSignature, self, decltype(&Hk_ClSetComputeRootSignature));
     if (!o) return;
     o(self, pRootSignature);
@@ -1514,6 +1704,7 @@ void STDMETHODCALLTYPE Hk_ClClearUavUint(ID3D12GraphicsCommandList* self,
                                          D3D12_GPU_DESCRIPTOR_HANDLE ViewGPUHandleInCurrentHeap,
                                          D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource* pResource,
                                          const UINT Values[4], UINT NumRects, const D3D12_RECT* pRects) {
+    MaybeFlushPending(self);
     auto o = ORIG(t_clClearUavUint, self, decltype(&Hk_ClClearUavUint));
     if (!o) return;
     o(self, ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, Values, NumRects, pRects);
@@ -1524,6 +1715,7 @@ void STDMETHODCALLTYPE Hk_ClClearUavFloat(ID3D12GraphicsCommandList* self,
                                           D3D12_GPU_DESCRIPTOR_HANDLE ViewGPUHandleInCurrentHeap,
                                           D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource* pResource,
                                           const FLOAT Values[4], UINT NumRects, const D3D12_RECT* pRects) {
+    MaybeFlushPending(self);
     auto o = ORIG(t_clClearUavFloat, self, decltype(&Hk_ClClearUavFloat));
     if (!o) return;
     o(self, ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, Values, NumRects, pRects);
@@ -1576,7 +1768,8 @@ const mh::emu::EmuClOps& GetClOpsCached(ID3D12GraphicsCommandList* self) {
 
 void STDMETHODCALLTYPE Hk_ClDrawInstanced(ID3D12GraphicsCommandList* self, UINT VertexCountPerInstance,
                                           UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation) {
-    if (mh::track::AnyEmuActive()) mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
+    if (mh::track::AnyEmuActive() || mh::track::AnyPendingDispatches())
+        mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
     auto o = ORIG(t_clDrawInstanced, self, decltype(&Hk_ClDrawInstanced));
     if (!o) return;
     o(self, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
@@ -1585,7 +1778,8 @@ void STDMETHODCALLTYPE Hk_ClDrawInstanced(ID3D12GraphicsCommandList* self, UINT 
 void STDMETHODCALLTYPE Hk_ClDrawIndexedInstanced(ID3D12GraphicsCommandList* self, UINT IndexCountPerInstance,
                                                  UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation,
                                                  UINT StartInstanceLocation) {
-    if (mh::track::AnyEmuActive()) mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
+    if (mh::track::AnyEmuActive() || mh::track::AnyPendingDispatches())
+        mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
     auto o = ORIG(t_clDrawIndexedInstanced, self, decltype(&Hk_ClDrawIndexedInstanced));
     if (!o) return;
     o(self, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
@@ -1593,7 +1787,8 @@ void STDMETHODCALLTYPE Hk_ClDrawIndexedInstanced(ID3D12GraphicsCommandList* self
 
 void STDMETHODCALLTYPE Hk_ClDispatch(ID3D12GraphicsCommandList* self, UINT ThreadGroupCountX, UINT ThreadGroupCountY,
                                      UINT ThreadGroupCountZ) {
-    if (mh::track::AnyEmuActive()) mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
+    if (mh::track::AnyEmuActive() || mh::track::AnyPendingDispatches())
+        mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
     auto o = ORIG(t_clDispatch, self, decltype(&Hk_ClDispatch));
     if (!o) return;
     o(self, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
@@ -1640,7 +1835,8 @@ void STDMETHODCALLTYPE Hk_ClExecuteIndirect(ID3D12GraphicsCommandList* self, ID3
                                         pCountBuffer, CountBufferOffset);
         return;
     }
-    if (mh::track::AnyEmuActive()) mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
+    if (mh::track::AnyEmuActive() || mh::track::AnyPendingDispatches())
+        mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
     auto o = ORIG(t_clExecuteIndirect, self, decltype(&Hk_ClExecuteIndirect));
     if (!o) return;
     o(self, pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer,
@@ -1729,9 +1925,16 @@ void HookBaseClSlots(void* obj) {
     HookSlot(t_clCopyBufferRegion, obj, kClCopyBufferRegion, (void*)&Hk_ClCopyBufferRegion);
     HookSlot(t_clCopyTextureRegion, obj, kClCopyTextureRegion, (void*)&Hk_ClCopyTextureRegion);
     HookSlot(t_clCopyResource, obj, kClCopyResource, (void*)&Hk_ClCopyResource);
+    HookSlot(t_clResolveSubresource, obj, kClResolveSubresource, (void*)&Hk_ClResolveSubresource);
     HookSlot(t_clIASetPrimitiveTopology, obj, kClIASetPrimitiveTopology, (void*)&Hk_ClIASetPrimitiveTopology);
+    HookSlot(t_clRSSetViewports, obj, kClRSSetViewports, (void*)&Hk_ClRSSetViewports);
+    HookSlot(t_clRSSetScissorRects, obj, kClRSSetScissorRects, (void*)&Hk_ClRSSetScissorRects);
+    HookSlot(t_clOMSetBlendFactor, obj, kClOMSetBlendFactor, (void*)&Hk_ClOMSetBlendFactor);
+    HookSlot(t_clOMSetStencilRef, obj, kClOMSetStencilRef, (void*)&Hk_ClOMSetStencilRef);
     HookSlot(t_clSetPipelineState, obj, kClSetPipelineState, (void*)&Hk_ClSetPipelineState);
     HookSlot(t_clResourceBarrier, obj, kClResourceBarrier, (void*)&Hk_ClResourceBarrier);
+    HookSlot(t_clExecuteBundle, obj, kClExecuteBundle, (void*)&Hk_ClExecuteBundle);
+    HookSlot(t_clSetDescriptorHeaps, obj, kClSetDescriptorHeaps, (void*)&Hk_ClSetDescriptorHeaps);
     HookSlot(t_clSetComputeRootSignature, obj, kClSetComputeRootSignature, (void*)&Hk_ClSetComputeRootSignature);
     HookSlot(t_clSetGraphicsRootSignature, obj, kClSetGraphicsRootSignature, (void*)&Hk_ClSetGraphicsRootSignature);
     void* setters[12] = {(void*)&Hk_CSetTable, (void*)&Hk_GSetTable, (void*)&Hk_CSetC1,  (void*)&Hk_GSetC1,
@@ -1740,8 +1943,16 @@ void HookBaseClSlots(void* obj) {
     for (int i = 0; i < 12; ++i) HookSlot(t_clSetRoot[i], obj, 31 + i, setters[i]);
     HookSlot(t_clIASetIndexBuffer, obj, kClIASetIndexBuffer, (void*)&Hk_ClIASetIndexBuffer);
     HookSlot(t_clIASetVertexBuffers, obj, kClIASetVertexBuffers, (void*)&Hk_ClIASetVertexBuffers);
+    HookSlot(t_clOMSetRenderTargets, obj, kClOMSetRenderTargets, (void*)&Hk_ClOMSetRenderTargets);
+    HookSlot(t_clClearDsv, obj, kClClearDepthStencilView, (void*)&Hk_ClClearDsv);
+    HookSlot(t_clClearRtv, obj, kClClearRenderTargetView, (void*)&Hk_ClClearRtv);
     HookSlot(t_clClearUavUint, obj, kClClearUnorderedAccessViewUint, (void*)&Hk_ClClearUavUint);
     HookSlot(t_clClearUavFloat, obj, kClClearUnorderedAccessViewFloat, (void*)&Hk_ClClearUavFloat);
+    HookSlot(t_clDiscardResource, obj, kClDiscardResource, (void*)&Hk_ClDiscardResource);
+    HookSlot(t_clBeginQuery, obj, kClBeginQuery, (void*)&Hk_ClBeginQuery);
+    HookSlot(t_clEndQuery, obj, kClEndQuery, (void*)&Hk_ClEndQuery);
+    HookSlot(t_clResolveQueryData, obj, kClResolveQueryData, (void*)&Hk_ClResolveQueryData);
+    HookSlot(t_clSetPredication, obj, kClSetPredication, (void*)&Hk_ClSetPredication);
     HookSlot(t_clExecuteIndirect, obj, kClExecuteIndirect, (void*)&Hk_ClExecuteIndirect);
 }
 
@@ -1752,8 +1963,18 @@ void HookCommandList(void* obj) {
         ID3D12GraphicsCommandList6* l6 = nullptr;
         if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l6))) && l6) {
             HookBaseClSlots(l6);
+            HookSlot(t_clBeginRenderPass, l6, kClBeginRenderPass, (void*)&Hk_ClBeginRenderPass);
+            HookSlot(t_clEndRenderPass, l6, kClEndRenderPass, (void*)&Hk_ClEndRenderPass);
             HookSlot(t_clDispatchMesh, l6, kClDispatchMesh, (void*)&Hk_ClDispatchMesh);
             l6->Release();
+            return;
+        }
+        ID3D12GraphicsCommandList4* l4 = nullptr;
+        if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l4))) && l4) {
+            HookBaseClSlots(l4);
+            HookSlot(t_clBeginRenderPass, l4, kClBeginRenderPass, (void*)&Hk_ClBeginRenderPass);
+            HookSlot(t_clEndRenderPass, l4, kClEndRenderPass, (void*)&Hk_ClEndRenderPass);
+            l4->Release();
             return;
         }
         ID3D12GraphicsCommandList* l = nullptr;

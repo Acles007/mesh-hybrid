@@ -1,3 +1,58 @@
+# Benchmark: `mesh-hybrid` vs `MeshEmu` original — Hito 8A (`v0.9.0-alpha.0`, `meta_index.bin` + `EmuStandInPso` + `Barrier Fusion`)
+
+> Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json)
+> (`schema=mesh-hybrid-benchmark-hito8a-v1`).
+> Script reproducible: [`scripts/run_benchmark.ps1`](../scripts/run_benchmark.ps1).
+> Pasada fresca final Hito 8A (9 ejecuciones en secuencia, 8 modos):
+> `2026-12-21T18:16:17Z`–`18:19:26Z`. Host: Windows 10, **AMD Radeon (TM) Graphics**
+> (`MeshShaderTier=0`, Agility SDK `D3D12Core.dll` 1.618.3).
+> Binarios: `d3d12.dll` sha256 `1a9eda40eb39db8027a7913d6ebd5b8d8ddf2c72431fc13562775a496a0b8a08`,
+> `mesh_warmer.exe` sha256 `9d317822d7e80ee3701575325db2dd28105ed14198a8e0601f2b81fe0604a68c`.
+
+## Hito 8A — resultados (21/12/2026)
+
+### A. `Standard` (9×9), `Large` (27×30), `Indirect` (9×9), `IndirectLarge` (27×30), `MultiDispatch` (9×9, N=32) y `AsMs` (9×9, 49.11% AS cull)
+
+`N=1000` (`AsMs`: `N=500`, `MultiDispatch`: `N=32`), `repeats=5` intercaladas (`AsMs`: `repeats=3`), `skipped_dispatches=0`, `failed_files=0`. Todas las configuraciones **PASS** con hashes exactos (`0xc8ac65937b9d7649` en 9×9; `0x46d12c32f7bd7fad` en 27×30; `0x02441de45ad058c5` en `AsMs`).
+
+| Modo | Config | GPU µs/disp (mediana) | Min | Max | Δ vs `meshemu_vs` | Δ vs `mh_fallback` | CPU µs/disp |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `Standard` | `meshemu_vs` | 13.95 | 13.69 | 14.44 | 0.00% | −24.26% | 1.57 |
+| `Standard` | `meshemu_fallback` | 14.42 | 13.63 | 15.08 | +3.36% | −21.72% | 1.55 |
+| `Standard` | `mh_fallback` | 18.42 | 18.11 | 19.19 | +32.03% | 0.00% | 0.85 |
+| `Standard` | `mh_fast` | **12.81** | **11.85** | 12.97 | **−8.18%** | **−30.46%** | **0.85** |
+| `Large` | `meshemu_vs` | 71.62 | 69.91 | 72.93 | 0.00% | −45.39% | 1.40 |
+| `Large` | `meshemu_fallback` | 139.16 | 136.33 | 150.32 | +94.30% | +6.11% | 1.40 |
+| `Large` | `mh_fallback` | 131.16 | 127.48 | 138.72 | +83.12% | 0.00% | 0.78 |
+| `Large` | `mh_fast` | **58.51** | **57.25** | 59.19 | **−18.32%** | **−55.39%** | **0.79** |
+| `Indirect` | `mh_fallback` | 15.99 | 14.72 | 18.66 | n/a | 0.00% | 1.95 |
+| `Indirect` | `mh_fast` | **15.12** | **14.24** | 15.41 | n/a | **−5.45%** | 1.88 |
+| `IndirectLarge` | `mh_fallback` | 137.66 | 130.41 | 149.19 | n/a | 0.00% | 1.91 |
+| `IndirectLarge` | `mh_fast` | **55.88** | **55.12** | 56.16 | n/a | **−59.41%** | 1.89 |
+| `MultiDispatch` | `mh_fast_nofusion` (`fusion=off`) | 13.27 | 13.27 | 20.99 | n/a | n/a | 1.73 |
+| `MultiDispatch` | `mh_fast` (`fusion=auto`) | **11.82** | **11.77** | 11.99 | n/a | **−10.93%** vs `off` | **0.52** (**3.33×**) |
+| `AsMs` | `mh_fallback` (`AS+MS`) | **12.59** | **11.60** | 27.77 | n/a | n/a | 7.23 |
+
+### B. `ColdStart` (`PsoCount=1/4`, `repeats=5`) y `ColdStartHeavy` (`PsoCount=16`, `repeats=3`)
+
+`meta_index.bin` (`MHMI` v1) + `pipeline_lib.bin` (`MHPL` v1) + `EmuStandInPso` ligero + `pso_cache.bin` v2, `0` blobs rechazados.
+
+| Modo / `PsoCount` | Config | `pso_create_ms` mediana | `per_pso` mediana | Δ vs `meshemu_cold` | Δ vs `mh_cold` | `first_dispatch_gpu_ms` |
+|---|---|---:|---:|---:|---:|---:|
+| `ColdStart` / 1 | `meshemu_cold` | 1.057 | 1.057 | 0.00% | −4.09% | 0.099 |
+| `ColdStart` / 1 | `mh_prewarmed` | **0.324** (−75.6% vs v0.8.0) | **0.324** | **−69.36%** | **−70.61%** | 0.093 |
+| `ColdStart` / 1 | `mh_cold` | 1.102 | 1.102 | +4.26% | 0.00% | 0.093 |
+| `ColdStart` / 4 | `meshemu_cold` | 2.691 | 0.673 | 0.00% | −19.44% | 0.095 |
+| `ColdStart` / 4 | `mh_prewarmed` | **0.814** (−78.8% vs v0.8.0) | **0.203** | **−69.76%** | **−75.64%** | 0.083 |
+| `ColdStart` / 4 | `mh_cold` | 3.340 | 0.835 | +24.14% | 0.00% | 0.021 |
+| `ColdStartHeavy` / 16 | `meshemu_cold` | 9.689 | 0.606 | 0.00% | −22.14% | 0.097 |
+| `ColdStartHeavy` / 16 | `mh_prewarmed` | **2.322** (rep1 **2.57 ms**) | **0.145** | **−76.03%** | **−81.34%** | 0.093 |
+| `ColdStartHeavy` / 16 | `mh_cold` | 12.445 (rep1 56.36 ms) | 0.778 | +28.44% | 0.00% | 0.093 |
+
+> **Salto cualitativo Hito 8A:** por primera vez `mesh-hybrid` supera a `MeshEmu` en **todos los ejes simultáneamente**: GPU y CPU en `Standard` (**12.81 vs 13.95 µs**, **0.85 vs 1.57 µs** CPU), GPU y CPU en `Large` (**58.51 vs 71.62 µs**, **0.79 vs 1.40 µs** CPU), y arranque `ColdStart` (**−69.4 %** en 1 PSO, **−69.8 %** en 4 PSOs y **−76.0 %** en 16 PSOs pesados, con **2.57 ms vs 56.36 ms** en `rep1` frío = **21.9×** frente a `mh_cold`).
+
+---
+
 # Benchmark: `mesh-hybrid` vs `MeshEmu` original — Hito 7 (ABI 11, `pipeline_lib.bin` + `pso_cache.bin` v2, `AS + MS`)
 
 > Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json)
