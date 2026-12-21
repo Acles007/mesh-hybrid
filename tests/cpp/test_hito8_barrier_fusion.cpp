@@ -98,6 +98,33 @@ int test_hito8_barrier_fusion_main() {
               "fb rejects overlapping range");
     }
 
+    // 3b. Hito 8B: 32 disjoint FALLBACK slots with dynamic stride align256(max(usedIdx, usedVtx)).
+    {
+        constexpr uint64_t kGroups = 4ull;
+        constexpr uint64_t kMaxPrims = 126ull;
+        constexpr uint64_t kMaxVerts = 64ull;
+        constexpr uint64_t kVertexBytes = 36ull;  // Tier-1 packed MeshletRender
+        constexpr uint64_t kIdxRegion = 64ull << 20;  // realistic FALLBACK idx_region
+        const uint64_t usedIdx = ((kGroups * kMaxPrims * 12ull) + 255ull) & ~255ull;
+        const uint64_t usedVtx = kGroups * kMaxVerts * kVertexBytes;
+        const uint64_t dynStride = (((usedIdx > usedVtx) ? usedIdx : usedVtx) + 255ull) & ~255ull;
+        const uint64_t dynTotal = kLayoutTotal + 31ull * dynStride;
+        std::vector<ScratchSlotAlloc> dynAllocs;
+        for (uint32_t i = 0; i < 32u; ++i) {
+            ScratchSlotAlloc a{};
+            Check(TryAllocScratchSlot(dynAllocs.data(), dynAllocs.size(), 32u, dynStride, dynTotal,
+                                      kLayoutTotal, usedIdx, kIdxRegion, usedVtx, false, a),
+                  "fb 32-slot dynamic stride alloc ok");
+            Check(a.baseOffset == static_cast<uint64_t>(i) * dynStride, "fb dynamic baseOffset exact");
+            Check(a.idxHi <= a.vtxLo && a.vtxHi - a.vtxLo == usedVtx, "fb dynamic vtx range exact");
+            dynAllocs.push_back(a);
+        }
+        ScratchSlotAlloc extra{};
+        Check(!TryAllocScratchSlot(dynAllocs.data(), dynAllocs.size(), 32u, dynStride, dynTotal,
+                                   kLayoutTotal, usedIdx, usedIdx, usedVtx, false, extra),
+              "fb dynamic rejects slot 32");
+    }
+
     // 4. PlanCsEmissionOrder: stable grouping vs strict order with game UAV.
     {
         std::vector<std::pair<uint64_t, uintptr_t>> keys = {

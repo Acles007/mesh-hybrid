@@ -138,7 +138,8 @@ int test_hito7_as_main() {
 
     // 4. PsoStage::AsCs (4) y JobStage::AsCs (4) en cache y warmer.
     Check(static_cast<uint32_t>(PsoStage::AsCs) == 4u, "PsoStage::AsCs == 4");
-    Check(IsValidStage(4u) && !IsValidStage(5u), "IsValidStage(4)=true, IsValidStage(5)=false");
+    Check(IsValidStage(4u) && IsValidStage(5u) && !IsValidStage(6u),
+          "IsValidStage(4..5)=true, IsValidStage(6)=false");
     Check(std::string(StageName(JobStage::AsCs)) == "as_cs", "StageName(AsCs) == as_cs");
     Check(std::string(StageVariant(JobStage::AsCs)) == "fallback", "StageVariant(AsCs) == fallback");
     Check(!IsGraphicsStage(JobStage::AsCs), "AsCs no es graphics stage");

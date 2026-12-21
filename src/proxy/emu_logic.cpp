@@ -32,7 +32,8 @@ constexpr uint32_t kVarFlagRejected = 1u << 5;
 constexpr uint32_t kVarFlagNanFreeFast = 1u << 6;
 constexpr uint32_t kVarFlagIndexR16 = 1u << 7;
 constexpr uint32_t kVarFlagCompacted = 1u << 8;
-constexpr uint32_t kVarKnownFlagsMask = 0x1FFu;
+constexpr uint32_t kVarFlagPackedAttr = 1u << 9;
+constexpr uint32_t kVarKnownFlagsMask = 0x3FFu;
 
 }  // namespace
 
@@ -131,6 +132,7 @@ FastReject ValidateFastVariant(const FastCheckInput& in) noexcept {
     if (in.entryMeshGroupId == 0) return FastReject::kResolveNotFastPath;
     if (in.entryFlags & ~registry::kKnownFlagsMask) return FastReject::kFlagsFallbackRequired;
     if (registry::IsFallbackRequired(in.entryFlags)) return FastReject::kFlagsFallbackRequired;
+    if ((in.fastFlags & kVarFlagPackedAttr) != 0u) return FastReject::kFlagsFallbackRequired;
     // Hito 6 (Objetivo 2): defensa en profundidad. La variante NanFreeFast solo
     // es valida para entradas de registro verificadas (trust_asset_finite).
     if ((in.fastNanFreeFast || (in.fastFlags & kVarFlagNanFreeFast) != 0u) && !in.trustAssetFinite)
@@ -252,7 +254,7 @@ FastReject ValidateAutoFastVariant(const FastCheckInput& in) noexcept {
     if (in.fastNanFreeFast || (in.fastFlags & kVarFlagNanFreeFast) != 0u)
         return FastReject::kNanFreeFastNotTrusted;
     if ((in.fastFlags & ~kVarKnownFlagsMask) != 0u) return FastReject::kFlagsFallbackRequired;
-    if ((in.fastFlags & (kVarFlagRejected | kVarFlagAmplification)) != 0u)
+    if ((in.fastFlags & (kVarFlagRejected | kVarFlagAmplification | kVarFlagPackedAttr)) != 0u)
         return FastReject::kFlagsFallbackRequired;
     const bool nanSanitized = in.fastNanSanitized || (in.fastFlags & kVarFlagNanSanitized) != 0u;
     if (!nanSanitized) return FastReject::kAutoFastNanSanitizedMissing;
@@ -343,12 +345,13 @@ FastReject ValidateFallbackVariant(const FallbackCheckInput& in) noexcept {
     if (in.metaConvertAbi != in.convertAbiCurrent) return FastReject::kConvertAbiMismatch;
     if (in.metaLayoutHash != in.computedLayoutHash) return FastReject::kMetaLayoutHashMismatch;
     if (!in.fallbackAvailable) return FastReject::kFastNotAvailable;
-    // B4 + Hito 7 Fase 3: FALLBACK exige AVAILABLE|NAN_SANITIZED y no puede
-    // llevar flags exclusivos de FAST (NAN_FREE_FAST 0x40, INDEX_R16 0x80,
-    // COMPACTED 0x100, INDEX_ONLY 0x2) ni bits desconocidos; NEEDS_LOWER16 (0x8)
-    // y AMPLIFICATION (0x10) si son legitimos.
+    // B4 + Hito 7 Fase 3 + Hito 8B: FALLBACK exige AVAILABLE|NAN_SANITIZED y
+    // no puede llevar flags exclusivos de FAST (NAN_FREE_FAST 0x40, INDEX_R16
+    // 0x80, COMPACTED 0x100, INDEX_ONLY 0x2) ni bits desconocidos;
+    // NEEDS_LOWER16 (0x8), AMPLIFICATION (0x10) y PACKED_ATTR (0x200) si son
+    // legitimos.
     if ((in.fallbackFlags & 0x5u) != 0x5u) return FastReject::kFallbackFlagsInvalid;
-    if ((in.fallbackFlags & ~0x1Du) != 0u) return FastReject::kFallbackFlagsInvalid;
+    if ((in.fallbackFlags & ~0x21Du) != 0u) return FastReject::kFallbackFlagsInvalid;
     if (in.actualCsSize == 0 || in.actualVsSize == 0 || in.actualCsSize != in.fallbackCsSize ||
         in.actualVsSize != in.fallbackVsSize)
         return FastReject::kVariantSizeMismatch;
@@ -825,6 +828,40 @@ std::vector<size_t> PlanCsEmissionOrder(const std::vector<std::pair<uint64_t, ui
     std::stable_sort(order.begin(), order.end(),
                      [&keys](size_t a, size_t b) { return keys[a] < keys[b]; });
     return order;
+}
+
+Tier0Mode Tier0ModeFromEnv(const char* value) noexcept {
+    if (!value) return Tier0Mode::kAuto;
+    while (*value && std::isspace(static_cast<unsigned char>(*value))) ++value;
+    if (*value == '\0') return Tier0Mode::kAuto;
+    size_t len = std::strlen(value);
+    while (len > 0 && std::isspace(static_cast<unsigned char>(value[len - 1]))) --len;
+    if (len == 0 || len >= 16) return Tier0Mode::kAuto;
+    char buf[16]{};
+    std::memcpy(buf, value, len);
+    buf[len] = '\0';
+    if (EqualsIgnoreCaseAscii(buf, "auto")) return Tier0Mode::kAuto;
+    if (EqualsIgnoreCaseAscii(buf, "off") || std::strcmp(buf, "0") == 0 ||
+        EqualsIgnoreCaseAscii(buf, "false"))
+        return Tier0Mode::kOff;
+    if (EqualsIgnoreCaseAscii(buf, "force") || EqualsIgnoreCaseAscii(buf, "on") ||
+        std::strcmp(buf, "1") == 0)
+        return Tier0Mode::kForce;
+    return Tier0Mode::kAuto;
+}
+
+bool PackedAttrEnabledFromEnv(const char* value) noexcept {
+    if (!value) return true;
+    while (*value && std::isspace(static_cast<unsigned char>(*value))) ++value;
+    if (*value == '\0') return true;
+    size_t len = std::strlen(value);
+    while (len > 0 && std::isspace(static_cast<unsigned char>(value[len - 1]))) --len;
+    if (len == 0 || len >= 16) return true;
+    char buf[16]{};
+    std::memcpy(buf, value, len);
+    buf[len] = '\0';
+    return !(EqualsIgnoreCaseAscii(buf, "off") || std::strcmp(buf, "0") == 0 ||
+             EqualsIgnoreCaseAscii(buf, "false"));
 }
 
 }  // namespace mh::emu

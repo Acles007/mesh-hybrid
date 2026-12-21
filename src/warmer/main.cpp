@@ -451,7 +451,9 @@ uint32_t BaseFlagsForJob(const mh::registry::RegistryTable& table, const Planned
     const auto res = table.Resolve(job.layoutHash);
     if (res.found && res.entry) return res.entry->classify.flags;
     const mh::dxil::VariantMeta& vm =
-        (job.stage == JobStage::CsFast || job.stage == JobStage::VsFast) ? a.meta.fast : a.meta.fallback;
+        (job.stage == JobStage::CsFast || job.stage == JobStage::VsFast || job.stage == JobStage::VsTier0)
+            ? a.meta.fast
+            : a.meta.fallback;
     return vm.flags;
 }
 
@@ -945,10 +947,10 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
             haveRaw = ReadMetaRaw(d.dirPath, raw);
         } else {
             mh::dxil::MetaFile m{};
-            std::vector<uint8_t> fcs, fvs, bcs, bvs, ascs;
+            std::vector<uint8_t> fcs, fvs, bcs, bvs, ascs, t0vs;
             std::string lerr;
             const bool ok =
-                mh::dxil::LoadBundle(cacheRoot, d.layoutHash, m, &fcs, &fvs, &bcs, &bvs, &lerr, &ascs);
+                mh::dxil::LoadBundle(cacheRoot, d.layoutHash, m, &fcs, &fvs, &bcs, &bvs, &lerr, &ascs, &t0vs);
             if (ok) {
                 valid = true;
                 s.valid = true;
@@ -966,6 +968,7 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
                 s.fallbackCsSize = m.fallback.cs_size;
                 s.fallbackVsSize = m.fallback.vs_size;
                 s.asCsSize = static_cast<uint32_t>(ascs.size());
+                s.tier0VsSize = static_cast<uint32_t>(t0vs.size());
                 BundleArtifacts& a = artifacts[i];
                 a.meta = m;
                 a.dir = d.dirPath;
@@ -974,6 +977,7 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
                 a.fallbackCs = std::move(bcs);
                 a.fallbackVs = std::move(bvs);
                 a.asCs = std::move(ascs);
+                a.tier0Vs = std::move(t0vs);
             } else {
                 invalidReason = "bundle_invalid";
                 haveRaw = ReadMetaRaw(d.dirPath, raw);
@@ -1134,6 +1138,7 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
                 case JobStage::VsFast: bc = &a.fastVs; break;
                 case JobStage::VsFallback: bc = &a.fallbackVs; break;
                 case JobStage::AsCs: bc = &a.asCs; break;
+                case JobStage::VsTier0: bc = &a.tier0Vs; break;
             }
             WriteFailureRecord(failedDir, shaderDirs, psDirs, fr, bc, j.stage, IsGraphicsStage(j.stage));
             ReportFailedEntry fe;

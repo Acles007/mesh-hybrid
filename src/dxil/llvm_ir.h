@@ -66,6 +66,7 @@ struct Meta {
     bool tail_fill = false;
     bool compacted = false;
     bool is_line = false;
+    bool packed_attr = false;
     long long index_size = 4;  // tamano del indice de salida en scratch (ABI 11)
 };
 
@@ -87,6 +88,23 @@ struct VsConvertResult {
     bool nan_sanitized = false;
 };
 
+// Hito 8B (Tier-0): analisis de elegibilidad y conversion MS -> Direct Pull-VS.
+struct PullVsEligibility {
+    bool eligible = false;
+    std::optional<std::string> blocker;
+    long long max_verts = 0;
+    long long max_prims = 0;
+    long long nthreads = 0;
+};
+
+struct PullVsConvertResult {
+    std::string ll;
+    long long max_verts = 0;
+    long long max_prims = 0;
+    long long nthreads = 0;
+    bool nan_sanitized = false;
+};
+
 // Helpers de metadata/LLVM text.
 MsInfo ParseMsInfo(const std::string& ms_ll);
 AsInfo ParseAsInfo(const std::string& as_ll);
@@ -104,18 +122,25 @@ AsConvertResult ConvertAs(const std::string& as_ll, long long max_ms_groups);
 // compactados (sin relleno degenerado) y argumentos DrawIndexed por grupo.
 // Hito 7 Fase 1: index_only=true, compacted=false, index_size=2 genera la
 // variante FAST_R16_DIRECT (indices R16 sin wave ops/atomicos/ExecuteIndirect).
+// Hito 8B (Tier-1): empaquetado FP16 de atributos interpolados en FALLBACK.
+bool IsCompressibleAttr(const SigElem& e);
+std::pair<std::map<long long, long long>, long long> PlanLayoutPacked(
+    const std::vector<SigElem>& outputs, const std::vector<SigElem>* ps_inputs);
 // Hito 7 Fase 3: has_as=true lee worklist/payload del scratch UAV y soporta
 // topologia line (topology_raw==1).
+// Hito 8B (Tier-1): packed_attr=true empaqueta atributos interpolados f32 a f16.
 MsConvertResult ConvertMs(const std::string& ms_ll, const std::vector<SigElem>* ps_inputs,
                           bool index_only, long long max_prims_override = 0,
                           bool sanitize_nan = true, bool compacted = false,
                           int index_size = 4, bool has_as = false,
-                          uint32_t as_payload_bytes = 0);
+                          uint32_t as_payload_bytes = 0, bool packed_attr = false);
 // Hito 7 Fase 1: selecciona FAST_R16_DIRECT (true) vs FAST_R16_COMPACTED
 // (false), respetando MESH_HYBRID_FAST_R16_MODE=direct|compacted|auto.
 bool ShouldPreferDirectR16(const std::string& ms_ll);
 std::string GenVs(const Meta& meta, const std::vector<SigElem>& ms_outputs,
                   const std::vector<SigElem>* ps_inputs);
+PullVsEligibility AnalyzePullVsEligibility(const std::string& ms_ll_raw);
+PullVsConvertResult ConvertMsToPullVs(const std::string& ms_ll_raw, bool sanitize_nan = true);
 std::vector<std::string> CheckLinkage(const std::string& vs_ll, const std::string& ps_ll);
 bool CountsCanExceedPrims(const std::string& ms_ll, long long bound_prims, long long declared_max_prims);
 

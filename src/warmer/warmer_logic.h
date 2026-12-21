@@ -151,11 +151,12 @@ struct BundleSummary {
     uint32_t fallbackCsSize = 0;
     uint32_t fallbackVsSize = 0;
     uint32_t asCsSize = 0;
+    uint32_t tier0VsSize = 0;
     std::string dirName;
     std::string invalidReason;  // vacio si valid
 };
 
-enum class JobStage : uint32_t { CsFast = 0, CsFallback = 1, VsFast = 2, VsFallback = 3, AsCs = 4 };
+enum class JobStage : uint32_t { CsFast = 0, CsFallback = 1, VsFast = 2, VsFallback = 3, AsCs = 4, VsTier0 = 5 };
 const char* StageName(JobStage s) noexcept;
 const char* StageVariant(JobStage s) noexcept;
 bool IsGraphicsStage(JobStage s) noexcept;

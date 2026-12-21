@@ -558,6 +558,7 @@ const char* StageName(JobStage s) noexcept {
         case JobStage::VsFast: return "vs_fast";
         case JobStage::VsFallback: return "vs_fallback";
         case JobStage::AsCs: return "as_cs";
+        case JobStage::VsTier0: return "vs_tier0";
     }
     return "unknown";
 }
@@ -569,12 +570,13 @@ const char* StageVariant(JobStage s) noexcept {
         case JobStage::CsFallback:
         case JobStage::VsFallback:
         case JobStage::AsCs: return "fallback";
+        case JobStage::VsTier0: return "tier0";
     }
     return "unknown";
 }
 
 bool IsGraphicsStage(JobStage s) noexcept {
-    return s == JobStage::VsFast || s == JobStage::VsFallback;
+    return s == JobStage::VsFast || s == JobStage::VsFallback || s == JobStage::VsTier0;
 }
 
 std::vector<PlannedJob> PlanBundleJobs(const BundleSummary& b, size_t bundleIndex) {
@@ -606,6 +608,9 @@ std::vector<PlannedJob> PlanBundleJobs(const BundleSummary& b, size_t bundleInde
     }
     if (b.fallbackAvailable) {
         if (b.fallbackVsSize > 0) add(JobStage::VsFallback);
+    }
+    if (b.tier0VsSize > 0) {
+        add(JobStage::VsTier0);
     }
     return out;
 }

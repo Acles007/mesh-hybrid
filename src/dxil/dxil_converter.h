@@ -5,7 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "mesh_registry.h"
@@ -62,9 +64,12 @@ inline constexpr uint32_t kVariantFlagNanFreeFast  = 1u << 6;
 // Indice de salida R16_UINT (uint16) en scratch; solo FAST, index_size=2.
 inline constexpr uint32_t kVariantFlagIndexR16 = 1u << 7;
 // Primitivas vivas compactadas por grupo + argumentos DrawIndexed por grupo;
-// solo FAST. Bits 0..8 definidos (mask 0x1FF); 9..31 reservados.
+// solo FAST.
 inline constexpr uint32_t kVariantFlagCompacted = 1u << 8;
-inline constexpr uint32_t kKnownVariantFlagsMask = 0x1FFu;
+// Hito 8B (Tier-1): atributos interpolados float32 empaquetados a FP16 en
+// scratch de FALLBACK (paridad con mesh-hybrid-rs v0.9.0).
+inline constexpr uint32_t kVariantFlagPackedAttr = 1u << 9;
+inline constexpr uint32_t kKnownVariantFlagsMask = 0x3FFu;
 
 // HRESULTs compartidos por las rutas de rechazo del contrato §3.6.
 inline constexpr std::int32_t kHrFail = static_cast<std::int32_t>(0x80004005L);        // E_FAIL
@@ -218,6 +223,9 @@ struct ConvertRequest {
     // entorno MESH_HYBRID_STRICT_NAN (definido, no vacio y != "0"; EnvFlag)
     // que fuerza saneamiento siempre.
     bool trust_asset_finite = false;
+    // Hito 8B (Tier-1): empaquetar atributos interpolados float32 a FP16 en
+    // el scratch de FALLBACK (controlado por MESH_HYBRID_PACKED_ATTR=auto|off).
+    bool packed_attr = false;
     uint32_t flags_hint = 0;
     std::wstring cache_root;
     std::wstring failed_dir;
@@ -239,7 +247,23 @@ struct ConvertResult {
     std::vector<uint8_t> fallback_vs;
     // Hito 7 Fase 3: compute shader traducido desde Amplification Shader (si as_bytecode != vacio).
     std::vector<uint8_t> as_cs;
+    // Hito 8B (Tier-0): Direct Pull-VS traducido desde MS (cuando elegible y sin AS).
+    std::vector<uint8_t> tier0_vs;
 };
+
+// Hito 8B (Tier-0): helpers para meta.reserved[0..2] cuando dxil_as_hash == 0.
+inline std::optional<std::pair<uint32_t, uint32_t>> Tier0VsMeta(const MetaFile& meta) noexcept {
+    if (meta.dxil_as_hash != 0ull) return std::nullopt;
+    if (meta.reserved[0] == 0u || meta.reserved[1] == 0u || meta.reserved[2] != 0u) return std::nullopt;
+    return std::make_pair(meta.reserved[0], meta.reserved[1]);
+}
+
+inline void SetTier0VsMeta(MetaFile& meta, uint32_t size, uint32_t crc) noexcept {
+    if (meta.dxil_as_hash != 0ull) return;
+    meta.reserved[0] = size;
+    meta.reserved[1] = crc;
+    meta.reserved[2] = 0u;
+}
 
 ConvertResult ConvertMeshShader(const ConvertRequest& req);
 bool LoadBundle(const std::wstring& cache_root, uint64_t layout_hash,
@@ -248,7 +272,8 @@ bool LoadBundle(const std::wstring& cache_root, uint64_t layout_hash,
                 std::vector<uint8_t>* out_fallback_cs = nullptr,
                 std::vector<uint8_t>* out_fallback_vs = nullptr,
                 std::string* err = nullptr,
-                std::vector<uint8_t>* out_as_cs = nullptr);
+                std::vector<uint8_t>* out_as_cs = nullptr,
+                std::vector<uint8_t>* out_tier0_vs = nullptr);
 std::wstring BundleDir(const std::wstring& cache_root, uint64_t layout_hash);
 std::vector<uint8_t> Lower16Bytecode(const std::vector<uint8_t>& bytecode,
                                      std::int32_t* hr, std::string* err);

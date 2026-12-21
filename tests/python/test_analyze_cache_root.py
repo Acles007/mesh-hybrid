@@ -48,7 +48,8 @@ V_REJECTED = 1 << 5
 V_NAN_FREE_FAST = 1 << 6
 V_INDEX_R16 = 1 << 7
 V_COMPACTED = 1 << 8
-V_RESERVED_BIT9 = 1 << 9
+V_PACKED_ATTR = 1 << 9
+V_RESERVED_BIT10 = 1 << 10
 
 ARTIFACT_ORDER = (
     "fast_cs.dxil",
@@ -833,12 +834,16 @@ class TestNanFreeFastVariant(unittest.TestCase):
                 {"fast_flags": V_INDEX_ONLY | V_NAN_FREE_FAST},
             ),
             (
-                "reserved_bit9_in_fast",
-                {"fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_RESERVED_BIT9},
+                "packed_attr_bit9_in_fast",
+                {"fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_PACKED_ATTR},
             ),
             (
-                "reserved_bit9_in_fallback",
-                {"fallback_flags": V_AVAILABLE | V_RESERVED_BIT9},
+                "reserved_bit10_in_fast",
+                {"fast_flags": V_AVAILABLE | V_INDEX_ONLY | V_RESERVED_BIT10},
+            ),
+            (
+                "reserved_bit10_in_fallback",
+                {"fallback_flags": V_AVAILABLE | V_RESERVED_BIT10},
             ),
         ]
         with tempfile.TemporaryDirectory() as td:

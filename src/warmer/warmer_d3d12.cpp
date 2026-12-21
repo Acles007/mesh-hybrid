@@ -163,7 +163,7 @@ std::string HrHex(HRESULT hr) {
     return "0x" + FormatHex32(static_cast<uint32_t>(hr));
 }
 
-// Mapeo JobStage -> stage del contrato pso_cache.bin (0..4).
+// Mapeo JobStage -> stage del contrato pso_cache.bin (0..5).
 uint32_t PsoStageForJob(JobStage s) noexcept {
     switch (s) {
         case JobStage::CsFast: return static_cast<uint32_t>(mh::pso_cache::PsoStage::CsFast);
@@ -171,6 +171,7 @@ uint32_t PsoStageForJob(JobStage s) noexcept {
         case JobStage::VsFast: return static_cast<uint32_t>(mh::pso_cache::PsoStage::GfxFast);
         case JobStage::VsFallback: return static_cast<uint32_t>(mh::pso_cache::PsoStage::GfxFallback);
         case JobStage::AsCs: return static_cast<uint32_t>(mh::pso_cache::PsoStage::AsCs);
+        case JobStage::VsTier0: return static_cast<uint32_t>(mh::pso_cache::PsoStage::GfxTier0);
     }
     return static_cast<uint32_t>(mh::pso_cache::PsoStage::CsFast);
 }
@@ -216,7 +217,7 @@ void AppendEmuParams(std::vector<D3D12_ROOT_PARAMETER1>& params) {
     params.push_back(MakeUav(0, kEmuSpace, D3D12_SHADER_VISIBILITY_ALL));
     params.push_back(MakeSrv(0, kEmuSpace, D3D12_SHADER_VISIBILITY_ALL));
     params.push_back(MakeSrv(1, kEmuSpace, D3D12_SHADER_VISIBILITY_ALL));
-    params.push_back(MakeRootConstants(0, kEmuSpace, 3, D3D12_SHADER_VISIBILITY_ALL));
+    params.push_back(MakeRootConstants(0, kEmuSpace, 6, D3D12_SHADER_VISIBILITY_ALL));
 }
 
 std::vector<D3D12_ROOT_PARAMETER1> MakeSampleBaseParams() {
@@ -673,6 +674,16 @@ bool WriteMetaIndexForWarm(const std::wstring& pipelineLibPath, uint64_t adapter
         const bool fbAvail = (a.meta.fallback.flags & mh::dxil::kVariantFlagAvailable) != 0u &&
                              !a.fallbackCs.empty() && !a.fallbackVs.empty();
         if (fbAvail) entry.flags |= mh::meta_index::entry_flags::kFallbackAvailable;
+        if ((a.meta.fallback.flags & mh::dxil::kVariantFlagPackedAttr) != 0u) {
+            entry.flags |= mh::meta_index::entry_flags::kFallbackPackedAttr;
+        }
+        if (mh::dxil::Tier0VsMeta(a.meta) && !a.tier0Vs.empty()) {
+            if (!builder.InternBlob(a.tier0Vs.data(), a.tier0Vs.size(), entry.tier0_vs_blob_idx,
+                                    entry.tier0_vs_crc32, &outErr)) {
+                return false;
+            }
+            entry.flags |= mh::meta_index::entry_flags::kTier0Available;
+        }
         entry.fast_max_prims = a.meta.fast.max_prims;
         entry.fast_max_groups = a.meta.fast.max_groups;
         entry.fast_idx_region = a.meta.fast.idx_region;
@@ -1023,6 +1034,7 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                     case JobStage::VsFast: bytecode = &a.fastVs; break;
                     case JobStage::VsFallback: bytecode = &a.fallbackVs; break;
                     case JobStage::AsCs: bytecode = &a.asCs; break;
+                    case JobStage::VsTier0: bytecode = &a.tier0Vs; break;
                 }
                 if (!bytecode || bytecode->empty()) {
                     o.ok = false;

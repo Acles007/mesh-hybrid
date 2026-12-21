@@ -1036,9 +1036,7 @@ void ClState::emuDirtyReset() noexcept {
     emuBoundOffValid = false;
     emuBoundIbSize = 0;
     emuBoundIbFmt = 0;
-    emuBoundOffX = 0;
-    emuBoundOffY = 0;
-    emuBoundOffZ = 0;
+    std::memset(emuBoundOff, 0, sizeof(emuBoundOff));
     emuBoundComputeRs = nullptr;
     emuBoundGfxRs = nullptr;
     emuBoundArgsVer = 0;

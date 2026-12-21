@@ -643,6 +643,76 @@ std::pair<std::map<long long, long long>, long long> PlanLayout(const std::vecto
     return {layout, stride};
 }
 
+}  // namespace
+
+bool IsCompressibleAttr(const SigElem& e) {
+    return !StartsWith(Upper(e.name), "SV_") && e.comp == 9 && e.interp != 1 && e.rows == 1;
+}
+
+namespace {
+
+std::vector<const SigElem*> PackedLayoutOrder(const std::vector<SigElem>& outputs,
+                                              const std::vector<SigElem>* ps_inputs) {
+    auto kept = KeptOutputs(outputs, ps_inputs);
+    std::map<long long, std::vector<const SigElem*>> by_size;
+    for (const SigElem* e : kept) by_size[RowBytes(*e)].push_back(e);
+    std::vector<const SigElem*> order;
+    std::vector<const SigElem*> empty;
+    auto pick = [&](long long sz) -> std::vector<const SigElem*>& {
+        auto it = by_size.find(sz);
+        if (it == by_size.end()) return empty;
+        return it->second;
+    };
+    for (const SigElem* e : pick(16)) order.push_back(e);
+    std::deque<const SigElem*> b4;
+    for (const SigElem* e : pick(4)) b4.push_back(e);
+    for (const SigElem* e : pick(12)) {
+        order.push_back(e);
+        if (!b4.empty()) {
+            order.push_back(b4.front());
+            b4.pop_front();
+        }
+    }
+    for (const SigElem* e : pick(8)) order.push_back(e);
+    while (!b4.empty()) {
+        order.push_back(b4.front());
+        b4.pop_front();
+    }
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (Upper(order[i]->name) == "SV_POSITION") {
+            const SigElem* posElem = order[i];
+            order.erase(order.begin() + static_cast<std::ptrdiff_t>(i));
+            order.insert(order.begin(), posElem);
+            break;
+        }
+    }
+    return order;
+}
+
+}  // namespace
+
+std::pair<std::map<long long, long long>, long long> PlanLayoutPacked(
+    const std::vector<SigElem>& outputs, const std::vector<SigElem>* ps_inputs) {
+    auto order = PackedLayoutOrder(outputs, ps_inputs);
+    std::map<long long, long long> layout;
+    long long off = 0;
+    for (const SigElem* e : order) {
+        if (IsCompressibleAttr(*e)) {
+            off = (off + 1) & ~1LL;
+            layout[e->id] = off;
+            off += e->cols * 2;
+        } else {
+            off = (off + 3) & ~3LL;
+            layout[e->id] = off;
+            off += e->rows * RowBytes(*e);
+        }
+    }
+    long long stride = std::max((off + 3) & ~3LL, 4LL);
+    return {layout, stride};
+}
+
+namespace {
+
 long long Alignment(long long off, long long stride) {
     long long a = 16;
     while (a > 4 && (off % a != 0 || stride % a != 0)) a /= 2;
@@ -1848,7 +1918,7 @@ bool CountsCanExceedPrims(const std::string& ms_ll_raw, long long bound_prims, l
 
 MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigElem>* ps_inputs, bool index_only,
                           long long max_prims_override, bool sanitize_nan, bool compacted, int index_size,
-                          bool has_as, uint32_t as_payload_bytes) {
+                          bool has_as, uint32_t as_payload_bytes, bool packed_attr) {
     const std::string ms_ll = StripDebugInfo(ms_ll_raw);
     Module m(ms_ll);
     ShaderKind sk = ShaderKindOf(m);
@@ -1871,11 +1941,7 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     if (outputs.empty()) throw IrError("no vertex outputs");
     std::map<long long, long long> layout;
     long long vertex_bytes = 0;
-    if (!index_only) {
-        auto pl = PlanLayout(outputs, ps_inputs);
-        layout = std::move(pl.first);
-        vertex_bytes = pl.second;
-    }
+    bool packed_attr_active = false;
 
     auto propsRef = MdRef(ei.eitems[4]);
     if (!propsRef) throw IrError("no shader flags");
@@ -1914,6 +1980,20 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     const long long verts_per_prim = is_line ? 2LL : 3LL;
     if (is_line && (index_only || compacted))
         throw IrError("line topology only supported in FALLBACK mode");
+    if (!index_only) {
+        if (packed_attr && !is_line) {
+            auto kept = KeptOutputs(outputs, ps_inputs);
+            for (const SigElem* e : kept) {
+                if (IsCompressibleAttr(*e)) {
+                    packed_attr_active = true;
+                    break;
+                }
+            }
+        }
+        auto pl = packed_attr_active ? PlanLayoutPacked(outputs, ps_inputs) : PlanLayout(outputs, ps_inputs);
+        layout = std::move(pl.first);
+        vertex_bytes = pl.second;
+    }
     long long ms_payload_bytes = static_cast<long long>(as_payload_bytes);
     if (has_as && ms_payload_bytes == 0 && ms_state->size() >= 5) {
         ms_payload_bytes = ParseInt((*ms_state)[4]);
@@ -1980,8 +2060,8 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
         // Wave ops (WavePrefixCountBits/WaveActiveCountBits/WaveReadLaneFirst).
         out_flags |= 0x80000LL;
     }
-    if (use_r16) {
-        // UseNativeLowPrecision exigido por rawBufferStore.i16 (compacted o direct R16).
+    if (use_r16 || packed_attr_active) {
+        // UseNativeLowPrecision exigido por rawBufferStore.i16 (compacted, direct R16 o PACKED_ATTR).
         out_flags |= 0x20LL;
     }
     std::vector<std::string> new_props;
@@ -2097,11 +2177,15 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                    "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) #" +
                        std::to_string(nounwind));
     }
-    if (use_r16) {
+    if (use_r16 || packed_attr_active) {
         EnsureDecl(m, "dx.op.rawBufferStore.i16",
                    "declare void @dx.op.rawBufferStore.i16(i32, %dx.types.Handle, i32, i32, i16, i16, i16, "
                    "i16, i8, i32) #" +
                        std::to_string(nounwind));
+    }
+    if (packed_attr_active) {
+        EnsureDecl(m, "dx.op.legacyF32ToF16",
+                   "declare i32 @dx.op.legacyF32ToF16(i32, float) #" + std::to_string(readnone));
     }
     if (compacted || !tail_fill) {
         long long nodup = AttrGroup(m, "noduplicate nounwind");
@@ -2225,12 +2309,59 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
             // cada grupo se sanea conjuntamente sobre sus componentes presentes
             // y, como minimo, cada componente no finito se anula individualmente.
             bool isPos = Upper(elem.name) == "SV_POSITION";
+            const bool compressible = packed_attr_active && IsCompressibleAttr(elem);
             long long rb = RowBytes(elem);
             std::string t1 = tmp();
             out.push_back("  " + t1 + " = mul i32 " + ps.vi + ", " + std::to_string(vertex_bytes));
-            std::vector<std::string> dyn{t1};
             auto layIt = layout.find(ps.sig_id);
             if (layIt == layout.end()) continue;
+            if (compressible) {
+                std::string baseAddr = tmp();
+                out.push_back("  " + baseAddr + " = add i32 %emu.vb, " + t1);
+                const long long baseOff = layIt->second;
+                for (const auto& [c, tv] : ps.comps) {
+                    const std::string& ty = tv.first;
+                    const std::string& val = tv.second;
+                    std::string rawF32;
+                    if (ty == "f32") {
+                        rawF32 = val;
+                    } else if (ty == "f16") {
+                        rawF32 = tmp();
+                        out.push_back("  " + rawF32 + " = fpext half " + val + " to float");
+                    } else if (ty == "i32") {
+                        rawF32 = tmp();
+                        out.push_back("  " + rawF32 + " = bitcast i32 " + val + " to float");
+                    } else if (ty == "i16") {
+                        std::string ext = tmp();
+                        out.push_back("  " + ext + " = sext i16 " + val + " to i32");
+                        rawF32 = tmp();
+                        out.push_back("  " + rawF32 + " = bitcast i32 " + ext + " to float");
+                    } else {
+                        throw IrError("storeVertexOutput." + ty + " unsupported");
+                    }
+                    std::string fval;
+                    if (sanitize_nan) {
+                        fval = EmitSanitizeSingle(out, "t", counter_ref(), rawF32);
+                        nan_sanitized = true;
+                    } else {
+                        fval = rawF32;
+                    }
+                    std::string h = tmp();
+                    out.push_back("  " + h + " = call i32 @dx.op.legacyF32ToF16(i32 130, float " + fval + ")");
+                    std::string h16 = tmp();
+                    out.push_back("  " + h16 + " = trunc i32 " + h + " to i16");
+                    const long long boff = baseOff + 2 * c;
+                    std::string addr = baseAddr;
+                    if (boff != 0) {
+                        addr = tmp();
+                        out.push_back("  " + addr + " = add i32 " + baseAddr + ", " + std::to_string(boff));
+                    }
+                    out.push_back("  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 " +
+                                  addr + ", i32 undef, i16 " + h16 + ", i16 undef, i16 undef, i16 undef, i8 1, i32 2)");
+                }
+                continue;
+            }
+            std::vector<std::string> dyn{t1};
             long long cnst = layIt->second;
             long long row_align = vertex_bytes;
             if (IsIntegerLiteral(ps.row)) {
@@ -2846,6 +2977,7 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     outRes.meta.tail_fill = tail_fill;
     outRes.meta.compacted = compacted;
     outRes.meta.is_line = is_line;
+    outRes.meta.packed_attr = packed_attr_active;
     outRes.meta.index_size = out_index_size;
     outRes.outputs = std::move(outputs);
     outRes.nan_sanitized = nan_sanitized;
@@ -3242,6 +3374,80 @@ VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw, bool sanitize_nan) {
     return outRes;
 }
 
+static std::string GenVsPacked(const Meta& meta,
+                               const std::map<std::pair<std::string, long long>, const SigElem*>& ms_by_sem,
+                               const std::vector<SigElem>& wanted) {
+    const long long stride = meta.vertex_bytes;
+    if (stride <= 0 || stride % 4 != 0)
+        throw IrError("packed vertex_bytes " + std::to_string(stride) + " is not a positive multiple of 4");
+    std::vector<std::string> fields, reads;
+    for (size_t i = 0; i < wanted.size(); ++i) {
+        const SigElem& e = wanted[i];
+        if (e.rows != 1 || e.sem_idx.size() != 1)
+            throw IrError("array signature element " + e.name + " unsupported");
+        const long long si = e.sem_idx[0];
+        const bool sv = StartsWith(Upper(e.name), "SV_");
+        const std::string sem = (!sv || si != 0) ? (e.name + std::to_string(si)) : e.name;
+        const std::string ty = HlslType(e.comp, e.cols);
+        const std::string interp = InterpName(e.interp);
+        std::string field = "    " + interp + " " + ty + " f" + std::to_string(i) + " : " + sem + ";";
+        field = ReplaceAll(field, "     ", "    ");
+        fields.push_back(field);
+        auto srcIt = ms_by_sem.find({Upper(e.name), si});
+        if (srcIt == ms_by_sem.end()) {
+            reads.push_back("    o.f" + std::to_string(i) + " = (" + ty +
+                            ")0;  // not written by the mesh shader");
+            continue;
+        }
+        const SigElem& me = *srcIt->second;
+        auto layIt = meta.layout.find(me.id);
+        if (layIt == meta.layout.end())
+            throw IrError("array signature element " + e.name + " unsupported");
+        const long long off = layIt->second;
+        const std::string base = CompTypeName(e.comp);
+        const bool compressible = IsCompressibleAttr(me);
+        std::vector<std::string> exprs;
+        exprs.reserve(static_cast<size_t>(e.cols));
+        for (long long k = 0; k < e.cols; ++k) {
+            if (compressible) {
+                const long long byte = off + 2 * k;
+                const long long word = byte / 4;
+                const long long shift = ((byte % 4) / 2) * 16;
+                exprs.push_back("f16tof32((Emu[vb + " + std::to_string(word) + "] >> " +
+                                std::to_string(shift) + ") & 0xFFFF)");
+            } else {
+                const long long byte = off + 4 * k;
+                const long long word = byte / 4;
+                const std::string w = "Emu[vb + " + std::to_string(word) + "]";
+                if (base == "float" || base == "min16float")
+                    exprs.push_back("asfloat(" + w + ")");
+                else if (base == "int" || base == "min16int")
+                    exprs.push_back("asint(" + w + ")");
+                else
+                    exprs.push_back(w);
+            }
+        }
+        std::string rhs;
+        if (e.cols == 1)
+            rhs = exprs[0];
+        else
+            rhs = ty + "(" + Join(exprs, ", ") + ")";
+        reads.push_back("    o.f" + std::to_string(i) + " = (" + ty + ")(" + rhs + ");");
+    }
+    std::string out;
+    out += "// Generated by mesh-hybrid converter (ABI v11, Tier-1 packed).\n";
+    out += "StructuredBuffer<uint> Emu : register(t0, space" + std::to_string(EMU_SPACE) + ");\n\n";
+    out += "struct VSOut {\n";
+    out += Join(fields, "\n");
+    out += "\n};\n\n";
+    out += "VSOut main(uint vid : SV_VertexID)\n{\n    VSOut o;\n";
+    out += "    uint vb = " + std::to_string(meta.idx_region / 4) + " + vid * " +
+           std::to_string(stride / 4) + ";\n";
+    out += Join(reads, "\n");
+    out += "\n\n    return o;\n}\n";
+    return out;
+}
+
 std::string GenVs(const Meta& meta, const std::vector<SigElem>& ms_outputs, const std::vector<SigElem>* ps_inputs) {
     std::map<std::pair<std::string, long long>, const SigElem*> ms_by_sem;
     for (const SigElem& e : ms_outputs) {
@@ -3263,6 +3469,9 @@ std::string GenVs(const Meta& meta, const std::vector<SigElem>& ms_outputs, cons
             std::string n = Upper(e.name);
             if (isAlways(n) && !names.count(n)) wanted.push_back(e);
         }
+    }
+    if (meta.packed_attr) {
+        return GenVsPacked(meta, ms_by_sem, wanted);
     }
     long long stride = meta.vertex_bytes;
     long long unit = (stride % 16 == 0) ? 16 : (stride % 8 == 0) ? 8 : 4;
@@ -3373,6 +3582,1686 @@ std::vector<std::string> CheckLinkage(const std::string& vs_ll_raw, const std::s
         }
     }
     return problems;
+}
+
+// ---------------------------------------------------------------------------
+// Hito 8B (Tier-0): MS -> Direct Pull-VS (paridad con pull_vs.rs)
+// ---------------------------------------------------------------------------
+namespace {
+
+struct PvsSlotKey {
+    long long sig_id = 0;
+    long long row = 0;
+    long long col = 0;
+    std::string ty;
+    bool operator<(const PvsSlotKey& o) const {
+        if (sig_id != o.sig_id) return sig_id < o.sig_id;
+        if (row != o.row) return row < o.row;
+        if (col != o.col) return col < o.col;
+        return ty < o.ty;
+    }
+};
+
+struct PvsStoreVo {
+    std::string ty;
+    long long sig_id = 0;
+    std::string row;
+    long long col = 0;
+    std::string vty;
+    std::string val;
+    std::string vi;
+};
+
+struct PvsGroupBounds {
+    std::string lines;
+    long long cbv_id = 0;
+};
+
+PvsGroupBounds AddGroupBounds(Module& m, std::vector<std::string>& res, bool legacy_handles) {
+    EnsureType(m, "%dx.types.Handle", "{ i8* }");
+    EnsureType(m, "%dx.types.CBufRet.i32", "{ i32, i32, i32, i32 }");
+    EnsureType(m, "%dx.types.ResBind", "{ i32, i32, i32, i8 }");
+    EnsureType(m, "%dx.types.ResourceProperties", "{ i32, i32 }");
+    EnsureType(m, "%struct.EmuGroupBounds", "{ <6 x i32> }");
+    auto lst = ListOf(m, res[2]);
+    const long long cbvId = static_cast<long long>(lst.size());
+    long long nid = m.add_md("!{i32 " + std::to_string(cbvId) +
+                             ", %struct.EmuGroupBounds* undef, !\"\", i32 " + std::to_string(EMU_SPACE) +
+                             ", i32 0, i32 1, i32 24, null}");
+    lst.push_back("!" + std::to_string(nid));
+    res[2] = "!" + std::to_string(m.add_md("!{" + Join(lst, ", ") + "}"));
+    long long ro = AttrGroup(m, "nounwind readonly");
+    EnsureDecl(m, "dx.op.cbufferLoadLegacy.i32",
+               "declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) #" +
+                   std::to_string(ro));
+    std::string out;
+    if (legacy_handles) {
+        EnsureDecl(m, "dx.op.createHandle",
+                   "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #" + std::to_string(ro));
+        out += "  %emu.cb = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 " +
+               std::to_string(cbvId) + ", i32 0, i1 false)\n";
+    } else {
+        EnsureDecl(m, "dx.op.createHandleFromBinding",
+                   "declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1) #" +
+                       std::to_string(ro));
+        EnsureDecl(m, "dx.op.annotateHandle",
+                   "declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties) #" +
+                       std::to_string(ro));
+        out += "  %emu.hb = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind "
+               "{ i32 0, i32 0, i32 " + std::to_string(EMU_SPACE) + ", i8 2 }, i32 0, i1 false)\n";
+        out += "  %emu.cb = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.hb, "
+               "%dx.types.ResourceProperties { i32 13, i32 24 })\n";
+    }
+    return {out, cbvId};
+}
+
+std::string PvsLlTyOf(const std::string& ty) {
+    if (ty == "f32") return "float";
+    if (ty == "i32") return "i32";
+    if (ty == "f16") return "half";
+    if (ty == "i16") return "i16";
+    throw IrError("storeVertexOutput." + ty + " unsupported");
+}
+
+std::string PvsZeroLit(const std::string& llty) {
+    return (llty == "float" || llty == "half") ? "0.000000e+00" : "0";
+}
+
+bool PvsIsLocalChar(unsigned char c) {
+    return std::isalnum(c) != 0 || c == '_' || c == '.' || c == '$' || c == '-';
+}
+
+std::string PvsStripComment(const std::string& s) {
+    const size_t semi = s.find(';');
+    return Trim((semi == std::string::npos) ? s : s.substr(0, semi));
+}
+
+bool PvsParseVsTid(const std::string& code, std::string& outLhs, std::string& outOp, int& outComp) {
+    static const std::regex re(
+        R"(^\s*(%[\w.$-]+) = call i32 @dx\.op\.(threadIdInGroup|flattenedThreadIdInGroup|groupId|threadId)\.i32\(i32 (\d+)(?:, i32 (\d+))?\)$)");
+    std::smatch m;
+    if (!std::regex_match(code, m, re)) return false;
+    outLhs = m[1].str();
+    outOp = m[2].str();
+    outComp = m[4].matched ? std::stoi(m[4].str()) : 0;
+    return true;
+}
+
+bool PvsParseSetCounts(const std::string& code, std::string& outV, std::string& outP) {
+    static const std::regex re(R"(^\s*call void @dx\.op\.setMeshOutputCounts\(i32 168, i32 ([^,]+), i32 ([^)]+)\)$)");
+    std::smatch m;
+    if (!std::regex_match(code, m, re)) return false;
+    outV = Trim(m[1].str());
+    outP = Trim(m[2].str());
+    return true;
+}
+
+bool PvsParseEmitIndices(const std::string& code, std::string& outP, std::string& outV0,
+                         std::string& outV1, std::string& outV2) {
+    static const std::regex re(
+        R"(^\s*call void @dx\.op\.emitIndices\(i32 169, i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^)]+)\)$)");
+    std::smatch m;
+    if (!std::regex_match(code, m, re)) return false;
+    outP = Trim(m[1].str());
+    outV0 = Trim(m[2].str());
+    outV1 = Trim(m[3].str());
+    outV2 = Trim(m[4].str());
+    return true;
+}
+
+bool PvsParseStoreVo(const std::string& code, PvsStoreVo& out) {
+    static const std::regex re(
+        R"(^\s*call void @dx\.op\.storeVertexOutput\.(\w+)\(i32 171, i32 (\d+), i32 ([^,]+), i8 (\d+), (\w+) ([^,]+), i32 ([^)]+)\)$)");
+    std::smatch m;
+    if (!std::regex_match(code, m, re)) return false;
+    out.ty = m[1].str();
+    out.sig_id = std::stoll(m[2].str());
+    out.row = Trim(m[3].str());
+    out.col = std::stoll(m[4].str());
+    out.vty = m[5].str();
+    out.val = Trim(m[6].str());
+    out.vi = Trim(m[7].str());
+    return true;
+}
+
+void PvsParseEntryProps(const Module& m, const EntryInfo& ei, long long& outFlags,
+                        std::vector<std::string>& outOther, std::vector<std::string>& outMsState) {
+    auto propsRef = MdRef(ei.eitems[4]);
+    if (!propsRef) throw IrError("no shader flags");
+    auto propsOpt = Module::MdItems(m.md_at(*propsRef));
+    if (!propsOpt) throw IrError("no shader flags");
+    outFlags = 0;
+    outOther.clear();
+    outMsState.clear();
+    for (size_t i = 0; i + 1 < propsOpt->size(); i += 2) {
+        const long long t = ParseInt((*propsOpt)[i]);
+        if (t == 9) {
+            auto r = MdRef((*propsOpt)[i + 1]);
+            if (!r) throw IrError("invalid mesh state reference");
+            auto st = Module::MdItems(m.md_at(*r));
+            if (!st) throw IrError("invalid mesh state tuple");
+            outMsState = *st;
+        } else if (t == 0) {
+            outFlags = ParseInt((*propsOpt)[i + 1]);
+        } else {
+            outOther.push_back((*propsOpt)[i]);
+            outOther.push_back((*propsOpt)[i + 1]);
+        }
+    }
+}
+
+void PvsParseMsState(const Module& m, const std::vector<std::string>& st,
+                     std::vector<long long>& outDims, long long& outMaxVerts,
+                     long long& outMaxPrims, long long& outTopoRaw) {
+    if (st.size() < 4) throw IrError("mesh shader state incomplete");
+    auto dimsRef = MdRef(st[0]);
+    if (!dimsRef) throw IrError("invalid numthreads reference");
+    auto dimsOpt = Module::MdItems(m.md_at(*dimsRef));
+    if (!dimsOpt) throw IrError("invalid numthreads tuple");
+    outDims.clear();
+    for (const auto& x : *dimsOpt) outDims.push_back(ParseInt(x));
+    while (outDims.size() < 3) outDims.push_back(1);
+    outMaxVerts = ParseInt(st[1]);
+    outMaxPrims = ParseInt(st[2]);
+    outTopoRaw = ParseInt(st[3]);
+}
+
+std::string PvsEntryFnName(const std::string& item0) {
+    static const std::regex re_fn(R"(@([\w.$]+))");
+    std::smatch fm;
+    if (!std::regex_search(item0, fm, re_fn)) throw IrError("entry function name invalid");
+    return fm[1].str();
+}
+
+std::pair<size_t, size_t> PvsEntryBodyRange(const Module& m, const std::string& fnName) {
+    const std::string define = "define void @" + fnName + "()";
+    size_t start = m.lines.size();
+    for (size_t i = 0; i < m.lines.size(); ++i) {
+        if (StartsWith(m.lines[i], define)) {
+            start = i;
+            break;
+        }
+    }
+    if (start >= m.lines.size()) throw IrError("entry function definition not found");
+    size_t end = m.lines.size();
+    for (size_t i = start; i < m.lines.size(); ++i) {
+        if (StartsWith(m.lines[i], "}")) {
+            end = i;
+            break;
+        }
+    }
+    if (end >= m.lines.size()) throw IrError("entry function end not found");
+    return {start, end};
+}
+
+PullVsEligibility PvsIneligible(PullVsEligibility e, const std::string& msg) {
+    e.eligible = false;
+    e.blocker = msg;
+    return e;
+}
+
+std::vector<std::string> PvsNormalizeQuotedLabels(std::vector<std::string> bodySrc) {
+    // IDxcCompiler3::Disassemble preserves MSVC-mangled quoted basic-block
+    // labels such as `"\01?GetVertexIndex@@YAIUMeshlet@@I@Z.exit":`. Map them
+    // to deterministic unquoted identifiers (`pvslbl0`, `pvslbl1`, ...) so
+    // cloning, slicing, CFG pruning, and phi rewriting handle them identically.
+    std::map<std::string, std::string> labelMap;
+    auto internLabel = [&](const std::string& inner) -> std::string {
+        auto it = labelMap.find(inner);
+        if (it != labelMap.end()) return it->second;
+        std::string id = "pvslbl" + std::to_string(labelMap.size());
+        labelMap.emplace(inner, id);
+        return id;
+    };
+    // Pass 1: collect quoted label definitions.
+    for (const auto& raw : bodySrc) {
+        if (raw.size() >= 3 && raw[0] == '"') {
+            size_t endQ = 1;
+            while (endQ < raw.size() && raw[endQ] != '"') {
+                if (raw[endQ] == '\\' && endQ + 1 < raw.size()) endQ += 2;
+                else ++endQ;
+            }
+            if (endQ < raw.size() && endQ + 1 < raw.size() && raw[endQ + 1] == ':') {
+                internLabel(raw.substr(1, endQ - 1));
+            }
+        }
+    }
+    if (labelMap.empty()) return bodySrc;
+    // Pass 2: rewrite label definitions and `%"..."` references.
+    for (auto& ln : bodySrc) {
+        if (ln.size() >= 3 && ln[0] == '"') {
+            size_t endQ = 1;
+            while (endQ < ln.size() && ln[endQ] != '"') {
+                if (ln[endQ] == '\\' && endQ + 1 < ln.size()) endQ += 2;
+                else ++endQ;
+            }
+            if (endQ < ln.size() && endQ + 1 < ln.size() && ln[endQ + 1] == ':') {
+                const std::string inner = ln.substr(1, endQ - 1);
+                auto it = labelMap.find(inner);
+                if (it != labelMap.end()) {
+                    ln = it->second + ln.substr(endQ + 1);
+                }
+            }
+        }
+        size_t pos = 0;
+        while ((pos = ln.find("%\"", pos)) != std::string::npos) {
+            size_t endQ = pos + 2;
+            while (endQ < ln.size() && ln[endQ] != '"') {
+                if (ln[endQ] == '\\' && endQ + 1 < ln.size()) endQ += 2;
+                else ++endQ;
+            }
+            if (endQ < ln.size()) {
+                const std::string inner = ln.substr(pos + 2, endQ - (pos + 2));
+                auto it = labelMap.find(inner);
+                if (it != labelMap.end()) {
+                    const std::string repl = "%" + it->second;
+                    ln.replace(pos, endQ + 1 - pos, repl);
+                    pos += repl.size();
+                    continue;
+                }
+            }
+            pos = endQ + 1;
+        }
+    }
+    return bodySrc;
+}
+
+PullVsEligibility AnalyzePullVsEligibilityClean(const std::string& ms_ll) {
+    Module m(ms_ll);
+    ShaderKind sk = ShaderKindOf(m);
+    if (sk.kind != "ms") return PvsIneligible({}, "not a mesh shader (" + sk.kind + ")");
+    if (sk.major < 6 || (sk.major == 6 && sk.minor < 5))
+        return PvsIneligible({}, "mesh shader below SM 6.5");
+    EntryInfo ei = EntryInfoOf(m);
+    long long flags = 0;
+    std::vector<std::string> otherProps, st;
+    PvsParseEntryProps(m, ei, flags, otherProps, st);
+    (void)flags;
+    std::vector<long long> dims;
+    long long maxVerts = 0, maxPrims = 0, topoRaw = 0;
+    PvsParseMsState(m, st, dims, maxVerts, maxPrims, topoRaw);
+    const long long nthreads = dims[0] * dims[1] * dims[2];
+    PullVsEligibility base;
+    base.max_verts = maxVerts;
+    base.max_prims = maxPrims;
+    base.nthreads = nthreads;
+
+    if (dims[1] != 1 || dims[2] != 1) {
+        return PvsIneligible(base, "numthreads [" + std::to_string(dims[0]) + ", " +
+                                       std::to_string(dims[1]) + ", " + std::to_string(dims[2]) + "]");
+    }
+    if (nthreads <= 0) return PvsIneligible(base, "invalid numthreads");
+    if (maxVerts <= 0 || maxPrims <= 0) return PvsIneligible(base, "invalid mesh output limits");
+    if (maxVerts > nthreads || maxPrims > nthreads)
+        return PvsIneligible(base, "max_verts/max_prims exceed numthreads");
+    if (topoRaw != 2) return PvsIneligible(base, "non-triangle output topology");
+    if (ei.sig.size() > 2 && ei.sig[2] != "null") return PvsIneligible(base, "per-primitive outputs");
+    auto outputs = ParseSigElements(m, MdRef(ei.sig[1]));
+    bool hasPos = false;
+    for (const auto& e : outputs) {
+        if (Upper(e.name) == "SV_POSITION") {
+            hasPos = true;
+            break;
+        }
+    }
+    if (!hasPos) return PvsIneligible(base, "SV_Position output missing");
+    if (ms_ll.find("addrspace(3)") != std::string::npos) return PvsIneligible(base, "groupshared memory");
+    if (ms_ll.find("@dx.op.barrier") != std::string::npos ||
+        ms_ll.find("@dx.op.wave") != std::string::npos ||
+        ms_ll.find("@dx.op.quad") != std::string::npos)
+        return PvsIneligible(base, "barrier or wave/quad op");
+    if (ms_ll.find("@dx.op.bufferStore") != std::string::npos ||
+        ms_ll.find("@dx.op.rawBufferStore") != std::string::npos ||
+        ms_ll.find("@dx.op.textureStore") != std::string::npos ||
+        ms_ll.find("@dx.op.atomic") != std::string::npos ||
+        ms_ll.find("@dx.op.bufferUpdateCounter") != std::string::npos)
+        return PvsIneligible(base, "UAV writes");
+    if (ms_ll.find("@dx.op.getMeshPayload") != std::string::npos) return PvsIneligible(base, "payload");
+    if (ms_ll.find("@dx.op.storePrimitiveOutput") != std::string::npos)
+        return PvsIneligible(base, "storePrimitiveOutput");
+
+    const std::string fnName = PvsEntryFnName(ei.eitems[0]);
+    const auto [start, end] = PvsEntryBodyRange(m, fnName);
+    std::vector<std::string> body(m.lines.begin() + static_cast<std::ptrdiff_t>(start + 1),
+                                  m.lines.begin() + static_cast<std::ptrdiff_t>(end));
+    body = PvsNormalizeQuotedLabels(std::move(body));
+
+    size_t retCount = 0;
+    for (const auto& ln : body) {
+        if (StartsWith(PvsStripComment(ln), "ret")) ++retCount;
+    }
+    if (retCount != 1) return PvsIneligible(base, "multiple or missing ret");
+
+    std::set<std::string> tidSsas;
+    size_t setCounts = 0, emitCount = 0, voCount = 0;
+    std::optional<std::string> emitP;
+    std::vector<std::string> voVis;
+    for (const auto& rawLn : body) {
+        const std::string code = PvsStripComment(rawLn);
+        if (code.empty()) continue;
+        std::string lhs, op;
+        int comp = 0;
+        if (PvsParseVsTid(code, lhs, op, comp)) {
+            if ((op == "threadIdInGroup" || op == "flattenedThreadIdInGroup" || op == "threadId") &&
+                comp == 0) {
+                tidSsas.insert(lhs);
+            }
+            continue;
+        }
+        if (code.find("@dx.op.setMeshOutputCounts") != std::string::npos) {
+            std::string v, p;
+            if (!PvsParseSetCounts(code, v, p)) throw IrError("unhandled mesh op form: " + code);
+            ++setCounts;
+        } else if (code.find("@dx.op.emitIndices") != std::string::npos) {
+            std::string p, v0, v1, v2;
+            if (!PvsParseEmitIndices(code, p, v0, v1, v2)) throw IrError("unhandled mesh op form: " + code);
+            ++emitCount;
+            emitP = p;
+        } else if (code.find("@dx.op.storeVertexOutput") != std::string::npos) {
+            PvsStoreVo sv;
+            if (!PvsParseStoreVo(code, sv)) throw IrError("unhandled mesh op form: " + code);
+            if (!IsIntegerLiteral(sv.row)) return PvsIneligible(base, "dynamic vertex output row");
+            if (sv.ty != "f32" && sv.ty != "i32" && sv.ty != "f16" && sv.ty != "i16")
+                return PvsIneligible(base, "unsupported storeVertexOutput type " + sv.ty);
+            ++voCount;
+            voVis.push_back(sv.vi);
+        }
+        if (code.find("@dx.op.threadIdInGroup") != std::string::npos ||
+            code.find("@dx.op.flattenedThreadIdInGroup") != std::string::npos ||
+            code.find("@dx.op.groupId.i32") != std::string::npos ||
+            code.find("@dx.op.threadId.i32") != std::string::npos) {
+            throw IrError("unhandled mesh op form: " + code);
+        }
+    }
+    static const std::regex re_counts(R"(@dx\.op\.setMeshOutputCounts\()");
+    if (setCounts != 1 || !CallPostDominates(body, re_counts))
+        return PvsIneligible(base, "setMeshOutputCounts must appear once and post-dominate entry");
+    if (emitCount != 1 || !emitP) return PvsIneligible(base, "emitIndices must appear once");
+    if (!tidSsas.count(*emitP)) return PvsIneligible(base, "emitIndices not indexed by thread id");
+    if (voCount == 0) return PvsIneligible(base, "no vertex outputs written");
+    for (const auto& vi : voVis) {
+        if (vi != *emitP) return PvsIneligible(base, "vertex outputs not indexed by the thread id");
+    }
+    base.eligible = true;
+    return base;
+}
+
+std::set<std::string> PvsCollectTypeNames(const std::vector<std::string>& lines) {
+    std::set<std::string> set;
+    for (const auto& ln : lines) {
+        if (!StartsWith(ln, "%")) continue;
+        const size_t pos = ln.find(" = type ");
+        if (pos != std::string::npos) {
+            const std::string name = Trim(ln.substr(0, pos));
+            if (!name.empty()) set.insert(name);
+        }
+    }
+    return set;
+}
+
+std::string PvsRenameLocals(const std::string& line, const std::string& prefix,
+                            const std::set<std::string>& typeNames) {
+    std::string out;
+    out.reserve(line.size() + 16);
+    size_t i = 0;
+    while (i < line.size()) {
+        const unsigned char c = static_cast<unsigned char>(line[i]);
+        if (c == '"') {
+            out.push_back('"');
+            ++i;
+            while (i < line.size()) {
+                const char ch = line[i++];
+                out.push_back(ch);
+                if (ch == '"') break;
+                if (ch == '\\' && i < line.size()) out.push_back(line[i++]);
+            }
+            continue;
+        }
+        if (c == '%') {
+            const size_t start = i;
+            if (i + 1 < line.size() && line[i + 1] == '"') {
+                size_t j = i + 2;
+                while (j < line.size() && line[j] != '"') ++j;
+                if (j < line.size()) ++j;
+                out.append(line, start, j - start);
+                i = j;
+                continue;
+            }
+            size_t j = i + 1;
+            while (j < line.size() && PvsIsLocalChar(static_cast<unsigned char>(line[j]))) ++j;
+            if (j == i + 1) {
+                out.push_back('%');
+                ++i;
+                continue;
+            }
+            const std::string tok = line.substr(start, j - start);
+            if (typeNames.count(tok)) {
+                out += tok;
+            } else {
+                out.push_back('%');
+                out += prefix;
+                out.push_back('.');
+                out.append(tok, 1, tok.size() - 1);
+            }
+            i = j;
+            continue;
+        }
+        out.push_back(line[i++]);
+    }
+    return out;
+}
+
+struct PvsPhiEntry {
+    std::string value;
+    std::string block;
+};
+
+struct PvsInstr {
+    std::string raw;
+    std::optional<std::string> def;
+    std::vector<std::string> uses;
+    std::optional<std::string> phiHeader;
+    std::optional<std::vector<PvsPhiEntry>> phiEntries;
+    bool isRoot = false;
+};
+
+struct PvsTerm {
+    enum Kind { kBrUncond, kBrCond, kRaw } kind = kBrUncond;
+    std::string cond;
+    std::string t;
+    std::string f;
+    std::string raw;
+    std::vector<std::string> uses;
+    std::vector<std::string> rawTargets;
+
+    std::vector<std::string> Targets() const {
+        if (kind == kBrUncond) return {t};
+        if (kind == kBrCond) return {t, f};
+        return rawTargets;
+    }
+    std::optional<std::string> FirstTarget() const {
+        if (kind == kBrUncond || kind == kBrCond) return t;
+        return std::nullopt;
+    }
+};
+
+struct PvsBlock {
+    std::string label;
+    std::vector<PvsInstr> instrs;
+    PvsTerm term;
+};
+
+bool PvsIsLocalToken(const std::string& tok, const std::string& marker) {
+    const std::string t = Trim(tok);
+    if (!StartsWith(t, marker) || t.size() <= marker.size()) return false;
+    for (size_t i = marker.size(); i < t.size(); ++i) {
+        if (!PvsIsLocalChar(static_cast<unsigned char>(t[i]))) return false;
+    }
+    return true;
+}
+
+bool PvsPrecededByLabel(const std::string& line, size_t pos) {
+    size_t k = pos;
+    while (k > 0 && (line[k - 1] == ' ' || line[k - 1] == '\t')) --k;
+    return k >= 5 && line.compare(k - 5, 5, "label") == 0;
+}
+
+struct PvsTokenSpan {
+    size_t start = 0;
+    size_t end = 0;
+    std::string tok;
+};
+
+std::vector<PvsTokenSpan> PvsScanLocalTokens(const std::string& line, const std::string& marker,
+                                             bool skipLabelTargets) {
+    std::vector<PvsTokenSpan> out;
+    size_t i = 0;
+    bool inQuote = false;
+    while (i < line.size()) {
+        const unsigned char c = static_cast<unsigned char>(line[i]);
+        if (inQuote) {
+            if (c == '\\' && i + 1 < line.size()) {
+                i += 2;
+                continue;
+            }
+            if (c == '"') inQuote = false;
+            ++i;
+            continue;
+        }
+        if (c == '"') {
+            inQuote = true;
+            ++i;
+            continue;
+        }
+        if (c == '%') {
+            const size_t start = i;
+            if (i + 1 < line.size() && line[i + 1] == '"') {
+                size_t j = i + 2;
+                while (j < line.size() && line[j] != '"') ++j;
+                if (j < line.size()) ++j;
+                i = j;
+                continue;
+            }
+            size_t j = i + 1;
+            while (j < line.size() && PvsIsLocalChar(static_cast<unsigned char>(line[j]))) ++j;
+            if (j == i + 1) {
+                ++i;
+                continue;
+            }
+            std::string tok = line.substr(start, j - start);
+            if (StartsWith(tok, marker) && !(skipLabelTargets && PvsPrecededByLabel(line, start))) {
+                out.push_back({start, j, std::move(tok)});
+            }
+            i = j;
+            continue;
+        }
+        ++i;
+    }
+    return out;
+}
+
+bool PvsLinesUseEmuToken(const std::vector<std::string>& lines, const std::string& token) {
+    for (const auto& ln : lines) {
+        for (const auto& sp : PvsScanLocalTokens(ln, "%emu.", false)) {
+            if (sp.tok == token) return true;
+        }
+    }
+    return false;
+}
+
+std::string PvsReplaceLocals(const std::string& line, const std::map<std::string, std::string>& subst,
+                             const std::string& marker, bool skipLabelTargets) {
+    if (subst.empty()) return line;
+    auto tokens = PvsScanLocalTokens(line, marker, skipLabelTargets);
+    if (tokens.empty()) return line;
+    std::string out;
+    out.reserve(line.size());
+    size_t last = 0;
+    for (const auto& sp : tokens) {
+        out.append(line, last, sp.start - last);
+        auto it = subst.find(sp.tok);
+        out += (it != subst.end()) ? it->second : sp.tok;
+        last = sp.end;
+    }
+    out.append(line, last, line.size() - last);
+    return out;
+}
+
+std::optional<std::pair<std::string, size_t>> PvsParseDef(const std::string& line,
+                                                          const std::string& marker) {
+    if (!StartsWith(line, marker)) return std::nullopt;
+    size_t j = 1;
+    while (j < line.size() && PvsIsLocalChar(static_cast<unsigned char>(line[j]))) ++j;
+    std::string tok = line.substr(0, j);
+    size_t k = j;
+    while (k < line.size() && (line[k] == ' ' || line[k] == '\t')) ++k;
+    if (k >= line.size() || line[k] != '=' || (k + 1 < line.size() && line[k + 1] == '='))
+        return std::nullopt;
+    return std::make_pair(std::move(tok), k);
+}
+
+bool PvsHasUnknownCall(const std::string& line) {
+    const size_t pos = line.find("call ");
+    if (pos == std::string::npos) return false;
+    const size_t at = line.find('@', pos + 5);
+    if (at == std::string::npos) return true;
+    size_t j = at + 1;
+    while (j < line.size() && PvsIsLocalChar(static_cast<unsigned char>(line[j]))) ++j;
+    const std::string name = line.substr(at + 1, j - (at + 1));
+    return !StartsWith(name, "dx.op.");
+}
+
+std::vector<std::string> PvsScanLabelTargets(const std::string& text) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while ((pos = text.find("label %", pos)) != std::string::npos) {
+        const size_t start = pos + 7;
+        size_t j = start;
+        while (j < text.size() && PvsIsLocalChar(static_cast<unsigned char>(text[j]))) ++j;
+        if (j > start) out.push_back(text.substr(start, j - start));
+        pos = j;
+    }
+    return out;
+}
+
+bool PvsIsTerminatorLine(const std::string& t) {
+    return StartsWith(t, "unreachable") || StartsWith(t, "br ") || StartsWith(t, "switch ") ||
+           StartsWith(t, "indirectbr ") || StartsWith(t, "ret ") || t == "ret";
+}
+
+PvsTerm PvsParseTerminator(const std::string& line, const std::string& marker) {
+    const std::string t = Trim(line);
+    if (StartsWith(t, "br ")) {
+        const std::string body = Trim(t.substr(3));
+        if (StartsWith(body, "label ")) {
+            const std::string rest = Trim(body.substr(6));
+            if (rest.empty() || rest[0] != '%') throw IrError("unhandled branch form: " + t);
+            std::string target;
+            for (size_t i = 1; i < rest.size() && !std::isspace(static_cast<unsigned char>(rest[i])); ++i)
+                target.push_back(rest[i]);
+            if (target.empty()) throw IrError("unhandled branch form: " + t);
+            PvsTerm pt;
+            pt.kind = PvsTerm::kBrUncond;
+            pt.t = std::move(target);
+            return pt;
+        }
+        if (StartsWith(body, "i1 ")) {
+            const std::string rest = body.substr(3);
+            std::vector<std::string> parts;
+            size_t start = 0;
+            while (true) {
+                const size_t comma = rest.find(',', start);
+                if (comma == std::string::npos) {
+                    parts.push_back(Trim(rest.substr(start)));
+                    break;
+                }
+                parts.push_back(Trim(rest.substr(start, comma - start)));
+                start = comma + 1;
+            }
+            if (parts.size() == 3 && StartsWith(parts[1], "label ") && StartsWith(parts[2], "label ")) {
+                const std::string l1 = Trim(parts[1].substr(6));
+                const std::string l2 = Trim(parts[2].substr(6));
+                if (l1.empty() || l1[0] != '%' || l2.empty() || l2[0] != '%')
+                    throw IrError("unhandled branch form: " + t);
+                PvsTerm pt;
+                pt.kind = PvsTerm::kBrCond;
+                pt.cond = parts[0];
+                pt.t = l1.substr(1);
+                pt.f = l2.substr(1);
+                return pt;
+            }
+        }
+        throw IrError("unhandled branch form: " + t);
+    }
+    if (StartsWith(t, "switch ") || StartsWith(t, "indirectbr ")) {
+        PvsTerm pt;
+        pt.kind = PvsTerm::kRaw;
+        pt.raw = t;
+        pt.rawTargets = PvsScanLabelTargets(t);
+        for (const auto& sp : PvsScanLocalTokens(t, marker, true)) pt.uses.push_back(sp.tok);
+        return pt;
+    }
+    if (StartsWith(t, "unreachable")) {
+        PvsTerm pt;
+        pt.kind = PvsTerm::kRaw;
+        pt.raw = t;
+        return pt;
+    }
+    if (StartsWith(t, "ret")) throw IrError("unconverted ret in pass body: " + t);
+    throw IrError("unsupported terminator in pass body: " + t);
+}
+
+bool PvsParsePhi(const std::string& line, std::string& outHeader, std::vector<PvsPhiEntry>& outEntries) {
+    const size_t pos = line.find(" = phi ");
+    if (pos == std::string::npos) return false;
+    const size_t bracket = line.find('[');
+    if (bracket == std::string::npos || bracket < pos) return false;
+    outHeader = line.substr(0, bracket);
+    while (!outHeader.empty() && (outHeader.back() == ' ' || outHeader.back() == '\t')) outHeader.pop_back();
+    outEntries.clear();
+    size_t i = bracket;
+    while (i < line.size()) {
+        if (line[i] == '[') {
+            const size_t start = i + 1;
+            size_t depth = 1;
+            size_t j = start;
+            while (j < line.size()) {
+                if (line[j] == '[') ++depth;
+                else if (line[j] == ']') {
+                    --depth;
+                    if (depth == 0) break;
+                }
+                ++j;
+            }
+            if (j >= line.size()) throw IrError("malformed phi: " + line);
+            const std::string inner = line.substr(start, j - start);
+            const size_t comma = inner.rfind(',');
+            if (comma == std::string::npos) throw IrError("malformed phi entry: " + line);
+            std::string val = Trim(inner.substr(0, comma));
+            std::string blkRaw = Trim(inner.substr(comma + 1));
+            if (val.empty() || blkRaw.empty() || blkRaw[0] != '%') throw IrError("malformed phi: " + line);
+            std::string blk = blkRaw.substr(1);
+            if (blk.empty()) throw IrError("malformed phi block: " + line);
+            outEntries.push_back({std::move(val), std::move(blk)});
+            i = j + 1;
+        } else {
+            ++i;
+        }
+    }
+    if (outEntries.empty()) throw IrError("phi without entries: " + line);
+    return true;
+}
+
+std::optional<std::string> PvsPassLabelOf(const std::string& t, const std::string& labelPrefix) {
+    if (t.empty() || t.back() != ':') return std::nullopt;
+    const std::string name = t.substr(0, t.size() - 1);
+    if (StartsWith(name, labelPrefix) && name.size() > labelPrefix.size()) {
+        for (char c : name) {
+            if (std::isspace(static_cast<unsigned char>(c))) return std::nullopt;
+        }
+        return name;
+    }
+    return std::nullopt;
+}
+
+std::vector<PvsBlock> PvsParsePassBody(const std::vector<std::string>& lines, const std::string& prefix,
+                                       const std::string& exitLabel) {
+    const std::string marker = "%" + prefix + ".";
+    const std::string labelPrefix = prefix + ".";
+    std::vector<PvsBlock> blocks;
+    std::optional<std::string> curLabel;
+    std::vector<PvsInstr> curInstrs;
+    std::optional<PvsTerm> curTerm;
+    std::set<std::string> seenLabels;
+
+    for (const auto& raw : lines) {
+        const std::string t = Trim(raw);
+        if (t.empty()) continue;
+        if (auto lbl = PvsPassLabelOf(t, labelPrefix)) {
+            if (curLabel) {
+                if (!curTerm) throw IrError("pass block " + *curLabel + " missing terminator");
+                blocks.push_back({std::move(*curLabel), std::move(curInstrs), std::move(*curTerm)});
+                curInstrs.clear();
+                curTerm.reset();
+            } else if (!curInstrs.empty()) {
+                throw IrError("instruction before first pass label");
+            }
+            if (!seenLabels.insert(*lbl).second) throw IrError("duplicate pass label " + *lbl);
+            curLabel = std::move(*lbl);
+            continue;
+        }
+        if (!curLabel) throw IrError("instruction before first pass label");
+        if (curTerm) throw IrError("instruction after terminator in " + *curLabel);
+        if (PvsIsTerminatorLine(t)) {
+            curTerm = PvsParseTerminator(t, marker);
+            continue;
+        }
+        PvsInstr ins;
+        ins.raw = t;
+        auto defInfo = PvsParseDef(t, marker);
+        if (defInfo) {
+            ins.def = defInfo->first;
+            ins.isRoot = PvsHasUnknownCall(t);
+        } else {
+            ins.isRoot = true;
+        }
+        std::string phiH;
+        std::vector<PvsPhiEntry> phiE;
+        if (PvsParsePhi(t, phiH, phiE)) {
+            ins.phiHeader = std::move(phiH);
+            ins.phiEntries = std::move(phiE);
+        } else if (defInfo) {
+            for (const auto& sp : PvsScanLocalTokens(t.substr(defInfo->second + 1), marker, false))
+                ins.uses.push_back(sp.tok);
+        } else {
+            for (const auto& sp : PvsScanLocalTokens(t, marker, false)) ins.uses.push_back(sp.tok);
+        }
+        curInstrs.push_back(std::move(ins));
+    }
+    if (curLabel) {
+        if (!curTerm) throw IrError("pass block " + *curLabel + " missing terminator");
+        blocks.push_back({std::move(*curLabel), std::move(curInstrs), std::move(*curTerm)});
+    }
+    if (blocks.empty()) throw IrError("empty pass body");
+    for (const auto& b : blocks) {
+        for (const auto& tgt : b.term.Targets()) {
+            if (tgt != exitLabel && !seenLabels.count(tgt))
+                throw IrError("pass branch target without label: " + tgt);
+        }
+    }
+    return blocks;
+}
+
+struct PvsCfgCtx {
+    const std::vector<PvsBlock>& blocks;
+    const std::map<std::string, size_t>& index;
+    const std::string& exitLabel;
+    const std::vector<bool>& keep;
+    const std::vector<bool>& bypass;
+
+    std::string Resolve(const std::string& target) const {
+        std::string cur = target;
+        std::set<size_t> seen;
+        while (true) {
+            if (cur == exitLabel) return cur;
+            auto it = index.find(cur);
+            if (it == index.end()) return exitLabel;
+            const size_t bi = it->second;
+            if (bypass[bi]) {
+                if (!seen.insert(bi).second) return exitLabel;
+                auto next = blocks[bi].term.FirstTarget();
+                if (!next) return exitLabel;
+                cur = *next;
+                continue;
+            }
+            if (keep[bi]) return cur;
+            return exitLabel;
+        }
+    }
+};
+
+std::vector<std::vector<bool>> PvsComputeLive(const PvsCfgCtx& cfg,
+                                              const std::map<std::string, std::pair<size_t, size_t>>& defMap,
+                                              const std::string& marker,
+                                              const std::vector<std::string>& valueRoots) {
+    std::vector<std::vector<bool>> live(cfg.blocks.size());
+    for (size_t bi = 0; bi < cfg.blocks.size(); ++bi) live[bi].assign(cfg.blocks[bi].instrs.size(), false);
+    std::vector<std::pair<size_t, size_t>> instrWork;
+    std::vector<std::string> valueWork;
+
+    for (const auto& r : valueRoots) {
+        const std::string t = Trim(r);
+        if (PvsIsLocalToken(t, marker)) valueWork.push_back(t);
+    }
+    for (size_t bi = 0; bi < cfg.blocks.size(); ++bi) {
+        const auto& b = cfg.blocks[bi];
+        for (size_t ii = 0; ii < b.instrs.size(); ++ii) {
+            if (b.instrs[ii].isRoot) instrWork.push_back({bi, ii});
+        }
+        if (cfg.keep[bi]) {
+            if (b.term.kind == PvsTerm::kBrCond) {
+                if (cfg.Resolve(b.term.t) != cfg.Resolve(b.term.f) && PvsIsLocalToken(b.term.cond, marker)) {
+                    valueWork.push_back(Trim(b.term.cond));
+                }
+            } else if (b.term.kind == PvsTerm::kRaw) {
+                for (const auto& u : b.term.uses) valueWork.push_back(u);
+            }
+        }
+    }
+    while (true) {
+        while (!instrWork.empty()) {
+            const auto [bi, ii] = instrWork.back();
+            instrWork.pop_back();
+            if (live[bi][ii]) continue;
+            live[bi][ii] = true;
+            const auto& ins = cfg.blocks[bi].instrs[ii];
+            if (ins.phiEntries) {
+                for (const auto& e : *ins.phiEntries) {
+                    if (PvsIsLocalToken(e.value, marker)) {
+                        auto it = cfg.index.find(e.block);
+                        if (it != cfg.index.end() && cfg.keep[it->second]) {
+                            valueWork.push_back(Trim(e.value));
+                        }
+                    }
+                }
+            } else {
+                for (const auto& u : ins.uses) valueWork.push_back(u);
+            }
+        }
+        if (valueWork.empty()) break;
+        const std::string val = std::move(valueWork.back());
+        valueWork.pop_back();
+        auto dit = defMap.find(val);
+        if (dit != defMap.end() && !live[dit->second.first][dit->second.second]) {
+            instrWork.push_back(dit->second);
+        }
+    }
+    return live;
+}
+
+std::vector<PvsPhiEntry> PvsFilterPhiEntries(const std::vector<PvsPhiEntry>& entries,
+                                             const std::vector<bool>& keep,
+                                             const std::map<std::string, size_t>& index) {
+    std::vector<PvsPhiEntry> out;
+    for (const auto& e : entries) {
+        auto it = index.find(e.block);
+        if (it != index.end() && keep[it->second]) out.push_back(e);
+    }
+    return out;
+}
+
+bool PvsBlockHasLivePhi(size_t bi, const std::vector<PvsBlock>& blocks,
+                        const std::vector<std::vector<bool>>& live) {
+    for (size_t ii = 0; ii < blocks[bi].instrs.size(); ++ii) {
+        if (blocks[bi].instrs[ii].phiEntries && live[bi][ii]) return true;
+    }
+    return false;
+}
+
+std::string PvsRemapLabelTargets(const std::string& text, const PvsCfgCtx& cfg) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    size_t i = 0;
+    while (i < text.size()) {
+        const bool isLabelKw =
+            text.compare(i, 5, "label") == 0 &&
+            (i == 0 || !PvsIsLocalChar(static_cast<unsigned char>(text[i - 1]))) &&
+            (i + 5 >= text.size() || text[i + 5] == ' ' || text[i + 5] == '\t');
+        if (isLabelKw) {
+            out += "label";
+            i += 5;
+            while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) out.push_back(text[i++]);
+            if (i < text.size() && text[i] == '%') {
+                const size_t start = i + 1;
+                size_t j = start;
+                while (j < text.size() && PvsIsLocalChar(static_cast<unsigned char>(text[j]))) ++j;
+                const std::string lbl = text.substr(start, j - start);
+                out.push_back('%');
+                out += cfg.Resolve(lbl);
+                i = j;
+            }
+            continue;
+        }
+        out.push_back(text[i++]);
+    }
+    return out;
+}
+
+std::string PvsEmitTerminator(const PvsTerm& term, const PvsCfgCtx& cfg, const std::string& marker,
+                              const std::map<std::string, std::string>& subst) {
+    if (term.kind == PvsTerm::kBrUncond) return "br label %" + cfg.Resolve(term.t);
+    if (term.kind == PvsTerm::kBrCond) {
+        const std::string e1 = cfg.Resolve(term.t);
+        const std::string e2 = cfg.Resolve(term.f);
+        if (e1 == e2) return "br label %" + e1;
+        return "br i1 " + PvsReplaceLocals(Trim(term.cond), subst, marker, false) +
+               ", label %" + e1 + ", label %" + e2;
+    }
+    return PvsReplaceLocals(PvsRemapLabelTargets(term.raw, cfg), subst, marker, true);
+}
+
+std::optional<std::string> PvsResolvePhiCandidate(const std::string& key,
+                                                  const std::map<std::string, std::string>& cands) {
+    std::string cur = key;
+    std::set<std::string> seen;
+    while (true) {
+        if (!seen.insert(cur).second) return std::nullopt;
+        auto it = cands.find(cur);
+        if (it == cands.end()) return std::nullopt;
+        const std::string trimmed = Trim(it->second);
+        if (cands.count(trimmed)) cur = trimmed;
+        else return trimmed;
+    }
+}
+
+std::pair<std::vector<std::string>, std::vector<std::string>> PvsPrunePassBody(
+    const std::vector<std::string>& lines, const std::string& prefix, bool passA,
+    const std::vector<std::string>& valueRoots) {
+    const std::string exitLabel = passA ? "emu.pass_b" : "emu.done";
+    const std::string marker = "%" + prefix + ".";
+    auto blocks = PvsParsePassBody(lines, prefix, exitLabel);
+    const size_t n = blocks.size();
+    std::map<std::string, size_t> index;
+    for (size_t bi = 0; bi < n; ++bi) {
+        if (!index.emplace(blocks[bi].label, bi).second)
+            throw IrError("duplicate pass label " + blocks[bi].label);
+    }
+    const std::string entryLabel = prefix + ".0";
+    auto eit = index.find(entryLabel);
+    if (eit == index.end()) throw IrError("missing entry label " + entryLabel + " in pass body");
+    const size_t entry = eit->second;
+
+    std::map<std::string, std::pair<size_t, size_t>> defMap;
+    for (size_t bi = 0; bi < n; ++bi) {
+        for (size_t ii = 0; ii < blocks[bi].instrs.size(); ++ii) {
+            if (blocks[bi].instrs[ii].def) {
+                if (!defMap.emplace(*blocks[bi].instrs[ii].def, std::make_pair(bi, ii)).second)
+                    throw IrError("duplicate SSA definition in pass body: " + *blocks[bi].instrs[ii].def);
+            }
+        }
+    }
+
+    std::vector<std::vector<size_t>> succs(n), preds(n);
+    for (size_t bi = 0; bi < n; ++bi) {
+        for (const auto& tgt : blocks[bi].term.Targets()) {
+            auto it = index.find(tgt);
+            if (it != index.end()) {
+                const size_t si = it->second;
+                if (std::find(succs[bi].begin(), succs[bi].end(), si) == succs[bi].end()) {
+                    succs[bi].push_back(si);
+                    preds[si].push_back(bi);
+                }
+            }
+        }
+    }
+
+    std::vector<bool> reachable(n, false);
+    std::vector<size_t> stack{entry};
+    reachable[entry] = true;
+    while (!stack.empty()) {
+        const size_t bi = stack.back();
+        stack.pop_back();
+        for (size_t si : succs[bi]) {
+            if (!reachable[si]) {
+                reachable[si] = true;
+                stack.push_back(si);
+            }
+        }
+    }
+
+    std::vector<bool> bypass(n, false);
+    std::vector<bool> keep(n, false);
+    std::vector<std::vector<bool>> live;
+    bool done = false;
+    for (size_t outer = 0; outer < n + 4; ++outer) {
+        std::vector<bool> keepInner(n, false);
+        keepInner[entry] = true;
+        bool innerOk = false;
+        for (size_t inner = 0; inner < n + 4; ++inner) {
+            PvsCfgCtx cfg{blocks, index, exitLabel, keepInner, bypass};
+            auto newLive = PvsComputeLive(cfg, defMap, marker, valueRoots);
+            std::vector<bool> can(n, false);
+            std::vector<size_t> st;
+            for (size_t bi = 0; bi < n; ++bi) {
+                bool anyLive = false;
+                for (bool x : newLive[bi]) {
+                    if (x) {
+                        anyLive = true;
+                        break;
+                    }
+                }
+                if (anyLive) {
+                    can[bi] = true;
+                    st.push_back(bi);
+                }
+            }
+            while (!st.empty()) {
+                const size_t bi = st.back();
+                st.pop_back();
+                for (size_t p : preds[bi]) {
+                    if (!can[p]) {
+                        can[p] = true;
+                        st.push_back(p);
+                    }
+                }
+            }
+            std::vector<bool> newKeep(n, false);
+            for (size_t bi = 0; bi < n; ++bi) newKeep[bi] = reachable[bi] && can[bi] && !bypass[bi];
+            newKeep[entry] = true;
+            const bool same = (newKeep == keepInner);
+            live = std::move(newLive);
+            keepInner = std::move(newKeep);
+            if (same) {
+                innerOk = true;
+                break;
+            }
+        }
+        if (!innerOk) throw IrError("pull-VS CFG pruning liveness did not converge");
+        keep = std::move(keepInner);
+
+        std::vector<bool> newBypass = bypass;
+        bool changed = false;
+        PvsCfgCtx cfg{blocks, index, exitLabel, keep, bypass};
+        for (size_t bi = 0; bi < n; ++bi) {
+            if (bi == entry || bypass[bi] || !keep[bi]) continue;
+            bool anyLive = false;
+            for (bool x : live[bi]) {
+                if (x) {
+                    anyLive = true;
+                    break;
+                }
+            }
+            if (anyLive) continue;
+            bool canBypass = false;
+            if (blocks[bi].term.kind == PvsTerm::kBrUncond) canBypass = true;
+            else if (blocks[bi].term.kind == PvsTerm::kBrCond)
+                canBypass = (cfg.Resolve(blocks[bi].term.t) == cfg.Resolve(blocks[bi].term.f));
+            if (!canBypass) continue;
+            bool ok = true;
+            for (const auto& tgt : blocks[bi].term.Targets()) {
+                auto it = index.find(tgt);
+                if (it != index.end() && PvsBlockHasLivePhi(it->second, blocks, live)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            auto first = blocks[bi].term.FirstTarget();
+            if (!first) continue;
+            std::string cur = *first;
+            std::set<size_t> seen;
+            bool cycle = false;
+            while (true) {
+                if (cur == exitLabel) break;
+                auto it = index.find(cur);
+                if (it == index.end()) break;
+                const size_t ci = it->second;
+                if (ci == bi) {
+                    cycle = true;
+                    break;
+                }
+                if (!bypass[ci]) break;
+                if (!seen.insert(ci).second) {
+                    cycle = true;
+                    break;
+                }
+                auto nxt = blocks[ci].term.FirstTarget();
+                if (!nxt) {
+                    cycle = true;
+                    break;
+                }
+                cur = *nxt;
+            }
+            if (!cycle) {
+                newBypass[bi] = true;
+                changed = true;
+            }
+        }
+        if (!changed) {
+            done = true;
+            break;
+        }
+        bypass = std::move(newBypass);
+    }
+    if (!done) throw IrError("pull-VS CFG pruning did not converge");
+
+    std::map<std::string, std::string> cands;
+    for (size_t bi = 0; bi < n; ++bi) {
+        if (!keep[bi]) continue;
+        for (size_t ii = 0; ii < blocks[bi].instrs.size(); ++ii) {
+            if (!live[bi][ii]) continue;
+            const auto& ins = blocks[bi].instrs[ii];
+            if (ins.phiEntries) {
+                auto kept = PvsFilterPhiEntries(*ins.phiEntries, keep, index);
+                if (kept.size() <= 1) {
+                    if (!ins.def) throw IrError("phi without definition: " + ins.raw);
+                    cands[*ins.def] = kept.empty() ? "undef" : Trim(kept[0].value);
+                }
+            }
+        }
+    }
+    std::map<std::string, std::string> subst;
+    for (const auto& [k, v] : cands) {
+        (void)v;
+        if (auto resolved = PvsResolvePhiCandidate(k, cands)) {
+            if (*resolved != k) subst[k] = *resolved;
+        }
+    }
+    std::vector<std::string> resolvedRoots;
+    resolvedRoots.reserve(valueRoots.size());
+    for (const auto& r : valueRoots) {
+        const std::string t = Trim(r);
+        auto it = subst.find(t);
+        resolvedRoots.push_back((it != subst.end()) ? it->second : t);
+    }
+
+    std::vector<std::string> out;
+    PvsCfgCtx emitCfg{blocks, index, exitLabel, keep, bypass};
+    for (size_t bi = 0; bi < n; ++bi) {
+        if (!keep[bi]) continue;
+        out.push_back(blocks[bi].label + ":");
+        for (size_t ii = 0; ii < blocks[bi].instrs.size(); ++ii) {
+            if (!live[bi][ii]) continue;
+            const auto& ins = blocks[bi].instrs[ii];
+            if (ins.phiEntries) {
+                if (!ins.def) throw IrError("phi without definition: " + ins.raw);
+                if (subst.count(*ins.def)) continue;
+                auto kept = PvsFilterPhiEntries(*ins.phiEntries, keep, index);
+                if (kept.empty()) throw IrError("phi has no live predecessors: " + ins.raw);
+                std::vector<std::string> parts;
+                for (const auto& e : kept) {
+                    const std::string t = Trim(e.value);
+                    auto sit = subst.find(t);
+                    parts.push_back("[" + ((sit != subst.end()) ? sit->second : t) + ", %" + e.block + "]");
+                }
+                out.push_back("  " + *ins.phiHeader + " " + Join(parts, ", "));
+                continue;
+            }
+            out.push_back("  " + Trim(PvsReplaceLocals(ins.raw, subst, marker, false)));
+        }
+        out.push_back("  " + Trim(PvsEmitTerminator(blocks[bi].term, emitCfg, marker, subst)));
+    }
+    return {std::move(out), std::move(resolvedRoots)};
+}
+
+struct PvsBuiltPass {
+    std::vector<std::string> lines;
+    std::vector<std::string> valueRoots;
+    std::optional<std::pair<std::string, std::string>> vtSite;
+    bool nanSanitized = false;
+};
+
+std::string PvsFreshLocal(const std::string& marker, uint32_t& counter, std::set<std::string>& used) {
+    while (true) {
+        ++counter;
+        std::string cand = marker + "t0s" + std::to_string(counter);
+        if (used.insert(cand).second) return cand;
+    }
+}
+
+PvsBuiltPass PvsBuildPassBody(const std::vector<std::string>& bodySrc, const std::string& prefix,
+                              const std::string& tidReg, bool passA, bool sanitizeNan,
+                              const std::set<std::string>& typeNames,
+                              const std::set<PvsSlotKey>& slots) {
+    const std::string marker = "%" + prefix + ".";
+    std::set<std::string> used;
+    for (const auto& rawLn : bodySrc) {
+        const std::string trimmed = Trim(rawLn);
+        if (trimmed.empty()) continue;
+        if (auto lbl = LabelOf(rawLn)) {
+            std::string name = StartsWith(*lbl, "%") ? lbl->substr(1) : *lbl;
+            if (name != "0") used.insert("%" + prefix + "." + name);
+            continue;
+        }
+        const std::string codeRaw = PvsStripComment(rawLn);
+        if (codeRaw.empty()) continue;
+        const std::string code = PvsRenameLocals(codeRaw, prefix, typeNames);
+        for (const auto& sp : PvsScanLocalTokens(code, marker, false)) used.insert(sp.tok);
+    }
+
+    std::vector<std::string> out;
+    out.push_back(prefix + ".0:");
+    std::string curLabel = prefix + ".0";
+    uint32_t counter = 0;
+    std::vector<std::string> countsRoots;
+    std::optional<std::pair<std::string, std::string>> vtSite;
+
+    for (const auto& rawLn : bodySrc) {
+        const std::string trimmed = Trim(rawLn);
+        if (trimmed.empty()) continue;
+        if (auto lbl = LabelOf(rawLn)) {
+            std::string name = StartsWith(*lbl, "%") ? lbl->substr(1) : *lbl;
+            if (name == "0") continue;
+            curLabel = prefix + "." + name;
+            out.push_back(curLabel + ":");
+            continue;
+        }
+        const std::string codeRaw = PvsStripComment(rawLn);
+        if (codeRaw.empty()) continue;
+        const std::string code = PvsRenameLocals(codeRaw, prefix, typeNames);
+
+        std::string lhs, op;
+        int comp = 0;
+        if (PvsParseVsTid(code, lhs, op, comp)) {
+            std::string src;
+            if (op == "threadIdInGroup" || op == "flattenedThreadIdInGroup" || op == "threadId") {
+                src = (comp == 0) ? tidReg : "0";
+            } else if (op == "groupId") {
+                src = (comp == 0) ? "%emu.gx" : (comp == 1) ? "%emu.gy" : "%emu.gz";
+            } else {
+                throw IrError("unsupported thread/group op " + op);
+            }
+            out.push_back("  " + lhs + " = add i32 " + src + ", 0");
+            continue;
+        }
+        std::string cv, cp;
+        if (PvsParseSetCounts(code, cv, cp)) {
+            if (passA) {
+                countsRoots.push_back(std::move(cv));
+                countsRoots.push_back(std::move(cp));
+            }
+            continue;
+        }
+        std::string ep, v0, v1, v2;
+        if (PvsParseEmitIndices(code, ep, v0, v1, v2)) {
+            if (passA) {
+                const std::string c1 = PvsFreshLocal(marker, counter, used);
+                out.push_back("  " + c1 + " = icmp eq i32 %emu.corner, 1");
+                const std::string vt01 = PvsFreshLocal(marker, counter, used);
+                out.push_back("  " + vt01 + " = select i1 " + c1 + ", i32 " + v1 + ", i32 " + v2);
+                const std::string c0 = PvsFreshLocal(marker, counter, used);
+                out.push_back("  " + c0 + " = icmp eq i32 %emu.corner, 0");
+                const std::string vsel = PvsFreshLocal(marker, counter, used);
+                out.push_back("  " + vsel + " = select i1 " + c0 + ", i32 " + v0 + ", i32 " + vt01);
+                vtSite = std::make_pair(curLabel, vsel);
+            }
+            continue;
+        }
+        PvsStoreVo sv;
+        if (PvsParseStoreVo(code, sv)) {
+            if (passA) continue;
+            if (!IsIntegerLiteral(sv.row)) throw IrError("dynamic vertex output row");
+            const long long row = std::stoll(sv.row);
+            PvsSlotKey key{sv.sig_id, row, sv.col, sv.ty};
+            if (!slots.count(key))
+                throw IrError("missing vertex output slot for storeVertexOutput");
+            const std::string llty = PvsLlTyOf(sv.ty);
+            std::string val = sv.val;
+            if (sanitizeNan && sv.ty == "f32") {
+                const std::string b = PvsFreshLocal(marker, counter, used);
+                out.push_back("  " + b + " = bitcast float " + val + " to i32");
+                const std::string a = PvsFreshLocal(marker, counter, used);
+                out.push_back("  " + a + " = and i32 " + b + ", 2139095040");
+                const std::string c = PvsFreshLocal(marker, counter, used);
+                out.push_back("  " + c + " = icmp eq i32 " + a + ", 2139095040");
+                const std::string s = PvsFreshLocal(marker, counter, used);
+                out.push_back("  " + s + " = select i1 " + c + ", float 0.000000e+00, float " + val);
+                val = s;
+            }
+            out.push_back("  call void @dx.op.storeOutput." + sv.ty + "(i32 5, i32 " +
+                          std::to_string(sv.sig_id) + ", i32 " + std::to_string(row) + ", i8 " +
+                          std::to_string(sv.col) + ", " + llty + " " + val + ")");
+            continue;
+        }
+        if (code.find("@dx.op.getMeshPayload") != std::string::npos ||
+            code.find("@dx.op.storePrimitiveOutput") != std::string::npos ||
+            code.find("@dx.op.setMeshOutputCounts") != std::string::npos ||
+            code.find("@dx.op.emitIndices") != std::string::npos ||
+            code.find("@dx.op.storeVertexOutput") != std::string::npos ||
+            code.find("@dx.op.threadIdInGroup") != std::string::npos ||
+            code.find("@dx.op.flattenedThreadIdInGroup") != std::string::npos ||
+            code.find("@dx.op.groupId") != std::string::npos ||
+            code.find("@dx.op.threadId") != std::string::npos) {
+            throw IrError("unhandled mesh op form: " + code);
+        }
+        if (StartsWith(code, "ret")) {
+            if (code != "ret void") throw IrError("unsupported entry ret: " + code);
+            out.push_back(passA ? "  br label %emu.pass_b" : "  br label %emu.done");
+            continue;
+        }
+        out.push_back("  " + code);
+    }
+
+    std::vector<std::string> pruneRoots = countsRoots;
+    if (vtSite) pruneRoots.push_back(vtSite->second);
+    auto [prunedLines, resolvedRoots] = PvsPrunePassBody(out, prefix, passA, pruneRoots);
+    PvsBuiltPass bp;
+    bp.lines = std::move(prunedLines);
+    for (size_t i = 0; i < countsRoots.size() && i < resolvedRoots.size(); ++i)
+        bp.valueRoots.push_back(resolvedRoots[i]);
+    if (vtSite) {
+        std::string resolvedVt = (resolvedRoots.size() > countsRoots.size())
+                                     ? resolvedRoots[countsRoots.size()]
+                                     : "0";
+        bp.vtSite = std::make_pair(vtSite->first, std::move(resolvedVt));
+    }
+    if (sanitizeNan) {
+        for (const auto& l : bp.lines) {
+            if (l.find(" = and i32 ") != std::string::npos && l.find("2139095040") != std::string::npos) {
+                bp.nanSanitized = true;
+                break;
+            }
+        }
+    }
+    return bp;
+}
+
+}  // namespace
+
+PullVsEligibility AnalyzePullVsEligibility(const std::string& ms_ll_raw) {
+    const std::string ms_ll = LowerNative16(ms_ll_raw);
+    return AnalyzePullVsEligibilityClean(ms_ll);
+}
+
+PullVsConvertResult ConvertMsToPullVs(const std::string& ms_ll_raw, bool sanitize_nan) {
+    const std::string ms_ll = LowerNative16(ms_ll_raw);
+    const PullVsEligibility elig = AnalyzePullVsEligibilityClean(ms_ll);
+    if (!elig.eligible) {
+        throw IrError("pull-VS ineligible: " + elig.blocker.value_or("unknown blocker"));
+    }
+    Module m(ms_ll);
+    const ShaderKind sk = ShaderKindOf(m);
+    const bool legacyHandles = sk.major < 6 || (sk.major == 6 && sk.minor < 6);
+    EntryInfo ei = EntryInfoOf(m);
+    long long flags = 0;
+    std::vector<std::string> otherProps, st;
+    PvsParseEntryProps(m, ei, flags, otherProps, st);
+    auto outputs = ParseSigElements(m, MdRef(ei.sig[1]));
+    std::map<long long, const SigElem*> outById;
+    for (const auto& e : outputs) outById[e.id] = &e;
+
+    const std::string fnName = PvsEntryFnName(ei.eitems[0]);
+    const auto [origStart, origEnd] = PvsEntryBodyRange(m, fnName);
+    std::vector<std::string> bodySrc(m.lines.begin() + static_cast<std::ptrdiff_t>(origStart + 1),
+                                     m.lines.begin() + static_cast<std::ptrdiff_t>(origEnd));
+    bodySrc = PvsNormalizeQuotedLabels(std::move(bodySrc));
+
+    std::set<PvsSlotKey> slots;
+    std::set<std::string> storeTys;
+    for (const auto& rawLn : bodySrc) {
+        const std::string code = PvsStripComment(rawLn);
+        if (code.find("@dx.op.storeVertexOutput") != std::string::npos) {
+            PvsStoreVo sv;
+            if (!PvsParseStoreVo(code, sv)) throw IrError("unhandled mesh op form: " + code);
+            if (!IsIntegerLiteral(sv.row)) throw IrError("dynamic vertex output row");
+            (void)PvsLlTyOf(sv.ty);
+            storeTys.insert(sv.ty);
+            slots.insert({sv.sig_id, std::stoll(sv.row), sv.col, sv.ty});
+        }
+    }
+
+    auto smName = m.named_md("dx.shaderModel");
+    if (!smName) throw IrError("dx.shaderModel metadata not found");
+    auto smId = MdRef(*smName);
+    if (!smId) throw IrError("invalid dx.shaderModel reference");
+    m.set_md(*smId, "!{!\"vs\", i32 " + std::to_string(sk.major) + ", i32 " + std::to_string(sk.minor) + "}");
+
+    const long long maskId = m.add_md("!{i32 3, i32 1}");
+    const long long semidxId = m.add_md("!{i32 0}");
+    const long long vidId = m.add_md("!{i32 0, !\"SV_VertexID\", i8 5, i8 1, !" +
+                                     std::to_string(semidxId) + ", i8 0, i32 1, i8 1, i32 0, i8 0, !" +
+                                     std::to_string(maskId) + "}");
+    const long long iidId = m.add_md("!{i32 1, !\"SV_InstanceID\", i8 5, i8 2, !" +
+                                     std::to_string(semidxId) + ", i8 0, i32 1, i8 1, i32 1, i8 0, !" +
+                                     std::to_string(maskId) + "}");
+    const long long inputsId = m.add_md("!{!" + std::to_string(vidId) + ", !" + std::to_string(iidId) + "}");
+    const long long sigId = m.add_md("!{!" + std::to_string(inputsId) + ", " + ei.sig[1] + ", null}");
+
+    EnsureType(m, "%dx.types.ResRet.i32", "{ i32, i32, i32, i32, i32 }");
+    EnsureType(m, "%dx.types.Handle", "{ i8* }");
+    EnsureType(m, "%dx.types.ResBind", "{ i32, i32, i32, i8 }");
+    EnsureType(m, "%dx.types.ResourceProperties", "{ i32, i32 }");
+    EnsureType(m, "%dx.types.CBufRet.i32", "{ i32, i32, i32, i32 }");
+
+    long long resRef = 0;
+    if (auto r = MdRef(ei.eitems[3])) {
+        resRef = *r;
+    } else {
+        resRef = m.add_md("!{null, null, null, null}");
+        m.lines.push_back("!dx.resources = !{!" + std::to_string(resRef) + "}");
+    }
+    auto res = ListOf(m, "!" + std::to_string(resRef));
+    while (res.size() < 4) res.push_back("null");
+    const PvsGroupBounds gb = AddGroupBounds(m, res, legacyHandles);
+    m.set_md(resRef, "!{" + Join(res, ", ") + "}");
+
+    // Preserve original MS shader flags (do NOT force 0x10).
+    std::vector<std::string> newProps{"i32 0", "i64 " + std::to_string(flags)};
+    for (const auto& p : otherProps) newProps.push_back(p);
+    const long long propsId = m.add_md("!{" + Join(newProps, ", ") + "}");
+    ei.eitems[2] = "!" + std::to_string(sigId);
+    ei.eitems[3] = "!" + std::to_string(resRef);
+    ei.eitems[4] = "!" + std::to_string(propsId);
+    m.set_md(ei.eid, "!{" + Join(ei.eitems, ", ") + "}");
+    {
+        std::vector<std::string> kept;
+        for (const auto& ln : m.lines) {
+            if (!StartsWith(ln, "!dx.viewIdState")) kept.push_back(ln);
+        }
+        m.lines = std::move(kept);
+    }
+
+    const long long nounwind = AttrGroup(m, "nounwind");
+    const long long readnone = AttrGroup(m, "nounwind readnone");
+    EnsureDecl(m, "dx.op.loadInput.i32",
+               "declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #" + std::to_string(readnone));
+    for (const auto& ty : storeTys) {
+        const std::string llty = PvsLlTyOf(ty);
+        EnsureDecl(m, "dx.op.storeOutput." + ty,
+                   "declare void @dx.op.storeOutput." + ty + "(i32, i32, i32, i8, " + llty + ") #" +
+                       std::to_string(nounwind));
+    }
+    {
+        std::vector<std::string> kept;
+        for (const auto& ln : m.lines) {
+            if (StartsWith(ln, "declare ") &&
+                (ln.find("@dx.op.setMeshOutputCounts") != std::string::npos ||
+                 ln.find("@dx.op.emitIndices") != std::string::npos ||
+                 ln.find("@dx.op.storeVertexOutput") != std::string::npos ||
+                 ln.find("@dx.op.storePrimitiveOutput") != std::string::npos ||
+                 ln.find("@dx.op.getMeshPayload") != std::string::npos ||
+                 ln.find("@dx.op.threadIdInGroup.i32") != std::string::npos ||
+                 ln.find("@dx.op.flattenedThreadIdInGroup.i32") != std::string::npos ||
+                 ln.find("@dx.op.groupId.i32") != std::string::npos ||
+                 ln.find("@dx.op.threadId.i32") != std::string::npos)) {
+                continue;
+            }
+            kept.push_back(ln);
+        }
+        m.lines = std::move(kept);
+    }
+
+    const auto typeNames = PvsCollectTypeNames(m.lines);
+    const PvsBuiltPass builtA = PvsBuildPassBody(bodySrc, "a", "%emu.prim", true, false, typeNames, slots);
+
+    std::string vtValue = "0";
+    std::optional<std::string> vtPhiLine;
+    if (builtA.vtSite) {
+        const auto& [emitBlock, emitVal] = *builtA.vtSite;
+        auto blocks = PvsParsePassBody(builtA.lines, "a", "emu.pass_b");
+        std::vector<std::string> exitPreds;
+        bool emitPresent = false;
+        for (const auto& b : blocks) {
+            if (b.label == emitBlock) emitPresent = true;
+            const auto tgts = b.term.Targets();
+            if (std::find(tgts.begin(), tgts.end(), "emu.pass_b") != tgts.end() &&
+                std::find(exitPreds.begin(), exitPreds.end(), b.label) == exitPreds.end()) {
+                exitPreds.push_back(b.label);
+            }
+        }
+        if (emitPresent &&
+            std::find(exitPreds.begin(), exitPreds.end(), emitBlock) != exitPreds.end()) {
+            if (exitPreds.size() == 1) {
+                vtValue = emitVal;
+            } else {
+                std::vector<std::string> ordered{emitBlock};
+                for (const auto& p : exitPreds) {
+                    if (p != emitBlock) ordered.push_back(p);
+                }
+                std::vector<std::string> entries;
+                for (const auto& p : ordered) {
+                    entries.push_back("[" + ((p == emitBlock) ? emitVal : "0") + ", %" + p + "]");
+                }
+                vtPhiLine = "%emu.vtv = phi i32 " + Join(entries, ", ");
+                vtValue = "%emu.vtv";
+            }
+        }
+    }
+
+    const PvsBuiltPass builtB = PvsBuildPassBody(bodySrc, "b", vtValue, false, sanitize_nan, typeNames, slots);
+    if (builtA.valueRoots.size() < 2)
+        throw IrError("missing setMeshOutputCounts vertex/prim counts");
+    const std::string& vExpr = builtA.valueRoots[0];
+    const std::string& pExpr = builtA.valueRoots[1];
+
+    auto bothUse = [&](const std::string& tok) {
+        return PvsLinesUseEmuToken(builtA.lines, tok) || PvsLinesUseEmuToken(builtB.lines, tok);
+    };
+    const bool useGx = bothUse("%emu.gx");
+    const bool useGy = bothUse("%emu.gy");
+    const bool useGz = bothUse("%emu.gz");
+    const bool anyAxis = useGx || useGy || useGz;
+    const bool useInst = anyAxis || bothUse("%emu.inst");
+    const bool useCorner = bothUse("%emu.corner");
+
+    std::vector<std::string> handleLines;
+    {
+        size_t pos = 0;
+        while (pos < gb.lines.size()) {
+            const size_t nl = gb.lines.find('\n', pos);
+            const std::string ln = gb.lines.substr(pos, (nl == std::string::npos) ? std::string::npos : (nl - pos));
+            if (!Trim(ln).empty()) handleLines.push_back(ln);
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+    }
+
+    const auto [start, end] = PvsEntryBodyRange(m, fnName);
+    std::vector<std::string> fnLines;
+    fnLines.push_back(m.lines[start]);
+    fnLines.push_back("  %emu.vid = call i32 @dx.op.loadInput.i32(i32 4, i32 0, i32 0, i8 0, i32 undef)");
+    if (useInst)
+        fnLines.push_back("  %emu.inst = call i32 @dx.op.loadInput.i32(i32 4, i32 1, i32 0, i8 0, i32 undef)");
+    fnLines.push_back("  %emu.prim = udiv i32 %emu.vid, 3");
+    if (useCorner)
+        fnLines.push_back("  %emu.corner = urem i32 %emu.vid, 3");
+    if (anyAxis) {
+        for (const auto& hl : handleLines) fnLines.push_back(hl);
+        fnLines.push_back("  %emu.gb0 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %emu.cb, i32 0)");
+        if (useGx) fnLines.push_back("  %emu.ox = extractvalue %dx.types.CBufRet.i32 %emu.gb0, 0");
+        if (useGy) fnLines.push_back("  %emu.oy = extractvalue %dx.types.CBufRet.i32 %emu.gb0, 1");
+        if (useGz) fnLines.push_back("  %emu.oz = extractvalue %dx.types.CBufRet.i32 %emu.gb0, 2");
+        fnLines.push_back("  %emu.dimx = extractvalue %dx.types.CBufRet.i32 %emu.gb0, 3");
+        if (useGx) {
+            fnLines.push_back("  %emu.lx = urem i32 %emu.inst, %emu.dimx");
+            fnLines.push_back("  %emu.gx = add i32 %emu.lx, %emu.ox");
+        }
+        if (useGy || useGz) {
+            fnLines.push_back("  %emu.gb1 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %emu.cb, i32 1)");
+            fnLines.push_back("  %emu.dimy = extractvalue %dx.types.CBufRet.i32 %emu.gb1, 0");
+            if (useGz) fnLines.push_back("  %emu.dimz = extractvalue %dx.types.CBufRet.i32 %emu.gb1, 1");
+            fnLines.push_back("  %emu.q = udiv i32 %emu.inst, %emu.dimx");
+        }
+        if (useGy) {
+            fnLines.push_back("  %emu.ly = urem i32 %emu.q, %emu.dimy");
+            fnLines.push_back("  %emu.gy = add i32 %emu.ly, %emu.oy");
+        }
+        if (useGz) {
+            fnLines.push_back("  %emu.lz = udiv i32 %emu.q, %emu.dimy");
+            fnLines.push_back("  %emu.gz = add i32 %emu.lz, %emu.oz");
+        }
+    }
+    fnLines.push_back("  br label %a.0");
+    fnLines.insert(fnLines.end(), builtA.lines.begin(), builtA.lines.end());
+
+    fnLines.push_back("emu.pass_b:");
+    if (vtPhiLine) fnLines.push_back("  " + *vtPhiLine);
+    fnLines.push_back("  %emu.validp = icmp ult i32 %emu.prim, " + pExpr);
+    fnLines.push_back("  %emu.validv = icmp ult i32 " + vtValue + ", " + vExpr);
+    bool reuseValidm = false;
+    if (IsIntegerLiteral(vExpr)) {
+        try {
+            reuseValidm = (std::stoll(Trim(vExpr)) == elig.max_verts);
+        } catch (...) {
+        }
+    }
+    if (reuseValidm) {
+        fnLines.push_back("  %emu.valid = and i1 %emu.validp, %emu.validv");
+    } else {
+        fnLines.push_back("  %emu.validm = icmp ult i32 " + vtValue + ", " + std::to_string(elig.max_verts));
+        fnLines.push_back("  %emu.validpv = and i1 %emu.validp, %emu.validv");
+        fnLines.push_back("  %emu.valid = and i1 %emu.validpv, %emu.validm");
+    }
+    fnLines.push_back("  br i1 %emu.valid, label %emu.b_entry, label %emu.invalid");
+    fnLines.push_back("emu.b_entry:");
+    fnLines.push_back("  br label %b.0");
+    fnLines.insert(fnLines.end(), builtB.lines.begin(), builtB.lines.end());
+
+    fnLines.push_back("emu.done:");
+    fnLines.push_back("  ret void");
+
+    fnLines.push_back("emu.invalid:");
+    bool needNan = false;
+    for (const auto& k : slots) {
+        auto it = outById.find(k.sig_id);
+        if (k.ty == "f32" && it != outById.end() && Upper(it->second->name) == "SV_POSITION") {
+            needNan = true;
+            break;
+        }
+    }
+    if (needNan) fnLines.push_back("  %emu.nan = bitcast i32 2143289344 to float");
+    for (const auto& k : slots) {
+        const std::string llty = PvsLlTyOf(k.ty);
+        auto it = outById.find(k.sig_id);
+        const bool isPos = (it != outById.end() && Upper(it->second->name) == "SV_POSITION");
+        const std::string val = (isPos && k.ty == "f32") ? "%emu.nan" : PvsZeroLit(llty);
+        fnLines.push_back("  call void @dx.op.storeOutput." + k.ty + "(i32 5, i32 " +
+                          std::to_string(k.sig_id) + ", i32 " + std::to_string(k.row) + ", i8 " +
+                          std::to_string(k.col) + ", " + llty + " " + val + ")");
+    }
+    fnLines.push_back("  ret void");
+    fnLines.push_back("}");
+
+    std::vector<std::string> newLines;
+    newLines.reserve(m.lines.size() + fnLines.size() + 8);
+    for (size_t idx = 0; idx < m.lines.size(); ++idx) {
+        if (idx == start) {
+            newLines.insert(newLines.end(), fnLines.begin(), fnLines.end());
+        } else if (idx > start && idx <= end) {
+            continue;
+        } else {
+            newLines.push_back(m.lines[idx]);
+        }
+    }
+    m.lines = DropUnusedDecls(newLines);
+
+    PullVsConvertResult out;
+    out.ll = m.text();
+    out.max_verts = elig.max_verts;
+    out.max_prims = elig.max_prims;
+    out.nthreads = elig.nthreads;
+    out.nan_sanitized = builtB.nanSanitized;
+    return out;
 }
 
 }  // namespace mh::dxil::ir

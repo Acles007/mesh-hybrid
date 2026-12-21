@@ -378,9 +378,14 @@ if(MESH_HYBRID_BUILD_TESTS)
             mesh_hybrid_options
             mesh_registry_headers
         )
+        if(TARGET mesh_dxil)
+            target_link_libraries(mesh_registry_tests PRIVATE mesh_dxil)
+            target_compile_definitions(mesh_registry_tests PRIVATE MESH_HYBRID_TEST_WITH_DXIL=1)
+        endif()
         target_include_directories(mesh_registry_tests PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/warmer"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/dxil"
         )
         add_test(NAME mesh_registry_tests COMMAND mesh_registry_tests)
     endif()

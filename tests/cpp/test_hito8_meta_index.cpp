@@ -171,6 +171,62 @@ int test_hito8_meta_index_main() {
     Check(!mi::MetaIndexTable::FromBytes(badHdr.data(), badHdr.size(), kLuid, kDriver, kAbi, badTbl, &err),
           "rejects header flags non-zero");
 
+    // 4b. Hito 8B: Tier-0 / FALLBACK_PACKED_ATTR fields roundtrip and validation.
+    {
+        mi::MetaIndexBuilder tb;
+        const std::vector<uint8_t> t0Blob(96, 0xCCu);
+        uint32_t t0Idx = 0, t0Crc = 0;
+        Check(tb.InternBlob(t0Blob.data(), t0Blob.size(), t0Idx, t0Crc, &err), "InternBlob tier0");
+
+        mi::MetaIndexEntry e{};
+        e.stream_hash64 = 0x123456789ABCDEF0ull;
+        e.ms_fast_hash = 1ull;
+        e.root_sig_hash64 = 2ull;
+        e.ms_len = 64u;
+        e.layout_hash = 3ull;
+        e.bundle_crc32 = 4u;
+        e.output_topology = 3u;
+        e.flags = mi::entry_flags::kTier0Available | mi::entry_flags::kFallbackPackedAttr |
+                  mi::entry_flags::kFallbackAvailable;
+        e.tier0_vs_blob_idx = t0Idx;
+        e.tier0_vs_crc32 = t0Crc;
+        e.fb_max_verts = 64u;
+        e.fb_vertex_bytes = 36u;
+        e.reserved_tail = 0u;
+        Check(tb.PushEntry(e, &err), "PushEntry tier0+packed_attr ok");
+
+        std::vector<uint8_t> tbytes;
+        Check(tb.ToBytes(kLuid, kDriver, kAbi, tbytes, &err), "ToBytes tier0 ok");
+        mi::MetaIndexTable ttbl;
+        Check(mi::MetaIndexTable::FromBytes(tbytes.data(), tbytes.size(), kLuid, kDriver, kAbi, ttbl, &err),
+              "FromBytes tier0 ok");
+        mi::MetaIndexQuery tq{};
+        tq.stream_hash64 = e.stream_hash64;
+        tq.ms_fast_hash = e.ms_fast_hash;
+        tq.root_sig_hash64 = e.root_sig_hash64;
+        tq.ms_len = e.ms_len;
+        const mi::MetaIndexEntry* thit = ttbl.Lookup(tq);
+        Check(thit != nullptr && thit->HasFlag(mi::entry_flags::kTier0Available) &&
+                  thit->HasFlag(mi::entry_flags::kFallbackPackedAttr) &&
+                  thit->fb_max_verts == 64u && thit->fb_vertex_bytes == 36u &&
+                  ttbl.Blob(thit->tier0_vs_blob_idx) != nullptr &&
+                  ttbl.Blob(thit->tier0_vs_blob_idx)->size() == 96u,
+              "tier0 + packed_attr fields preserved");
+
+        // TIER0_AVAILABLE without blob must be rejected.
+        mi::MetaIndexEntry badT0 = e;
+        badT0.tier0_vs_blob_idx = mi::kNoBlob;
+        Check(!tb.PushEntry(badT0, &err), "rejects TIER0_AVAILABLE without blob");
+        // TIER0_AVAILABLE with zero CRC must be rejected.
+        mi::MetaIndexEntry badT0Crc = e;
+        badT0Crc.tier0_vs_crc32 = 0u;
+        Check(!tb.PushEntry(badT0Crc, &err), "rejects TIER0_AVAILABLE with zero crc");
+        // reserved_tail non-zero must be rejected.
+        mi::MetaIndexEntry badTail = e;
+        badTail.reserved_tail = 1u;
+        Check(!tb.PushEntry(badTail, &err), "rejects reserved_tail non-zero");
+    }
+
     // 5. SaveFile / LoadFile atomic roundtrip + DefaultMetaIndexPath.
     Check(mi::DefaultMetaIndexPath(L"C:\\repo\\cache\\pipeline_lib.bin") == L"C:\\repo\\cache\\meta_index.bin",
           "DefaultMetaIndexPath sibling");

@@ -853,7 +853,7 @@ void TestPsoCacheHeader() {
     {
         PsoCacheEntry bad;
         bad.layout_hash = 1;
-        bad.stage = 5;  // Hito 7 Fase 3: stage 4 es PsoStage::AsCs (valido).
+        bad.stage = 6;  // Hito 8B: stages 0..5 son validos (5 = PsoStage::GfxTier0).
         bad.blob = {1};
         std::string err;
         Check(!SavePsoCache(cachePath.wstring(), 1, 2, {bad}, &err) && !err.empty(),

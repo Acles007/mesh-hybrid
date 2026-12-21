@@ -1742,6 +1742,7 @@ mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList* self) {
     o.iasetIndexBuffer = ORIG(t_clIASetIndexBuffer, s, decltype(o.iasetIndexBuffer));
     o.iasetPrimitiveTopology = ORIG(t_clIASetPrimitiveTopology, s, decltype(o.iasetPrimitiveTopology));
     o.dispatch = ORIG(t_clDispatch, s, decltype(o.dispatch));
+    o.drawInstanced = ORIG(t_clDrawInstanced, s, decltype(o.drawInstanced));
     o.drawIndexedInstanced = ORIG(t_clDrawIndexedInstanced, s, decltype(o.drawIndexedInstanced));
     o.executeIndirect = ORIG(t_clExecuteIndirect, s, decltype(o.executeIndirect));
     o.copyBufferRegion = ORIG(t_clCopyBufferRegion, s, decltype(o.copyBufferRegion));

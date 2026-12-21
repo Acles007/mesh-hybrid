@@ -18,6 +18,7 @@ struct BundleArtifacts {
     std::vector<uint8_t> fallbackCs;
     std::vector<uint8_t> fallbackVs;
     std::vector<uint8_t> asCs;
+    std::vector<uint8_t> tier0Vs;
 };
 
 struct CachedPsoBlobResult {

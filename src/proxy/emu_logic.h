@@ -455,4 +455,17 @@ bool TryAllocScratchSlot(const ScratchSlotAlloc* existing, size_t existingCount,
 std::vector<size_t> PlanCsEmissionOrder(const std::vector<std::pair<uint64_t, uintptr_t>>& keys,
                                         bool hasGameUav);
 
+// ---------------------------------------------------------------------------
+// Hito 8B: politicas Tier-0 (MESH_HYBRID_TIER0) y Tier-1 (MESH_HYBRID_PACKED_ATTR).
+// Paridad exacta con refs/mesh-hybrid-rs/crates/mh-emu/src/logic.rs.
+// ---------------------------------------------------------------------------
+enum class Tier0Mode : uint32_t {
+    kAuto = 0,
+    kOff = 1,
+    kForce = 2,
+};
+
+Tier0Mode Tier0ModeFromEnv(const char* value) noexcept;
+bool PackedAttrEnabledFromEnv(const char* value) noexcept;
+
 }  // namespace mh::emu

@@ -1,3 +1,60 @@
+# Benchmark: `mesh-hybrid` vs `MeshEmu` original — Hito 8B (`v0.9.0`, paridad `mesh-hybrid-rs v0.9.0`: Tier-1 FP16 + Tier-0 Pull-VS)
+
+> Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json)
+> (`schema=mesh-hybrid-benchmark-hito8b-v1`, `version=v0.9.0`).
+> Script reproducible: [`scripts/run_benchmark.ps1`](../scripts/run_benchmark.ps1).
+> Pasada fresca final Hito 8B (9 ejecuciones en secuencia, 8 modos):
+> `2026-12-21T18:54:14Z`–`18:57:26Z`. Host: Windows 10, **AMD Radeon (TM) Graphics**
+> (`MeshShaderTier=0`, Agility SDK `D3D12Core.dll` 1.618.3).
+> Binarios: `d3d12.dll` sha256 `cebc5c99ee381d9c77064f3b2cf5f59fbd7ed33d872840ef02485f8591728376`,
+> `mesh_warmer.exe` sha256 `3ee84e76c84d3ac67e1b1d38387ce27363494ae7eec9d3badecbda68056900df`.
+
+## Hito 8B — resultados (`v0.9.0`, 21/12/2026)
+
+### A. `Standard` (9×9), `Large` (27×30), `Indirect` (9×9), `IndirectLarge` (27×30), `MultiDispatch` (9×9, N=32) y `AsMs` (9×9, 49.11% AS cull)
+
+`N=1000` (`AsMs`: `N=500`, `MultiDispatch`: `N=32`), `repeats=5` intercaladas (`AsMs`: `repeats=3`), `skipped_dispatches=0`, `failed_files=0`. Todas las configuraciones **PASS** con hashes exactos (`0xc8ac65937b9d7649` en 9×9; `0x46d12c32f7bd7fad` en 27×30; `0x02441de45ad058c5` en `AsMs`). `mh_fallback` usa **Tier-1 Packed Vertex Scratch FP16** (`MESH_HYBRID_PACKED_ATTR=auto`, `vertex_bytes` `24 -> 20 B`).
+
+| Modo | Config | GPU µs/disp (mediana) | Min | Max | Δ vs `meshemu_vs` | Δ vs `mh_fallback` | CPU µs/disp |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `Standard` | `meshemu_vs` | 13.95 | 13.65 | 14.21 | 0.00% | −19.95% | 1.56 |
+| `Standard` | `meshemu_fallback` | 13.99 | 13.89 | 15.59 | +0.29% | −19.72% | 1.57 |
+| `Standard` | `mh_fallback` (Tier-1 FP16) | 17.42 | 16.59 | 19.49 | +24.93% | 0.00% | 0.89 |
+| `Standard` | `mh_fast` | **12.75** | **12.42** | 14.97 | **−8.58%** | **−26.82%** | **0.85** |
+| `Large` | `meshemu_vs` | 71.43 | 69.52 | 76.04 | 0.00% | −39.98% | 1.41 |
+| `Large` | `meshemu_fallback` | 132.69 | 129.37 | 141.92 | +85.77% | +11.50% | 1.41 |
+| `Large` | `mh_fallback` (Tier-1 FP16) | **119.00** *(−10.3% vs MeshEmu FB)* | 111.66 | 135.25 | +66.61% | 0.00% | 0.80 |
+| `Large` | `mh_fast` | **57.74** | **57.61** | 58.94 | **−19.16%** | **−51.48%** | **0.80** |
+| `Indirect` | `mh_fallback` (Tier-1 FP16) | 16.02 | 15.00 | 16.34 | n/a | 0.00% | 1.90 |
+| `Indirect` | `mh_fast` | **15.67** | **14.54** | 18.32 | n/a | **−2.20%** | 1.89 |
+| `IndirectLarge` | `mh_fallback` (Tier-1 FP16) | **121.78** *(−11.5% vs Hito 8A)* | 117.47 | 134.04 | n/a | 0.00% | 1.88 |
+| `IndirectLarge` | `mh_fast` | **54.92** | **54.38** | 57.57 | n/a | **−54.90%** | 1.88 |
+| `MultiDispatch` | `mh_fast_nofusion` (`fusion=off`) | 13.27 | 13.27 | 43.24 | n/a | n/a | 1.55 |
+| `MultiDispatch` | `mh_fast` (`fusion=auto`) | **11.81** | **11.74** | 11.91 | n/a | **−11.00%** vs `off` | **0.49** (**3.16×**) |
+| `AsMs` | `mh_fallback` (`AS+MS`) | **12.70** | **11.94** | 18.50 | n/a | n/a | 7.43 |
+
+### B. `ColdStart` (`PsoCount=1/4`, `repeats=5`) y `ColdStartHeavy` (`PsoCount=16`, `repeats=3`)
+
+`meta_index.bin` (`MHMI` v1) + `pipeline_lib.bin` (`MHPL` v1, 5 stages por PSO incluyendo `VsTier0`: `80` entradas en `PsoCount=16`) + `EmuStandInPso` ligero + `pso_cache.bin` v2, `0` blobs rechazados.
+
+| Modo / `PsoCount` | Config | `pso_create_ms` mediana | `per_pso` mediana | Δ vs `meshemu_cold` | Δ vs `mh_cold` | `first_dispatch_gpu_ms` |
+|---|---|---:|---:|---:|---:|---:|
+| `ColdStart` / 1 | `meshemu_cold` | 1.011 | 1.011 | 0.00% | −14.35% | 0.096 |
+| `ColdStart` / 1 | `mh_prewarmed` | **0.539** | **0.539** | **−46.63%** | **−54.29%** | 0.092 |
+| `ColdStart` / 1 | `mh_cold` | 1.180 | 1.180 | +16.75% | 0.00% | 0.093 |
+| `ColdStart` / 4 | `meshemu_cold` | 2.662 | 0.665 | 0.00% | −32.80% | 0.021 |
+| `ColdStart` / 4 | `mh_prewarmed` | **1.252** | **0.313** | **−52.98%** | **−68.40%** | 0.093 |
+| `ColdStart` / 4 | `mh_cold` | 3.961 | 0.990 | +48.81% | 0.00% | 0.093 |
+| `ColdStartHeavy` / 16 | `meshemu_cold` | 9.621 *(max 18.12 ms)* | 0.601 | 0.00% | −31.92% | 0.098 |
+| `ColdStartHeavy` / 16 | `mh_prewarmed` | **3.517** *(rep1 **5.83 ms**)* | **0.220** | **−63.44%** | **−75.11%** | 0.092 |
+| `ColdStartHeavy` / 16 | `mh_cold` | 14.133 *(rep1 77.09 ms)* | 0.883 | +46.89% | 0.00% | 0.093 |
+
+> **Impacto Hito 8B frente a `MeshEmu 0.3.1-beta` y Hito 8A:**
+> - **Tier-1 Packed Vertex Scratch FP16** recorta `mh_fallback` en `Large` de `131.16` a **`119.00 µs`** (−9.3 %, superando además a `meshemu_fallback` `132.69 µs` en **−10.3 %**) y en `IndirectLarge` de `137.66` a **`121.78 µs`** (−11.5 %), con `max_delta=0` en píxeles.
+> - **`mh_fast`** mejora frente a `MeshEmu VS` en `Standard` (**−8.58 % GPU**, **1.84× CPU**), `Large` (**−19.16 % GPU**, **1.76× CPU**), `MultiDispatch` (**11.81 µs GPU**, **0.49 µs CPU** = **3.16×** vs `fusion=off`), y en `ColdStart`/`ColdStartHeavy` (**−46.6 % / −53.0 % / −63.4 %** frente a `meshemu_cold`, **13.2×** más rápido en `rep1` frío vs `mh_cold`, aun precalentando la 5ª etapa `VsTier0`).
+
+---
+
 # Benchmark: `mesh-hybrid` vs `MeshEmu` original — Hito 8A (`v0.9.0-alpha.0`, `meta_index.bin` + `EmuStandInPso` + `Barrier Fusion`)
 
 > Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json)

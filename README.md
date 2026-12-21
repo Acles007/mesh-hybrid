@@ -1,11 +1,11 @@
 # mesh-hybrid
 
-Proxy híbrido de DirectX 12 para ejecutar contenido con **Mesh Shaders** (`DispatchMesh`) y **Amplification Shaders** (`AS + MS`, incluyendo topología `LINE`) en GPUs sin soporte hardware de DirectX 12 Ultimate (AMD Vega/GCN, Polaris, RDNA 1, NVIDIA Pascal/GTX 10, etc.). Estado actual: **Hito 8A** (`v0.9.0-alpha.0`, ABI 11, `meta_index.bin` + `EmuStandInPso` + `Barrier Fusion`, `pipeline_lib.bin` + `pso_cache.bin` v2, `FAST_R16_DIRECT`, `AS + MS`), verificado y auditado.
+Proxy híbrido de DirectX 12 para ejecutar contenido con **Mesh Shaders** (`DispatchMesh`) y **Amplification Shaders** (`AS + MS`, incluyendo topología `LINE`) en GPUs sin soporte hardware de DirectX 12 Ultimate (AMD Vega/GCN, Polaris, RDNA 1, NVIDIA Pascal/GTX 10, etc.). Estado actual: **Hito 8 (`v0.9.0`, ABI 11)** — paridad completa con `mesh-hybrid-rs v0.9.0`: `meta_index.bin` (*Zero-Parse O(1)*), `EmuStandInPso`, `Barrier Fusion`, *stride* dinámico `FALLBACK`, **Tier-1 Packed Vertex Scratch FP16**, **Tier-0 Direct Pull-VS** e interoperabilidad cruzada Rust ↔ C++, verificado y publicado.
 
 `mesh-hybrid` unifica en un único `d3d12.dll` tres capas:
 
 1. **Emulación DXIL (base MeshEmu):** intercepta `CheckFeatureSupport` y `CreatePipelineState`/`DispatchMesh`, traduce DXIL a Compute + Vertex Shader con DXC, sanea `NaN`/Inf, aplica `lower16` y emula el draw con barreras UAV correctas. Incluye `ExecuteIndirect(DISPATCH_MESH)` completo (firmas con prefijos `ROOT_CONSTANT`/CBV/SRV/UAV, `pCountBuffer` con pre-pass GPU `cs_6_0`, caché thread-local y degradaciones fail-safe a FALLBACK legacy o skip).
-2. **Precalentamiento offline (base SCSKiller):** `mesh_warmer.exe` precompila en paralelo los PSOs ya traducidos (`CsFast`, `CsFallback`, `GfxFast`, `GfxFallback`, `AsCs`), soporta `--target-exe` / `--exe-name` para calentar la caché nativa del ejecutable objetivo, y persiste `cache/meta_index.bin` (`MHMI` v1 para arranque *Zero-Parse O(1)*) + `cache/pipeline_lib.bin` (`ID3D12PipelineLibrary1` serializada, `MHPL` v1) con fallback automático a `cache/pso_cache.bin` v2.
+2. **Precalentamiento offline (base SCSKiller):** `mesh_warmer.exe` precompila en paralelo los PSOs ya traducidos (`CsFast`, `CsFallback`, `GfxFast`, `GfxFallback`, `AsCs`, `VsTier0`), soporta `--target-exe` / `--exe-name` para calentar la caché nativa del ejecutable objetivo, y persiste `cache/meta_index.bin` (`MHMI` v1 para arranque *Zero-Parse O(1)*) + `cache/pipeline_lib.bin` (`ID3D12PipelineLibrary1` serializada, `MHPL` v1) con fallback automático a `cache/pso_cache.bin` v2.
 3. **Análisis geométrico offline y despacho por `MeshGroupID`:** `tools/analyze_meshes.py` genera `mesh_registry.bin` (formato binario versionado y con CRC) con presupuestos exactos (`max_vertices`, `max_primitives`), *layout hash*, *root signature hash* y clasificación `STATIC_FAST_PATH` / `DYNAMIC_FALLBACK`. En runtime el proxy resuelve el grupo en O(1) por *layout hash* + patrón de búferes/root signature (tablas hash, sin escanear memoria GPU en el hilo de render); la variante FAST escribe índices compactos en vez de vértices completos. Cualquier duda con una entrada de registro (grupo desconocido/deformado, layout no coincidente, CRC inválido) cae al fallback completo; el Zero-Config Fast Path (auto-FAST, `MESH_HYBRID_AUTO_FAST` ON por defecto) solo promociona FAST para PSOs **sin entrada de registro** (`kReasonNotFound`) tras validación estática completa y con bundle saneado (`NAN_SANITIZED`, nunca `NAN_FREE_FAST`). La variante FALLBACK se crea de forma perezosa (lazy) solo si un dispatch la necesita.
 
 ## Estructura del repositorio
@@ -22,7 +22,7 @@ Proxy híbrido de DirectX 12 para ejecutar contenido con **Mesh Shaders** (`Disp
 | `tools/dxil/` | Herramientas de autotest/auditoría del conversor DXIL. |
 | `scripts/` | `build_and_warm.ps1`, `run_benchmark.ps1`, `validate_samples.ps1`, `bench_harness.cpp` y `bench_reference.py`. |
 | `tests/` | Pruebas C++ (`ctest`) y Python (`unittest`). |
-| `docs/` | Arquitectura, contratos de hitos (`HITO5B_CONTRACT.md`, `HITO6_CONTRACT.md`, `HITO6_1_CONTRACT.md`) y benchmarks (`BENCHMARK.md`). |
+| `docs/` | Arquitectura, contratos de hitos (`HITO5B_CONTRACT.md`, `HITO6_CONTRACT.md`, `HITO6_1_CONTRACT.md`, `HITO7_CONTRACT.md`, `HITO8A_CONTRACT.md`, `HITO8B_CONTRACT.md`) y benchmarks (`BENCHMARK.md`). |
 | `refs/` | **No versionado** (solo lectura). Repos de referencia necesarios para el build/validación. |
 
 ## Requisitos
@@ -93,6 +93,8 @@ El proxy se coloca junto al ejecutable del juego (no es necesario renombrar el `
 | `MESH_HYBRID_NO_PSO_CACHE` | OFF | `1` desactiva la carga/consumo de `CachedPSO` en el proxy. |
 | `MESH_HYBRID_PROFILE_PSO` | OFF | `1` habilita el perfilado detallado por etapa de `CreatePipelineState` y `pso_cache_init` (coste cero en OFF). |
 | `MESH_HYBRID_BARRIER_FUSION` | `auto` | `auto` fusiona barreras UAV/transición en ráfagas de dispatches `FAST` usando el anillo scratch multi-slot; `off` desactiva la fusión. |
+| `MESH_HYBRID_PACKED_ATTR` | `auto` | `auto` empaqueta atributos interpolados comprimibles a FP16 en `FALLBACK` (`PACKED_ATTR`, `0x200`) manteniendo `SV_Position` en `float32`; `off` desactiva el empaquetado. |
+| `MESH_HYBRID_TIER0` | `auto` | `auto` prefiere `FAST`; `force` activa `Tier-0 Direct Pull-VS` (opt-in, solo `DispatchMesh` directo sin compute/scratch/barreras); `off` desactiva Tier-0. |
 
 Variables del harness de benchmark (`scripts/bench_harness.cpp`): `HARNESS_DISPATCH_MODE=direct|indirect`, `HARNESS_GRID_X/Y`, `HARNESS_INDEX_SIZE`, `HARNESS_PSO_COUNT=1..32`, `HARNESS_MS_GAME`, `HARNESS_INDIRECT_MAX_COUNT`, `HARNESS_INDIRECT_COUNT_BUFFER`, `HARNESS_INDIRECT_COUNT`, `HARNESS_INDIRECT_ARGS_OFFSET`, `HARNESS_INDIRECT_COUNT_OFFSET`, `HARNESS_INDIRECT_COUNT_HEAP=upload|default`, `HARNESS_INDIRECT_PREFIX_ROOT_CONSTANT`.
 

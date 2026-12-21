@@ -96,9 +96,7 @@ struct ClState {
     bool emuBoundOffValid = false;
     uint32_t emuBoundIbSize = 0;
     uint32_t emuBoundIbFmt = 0;
-    UINT emuBoundOffX = 0;
-    UINT emuBoundOffY = 0;
-    UINT emuBoundOffZ = 0;
+    UINT emuBoundOff[6]{};
     void* emuBoundComputeRs = nullptr;
     void* emuBoundGfxRs = nullptr;
     uint64_t emuBoundArgsVer = 0;

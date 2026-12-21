@@ -378,6 +378,7 @@ bool CacheMetaMatchesRequest(const MetaFile& meta, const ConvertRequest& req, ui
     // saneado (NAN_SANITIZED y nunca NAN_FREE_FAST). Si no cumple, se fuerza
     // la reconversion en lugar de reutilizarlo.
     if (fallbackNanFree || !fallbackNanSanitized) return false;
+    if (!req.packed_attr && (meta.fallback.flags & kVariantFlagPackedAttr) != 0u) return false;
     if (eff_as != 0 && meta.reserved[0] == 0u) return false;
     if (wantsFast) {
         constexpr uint32_t need = kVariantFlagAvailable | kVariantFlagIndexOnly;
@@ -416,7 +417,8 @@ std::array<uint8_t, sizeof(MetaFile)> PackMeta(const MetaFile& meta, bool zeroCr
 uint32_t ComputeBundleCrc(const MetaFile& meta, const std::vector<uint8_t>& fastCs,
                           const std::vector<uint8_t>& fastVs, const std::vector<uint8_t>& fbCs,
                           const std::vector<uint8_t>& fbVs,
-                          const std::vector<uint8_t>* asCs = nullptr) {
+                          const std::vector<uint8_t>* asCs = nullptr,
+                          const std::vector<uint8_t>* tier0Vs = nullptr) {
     auto metaBytes = PackMeta(meta, true);
     uint32_t st = 0xFFFFFFFFu;
     st = CrcUpdate(st, metaBytes.data(), metaBytes.size());
@@ -425,6 +427,7 @@ uint32_t ComputeBundleCrc(const MetaFile& meta, const std::vector<uint8_t>& fast
     if (!fbCs.empty()) st = CrcUpdate(st, fbCs.data(), fbCs.size());
     if (!fbVs.empty()) st = CrcUpdate(st, fbVs.data(), fbVs.size());
     if (asCs && !asCs->empty()) st = CrcUpdate(st, asCs->data(), asCs->size());
+    if (tier0Vs && !tier0Vs->empty()) st = CrcUpdate(st, tier0Vs->data(), tier0Vs->size());
     return st ^ 0xFFFFFFFFu;
 }
 
@@ -443,8 +446,13 @@ bool ValidateVariantBasic(const VariantMeta& v, bool isFast, std::string* err) {
     const bool nanSanitized = (v.flags & kVariantFlagNanSanitized) != 0u;
     const bool indexR16 = (v.flags & kVariantFlagIndexR16) != 0u;
     const bool compactedFlag = (v.flags & kVariantFlagCompacted) != 0u;
+    const bool packedAttrFlag = (v.flags & kVariantFlagPackedAttr) != 0u;
     const bool avail = (v.flags & kVariantFlagAvailable) != 0u;
     const bool indexOnly = (v.flags & kVariantFlagIndexOnly) != 0u;
+    if (packedAttrFlag && isFast) {
+        if (err) *err = "PACKED_ATTR flag invalid on fast variant";
+        return false;
+    }
     if (nanFree) {
         if (!isFast) {
             if (err) *err = "NAN_FREE_FAST flag invalid on fallback variant";
@@ -863,7 +871,8 @@ std::wstring BundleDir(const std::wstring& cache_root, uint64_t layout_hash) {
 bool LoadBundle(const std::wstring& cache_root, uint64_t layout_hash, MetaFile& out_meta,
                 std::vector<uint8_t>* out_fast_cs, std::vector<uint8_t>* out_fast_vs,
                 std::vector<uint8_t>* out_fallback_cs, std::vector<uint8_t>* out_fallback_vs,
-                std::string* err, std::vector<uint8_t>* out_as_cs) {
+                std::string* err, std::vector<uint8_t>* out_as_cs,
+                std::vector<uint8_t>* out_tier0_vs) {
     try {
         if (err) err->clear();
         // Coordina con la publicacion atomica del mismo layout_hash (M3).
@@ -892,17 +901,28 @@ bool LoadBundle(const std::wstring& cache_root, uint64_t layout_hash, MetaFile& 
             if (err) *err = "meta.bin reserved0 non-zero";
             return false;
         }
-        // Hito 7 Fase 3: reserved[0..2] guardan (as_cs_size, as_cs_crc32, as_payload_bytes)
-        // cuando dxil_as_hash != 0; para bundles sin AS deben seguir siendo 0.
-        const uint32_t asCsSize = meta.reserved[0];
-        const uint32_t asCsCrc = meta.reserved[1];
-        const uint32_t asPayloadBytes = meta.reserved[2];
+        // Hito 7 Fase 3 / Hito 8B: reserved[0..2] guardan (as_cs_size, as_cs_crc32,
+        // as_payload_bytes) cuando dxil_as_hash != 0; para bundles sin AS guardan
+        // (tier0_vs_size, tier0_vs_crc32, 0) o todos a 0.
+        uint32_t asCsSize = 0u;
+        uint32_t asCsCrc = 0u;
+        uint32_t tier0VsSize = 0u;
+        uint32_t tier0VsCrc = 0u;
         if (meta.dxil_as_hash == 0ull) {
-            if (asCsSize != 0u || asCsCrc != 0u || asPayloadBytes != 0u) {
-                if (err) *err = "meta.bin reserved fields non-zero";
-                return false;
+            const bool allZero = (meta.reserved[0] == 0u && meta.reserved[1] == 0u && meta.reserved[2] == 0u);
+            if (!allZero) {
+                const auto t0 = Tier0VsMeta(meta);
+                if (!t0) {
+                    if (err) *err = "meta.bin reserved fields invalid";
+                    return false;
+                }
+                tier0VsSize = t0->first;
+                tier0VsCrc = t0->second;
             }
         } else {
+            asCsSize = meta.reserved[0];
+            asCsCrc = meta.reserved[1];
+            const uint32_t asPayloadBytes = meta.reserved[2];
             if (asCsSize == 0u || asCsCrc == 0u || asPayloadBytes == 0u ||
                 asPayloadBytes > kAsMaxPayloadBytes) {
                 if (err) *err = "meta.bin invalid AS metadata in reserved fields";
@@ -913,7 +933,7 @@ bool LoadBundle(const std::wstring& cache_root, uint64_t layout_hash, MetaFile& 
         if (!ValidateVariantBasic(meta.fast, true, err)) return false;
         if (!ValidateVariantBasic(meta.fallback, false, err)) return false;
 
-        std::vector<uint8_t> fastCs, fastVs, fbCs, fbVs, asCs;
+        std::vector<uint8_t> fastCs, fastVs, fbCs, fbVs, asCs, tier0Vs;
         if (!ReadArtifact(dir, L"fast_cs.dxil", meta.fast.cs_size, meta.fast.cs_crc32, &fastCs, err)) return false;
         if (!ReadArtifact(dir, L"fast_vs.dxil", meta.fast.vs_size, meta.fast.vs_crc32, &fastVs, err)) return false;
         if (!ReadArtifact(dir, L"fallback_cs.dxil", meta.fallback.cs_size, meta.fallback.cs_crc32, &fbCs, err))
@@ -922,6 +942,9 @@ bool LoadBundle(const std::wstring& cache_root, uint64_t layout_hash, MetaFile& 
             return false;
         if (asCsSize > 0u) {
             if (!ReadArtifact(dir, L"as_cs.dxil", asCsSize, asCsCrc, &asCs, err)) return false;
+        }
+        if (tier0VsSize > 0u) {
+            if (!ReadArtifact(dir, L"tier0_vs.dxil", tier0VsSize, tier0VsCrc, &tier0Vs, err)) return false;
         }
 
         // bundle.crc32 (hex 8 + '\n').
@@ -951,7 +974,9 @@ bool LoadBundle(const std::wstring& cache_root, uint64_t layout_hash, MetaFile& 
             return false;
         }
         const uint32_t calcCrc =
-            ComputeBundleCrc(meta, fastCs, fastVs, fbCs, fbVs, asCs.empty() ? nullptr : &asCs);
+            ComputeBundleCrc(meta, fastCs, fastVs, fbCs, fbVs,
+                             asCs.empty() ? nullptr : &asCs,
+                             tier0Vs.empty() ? nullptr : &tier0Vs);
         if (calcCrc != meta.bundle_crc32) {
             if (err) *err = "bundle crc mismatch";
             return false;
@@ -963,6 +988,7 @@ bool LoadBundle(const std::wstring& cache_root, uint64_t layout_hash, MetaFile& 
         if (out_fallback_cs) *out_fallback_cs = std::move(fbCs);
         if (out_fallback_vs) *out_fallback_vs = std::move(fbVs);
         if (out_as_cs) *out_as_cs = std::move(asCs);
+        if (out_tier0_vs) *out_tier0_vs = std::move(tier0Vs);
         return true;
     } catch (...) {
         if (err) *err = "exception in LoadBundle";
@@ -1020,9 +1046,9 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
         auto tryLoadCache = [&](uint64_t lh) -> bool {
             if (lh == 0) return false;
             MetaFile cached{};
-            std::vector<uint8_t> fcs, fvs, bcs, bvs, ascs;
+            std::vector<uint8_t> fcs, fvs, bcs, bvs, ascs, t0vs;
             std::string lerr;
-            if (!LoadBundle(req.cache_root, lh, cached, &fcs, &fvs, &bcs, &bvs, &lerr, &ascs)) return false;
+            if (!LoadBundle(req.cache_root, lh, cached, &fcs, &fvs, &bcs, &bvs, &lerr, &ascs, &t0vs)) return false;
             if (!CacheMetaMatchesRequest(cached, req, effMs, effPs, effAs)) return false;
             res.ok = true;
             res.from_cache = true;
@@ -1035,6 +1061,7 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
             res.fallback_cs = std::move(bcs);
             res.fallback_vs = std::move(bvs);
             res.as_cs = std::move(ascs);
+            res.tier0_vs = std::move(t0vs);
             res.artifact_crc32 = cached.bundle_crc32;
             res.flags = (cached.fast.flags | cached.fallback.flags) | req.flags_hint;
             return true;
@@ -1356,7 +1383,8 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
         std::vector<uint8_t> fb_cs, fb_vs;
         try {
             // FALLBACK siempre con saneamiento NaN/Inf (sanitize_nan=true implicito).
-            auto csres = ir::ConvertMs(ms_ll, psiPtr, false, 0, true, false, 4, hasAs, asPayloadBytes);
+            auto csres = ir::ConvertMs(ms_ll, psiPtr, false, 0, true, false, 4, hasAs, asPayloadBytes,
+                                       req.packed_attr);
             std::string cerr;
             int32_t chr = dxc::Assemble(csres.ll, &fb_cs, &cerr);
             if (chr != 0)
@@ -1400,6 +1428,9 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
             // FALLBACK siempre se compila con sanitize_nan=true: se marca
             // NAN_SANITIZED de forma incondicional y nunca NAN_FREE_FAST.
             fbMeta.flags = kVariantFlagAvailable | commonFlags | kVariantFlagNanSanitized;
+            if (csres.meta.packed_attr) {
+                fbMeta.flags |= kVariantFlagPackedAttr;
+            }
             assert((fbMeta.flags & kVariantFlagNanFreeFast) == 0u);
             fbMeta.cs_size = static_cast<uint32_t>(fb_cs.size());
             fbMeta.vs_size = static_cast<uint32_t>(fb_vs.size());
@@ -1407,6 +1438,27 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
             fbMeta.vs_crc32 = Crc32Ieee(fb_vs.data(), fb_vs.size());
         } catch (const std::exception& e) {
             return failWith(kHrFail, std::string("fallback: ") + e.what(), commonFlags | kVariantFlagRejected);
+        }
+
+        // -------------------------------------------------------------------
+        // Hito 8B (Tier-0): Direct Pull-VS (no-fatal; solo sin AS y no-LINE).
+        // -------------------------------------------------------------------
+        std::vector<uint8_t> tier0_vs;
+        if (!hasAs && !IsLineMsTopology(msInfo.topology_raw) && fastOk) {
+            try {
+                const auto elig = ir::AnalyzePullVsEligibility(ms_ll);
+                if (elig.eligible) {
+                    const bool sanT0 = !allowNanFree;
+                    auto t0res = ir::ConvertMsToPullVs(ms_ll, sanT0);
+                    std::vector<uint8_t> t0bin;
+                    std::string t0err;
+                    if (dxc::Assemble(t0res.ll, &t0bin, &t0err) == 0 && !t0bin.empty()) {
+                        tier0_vs = std::move(t0bin);
+                    }
+                }
+            } catch (...) {
+                tier0_vs.clear();
+            }
         }
 
         // MetaFile
@@ -1428,11 +1480,16 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
             meta.reserved[0] = static_cast<uint32_t>(as_cs.size());
             meta.reserved[1] = Crc32Ieee(as_cs.data(), as_cs.size());
             meta.reserved[2] = asPayloadBytes;
+        } else if (!tier0_vs.empty()) {
+            SetTier0VsMeta(meta, static_cast<uint32_t>(tier0_vs.size()),
+                           Crc32Ieee(tier0_vs.data(), tier0_vs.size()));
         } else {
             meta.reserved[0] = meta.reserved[1] = meta.reserved[2] = 0;
         }
         meta.bundle_crc32 =
-            ComputeBundleCrc(meta, fast_cs, fast_vs, fb_cs, fb_vs, hasAs ? &as_cs : nullptr);
+            ComputeBundleCrc(meta, fast_cs, fast_vs, fb_cs, fb_vs,
+                             hasAs ? &as_cs : nullptr,
+                             tier0_vs.empty() ? nullptr : &tier0_vs);
 
         // Persistencia atómica (M3): temporal unico por llamada dentro del
         // mismo volumen; no se borra el bundle final valido antes de tener el
@@ -1459,6 +1516,9 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
             wok = wok && WriteFileAll(JoinPath(tmpDir, L"fallback_vs.dxil"), fb_vs.data(), fb_vs.size());
             if (hasAs) {
                 wok = wok && WriteFileAll(JoinPath(tmpDir, L"as_cs.dxil"), as_cs.data(), as_cs.size());
+            }
+            if (!tier0_vs.empty()) {
+                wok = wok && WriteFileAll(JoinPath(tmpDir, L"tier0_vs.dxil"), tier0_vs.data(), tier0_vs.size());
             }
             std::string crcText = FormatHex32(meta.bundle_crc32) + "\n";
             wok = wok && WriteFileAll(JoinPath(tmpDir, L"bundle.crc32"), crcText.data(), crcText.size());
@@ -1508,6 +1568,7 @@ ConvertResult ConvertMeshShader(const ConvertRequest& req) {
         res.fallback_cs = std::move(fb_cs);
         res.fallback_vs = std::move(fb_vs);
         res.as_cs = std::move(as_cs);
+        res.tier0_vs = std::move(tier0_vs);
         res.artifact_crc32 = meta.bundle_crc32;
         res.flags = (meta.fast.flags | meta.fallback.flags) | req.flags_hint;
         if (fastOk) {
@@ -1699,6 +1760,16 @@ uint32_t ConvertDumpDirectory(const std::wstring& log_dir, const std::wstring& c
             req.allow_fast = true;
             req.force_fallback = false;
             req.needs_lower16 = needs16;
+            req.packed_attr = []() {
+                char buf[32]{};
+                DWORD n = GetEnvironmentVariableA("MESH_HYBRID_PACKED_ATTR", buf, sizeof(buf) - 1);
+                if (n == 0) return true;
+                std::string s(buf, n);
+                for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+                while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+                return !(s == "off" || s == "0" || s == "false");
+            }();
             req.shader_max_verts = static_cast<uint32_t>(infoOk ? maxVerts : 0);
             req.shader_max_prims = static_cast<uint32_t>(infoOk ? maxPrims : 0);
             req.index_size = 4;

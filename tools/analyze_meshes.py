@@ -1388,8 +1388,11 @@ VARIANT_FLAG_INDEX_R16 = 1 << 7
 # Hito 5B ABI 11: variante FAST compactada (ruta indexada compacta).
 # Exige AVAILABLE|INDEX_ONLY; max_groups <= COMPACTED_MAX_GROUPS (3264).
 VARIANT_FLAG_COMPACTED = 1 << 8
-# Bits 0..8 definidos; 9..31 reservados y rechazados al parsear meta.bin.
-VARIANT_FLAGS_KNOWN = (1 << 9) - 1  # 0x1FF
+# Hito 8B (Tier-1): atributos interpolados FP16 en scratch de FALLBACK.
+VARIANT_FLAG_PACKED_ATTR = 1 << 9
+# Bits 0..9 definidos; 10..31 reservados y rechazados al parsear meta.bin.
+VARIANT_FLAGS_KNOWN = (1 << 10) - 1  # 0x3FF
+KAS_MAX_PAYLOAD_BYTES = 16384
 # Layout de scratch del contrato ABI 11 (espejo de src/dxil/dxil_converter.h).
 KSCRATCH_CAP = 256 << 20
 KMAX_FAST_GROUPS = 3264
@@ -1506,6 +1509,10 @@ def validate_variant_flags(name: str, variant: MetaVariant, is_fast: bool) -> No
         raise BundleError(
             f"meta.{name}.flags 0x{flags:x}: bits desconocidos/reservados "
             f"(máscara conocida 0x{VARIANT_FLAGS_KNOWN:x})"
+        )
+    if is_fast and (flags & VARIANT_FLAG_PACKED_ATTR):
+        raise BundleError(
+            f"meta.{name}.flags: PACKED_ATTR no está permitido en la variante fast"
         )
     fast_only = (
         ("NAN_FREE_FAST", VARIANT_FLAG_NAN_FREE_FAST),
@@ -1703,8 +1710,20 @@ def parse_meta_file(data: bytes) -> MetaFile:
         )
     if meta.reserved0 != 0:
         raise BundleError("meta.bin: reserved0 != 0")
-    if meta.reserved != (0, 0, 0):
-        raise BundleError("meta.bin: reserved != 0")
+    if meta.dxil_as_hash == 0:
+        if meta.reserved != (0, 0, 0):
+            # Hito 8B (Tier-0): (tier0_vs_size, tier0_vs_crc32, 0)
+            if meta.reserved[0] == 0 or meta.reserved[1] == 0 or meta.reserved[2] != 0:
+                raise BundleError("meta.bin: reserved != 0")
+    else:
+        # Hito 7 (AS+MS): (as_cs_size, as_cs_crc32, as_payload_bytes)
+        if (
+            meta.reserved[0] == 0
+            or meta.reserved[1] == 0
+            or meta.reserved[2] == 0
+            or meta.reserved[2] > KAS_MAX_PAYLOAD_BYTES
+        ):
+            raise BundleError("meta.bin: reserved AS inválido")
     if meta.fast.reserved != (0, 0) or meta.fallback.reserved != (0, 0):
         raise BundleError("meta.bin: VariantMeta.reserved != 0")
     validate_variant_flags("fast", meta.fast, True)
@@ -1779,6 +1798,32 @@ def load_bundle(
                         f"{fname}: tamaño declarado 0 pero fichero de {len(extra)} B"
                     )
             continue
+        if not p.is_file():
+            raise BundleError(f"falta artefacto {fname}")
+        try:
+            payload = p.read_bytes()
+        except OSError as exc:
+            raise BundleError(f"{fname}: no se pudo leer: {exc}") from exc
+        if len(payload) != size:
+            raise BundleError(
+                f"{fname}: tamaño {len(payload)} != declarado {size}"
+            )
+        calc_crc = zlib.crc32(payload) & rs.MASK32
+        if calc_crc != crc:
+            raise BundleError(
+                f"{fname}: crc32 0x{calc_crc:08x} != declarado 0x{crc:08x}"
+            )
+        artifacts[fname] = payload
+        chunks.append(payload)
+
+    # Hito 7 (as_cs.dxil) y Hito 8B (tier0_vs.dxil) incluidos en bundle_crc32
+    extra_specs: List[Tuple[str, int, int]] = []
+    if meta.dxil_as_hash != 0 and meta.reserved[0] > 0:
+        extra_specs.append(("as_cs.dxil", meta.reserved[0], meta.reserved[1]))
+    elif meta.dxil_as_hash == 0 and meta.reserved[0] > 0:
+        extra_specs.append(("tier0_vs.dxil", meta.reserved[0], meta.reserved[1]))
+    for fname, size, crc in extra_specs:
+        p = bdir / fname
         if not p.is_file():
             raise BundleError(f"falta artefacto {fname}")
         try:
