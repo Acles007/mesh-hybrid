@@ -158,6 +158,9 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
 
 // M1: estado de upload ring por command list + fence por cola.
 void OnClReset(void* cl) noexcept;
+// Hito 10 (v0.10.1): libera estado asociado a una CL destruida sin enviar
+// (misma limpieza segura que Reset: slots topo no enviados + upload ring).
+void OnClDestroyed(void* cl) noexcept;
 // Hito 8A: flush seguro de dispatches diferidos (Barrier Fusion) sin restaurar
 // el estado del juego.
 void FlushPendingDispatches(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept;

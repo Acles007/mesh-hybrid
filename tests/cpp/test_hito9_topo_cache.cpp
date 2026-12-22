@@ -313,6 +313,157 @@ void TestResolveTopoDeps() {
     Check(!ResolveTopoDeps(infoZero, params).eligible, "ResolveTopoDeps max_prims=0 => ineligible");
 }
 
+void TestInsertOversizePreserves() {
+    TopoCacheStore<uint32_t> store(2048);
+    const InvSnapshot inv = CurrentInvSnapshot();
+    const TopologyCacheKey k1 = MkKey(21, 1, 1, 1);
+    const TopologyCacheKey k2 = MkKey(21, 2, 1, 1);
+    const TopologyCacheKey kBig = MkKey(21, 3, 1, 1);
+    store.Insert(k1, 11u, {}, false, 1024, inv);
+    store.Insert(k2, 22u, {}, false, 1024, inv);
+    Check(store.len() == 2 && store.totalBytes() == 2048 && store.evictions == 0,
+          "oversize: estado inicial lleno");
+    store.Insert(kBig, 33u, {}, false, 4096, inv);
+    Check(store.len() == 2 && store.totalBytes() == 2048 && store.evictions == 0,
+          "oversize: coste > maxBytes no evicta ni vacia");
+    uint32_t* v1 = store.Get(k1);
+    Check(v1 != nullptr && *v1 == 11u, "oversize: conserva entrada antigua");
+    Check(store.Get(kBig) == nullptr, "oversize: entrada nueva no insertada");
+    store.Insert(k1, 99u, {}, false, 4096, inv);
+    uint32_t* v1b = store.Get(k1);
+    Check(v1b != nullptr && *v1b == 11u && store.len() == 2 && store.totalBytes() == 2048,
+          "oversize: no borra clave existente");
+}
+
+void TestTrackedBufferUnregister() {
+    const uintptr_t ptr = static_cast<uintptr_t>(0x5A5A1000ull);
+    const uint64_t va = 0x7A0000100000ull;
+    const uint64_t sz = 0x2000ull;
+    RegisterTrackedBuffer(ptr, va, sz, true);
+    Check(IsUploadHeapVa(va), "tracked: UPLOAD VA detectada");
+    Check(IsUploadHeapVa(va + 0x1000ull), "tracked: offset interior UPLOAD");
+    Check(!IsUploadHeapVa(va + sz), "tracked: fuera de rango no UPLOAD");
+    TopoCacheStore<uint32_t> store(4096);
+    const TopologyCacheKey k = MkKey(31, 7, 7, 310);
+    store.Insert(k, 7u, {va}, false, 1024, CurrentInvSnapshot());
+    Check(store.Get(k) != nullptr, "tracked: entrada insertada");
+    UnregisterTrackedBuffer(ptr);
+    Check(!IsUploadHeapVa(va), "tracked: Unregister quita UPLOAD");
+    store.SyncGlobalInvalidations();
+    Check(store.Get(k) == nullptr, "tracked: Unregister invalida entrada dependiente");
+}
+
+void TestPendingRbSlots() {
+    // 1) Slot no enviado (submitted=false): no se consume ni libera.
+    {
+        TopoRbSlotTable tbl(4);
+        TopoRbHandle h{};
+        Check(tbl.Reserve(0, &h) && tbl.Owns(h.slot, h.token), "rb: reserva slot libre");
+        TopoGpuEntry e;
+        e.pendingRb = h;
+        uint32_t counts[4] = {77u, 0, 0, 0};
+        bool stale = false;
+        Check(!TryPromotePendingRb(e, tbl, counts, 1000, &stale), "rb: no enviado no promociona");
+        Check(!stale && !e.resolvedIndexCount.has_value(), "rb: no enviado no resuelve");
+        Check(e.pendingRb.has_value() && e.pendingRb->slot == h.slot && e.pendingRb->token == h.token,
+              "rb: no enviado conserva pendingRb");
+        Check(tbl.Owns(h.slot, h.token) && !tbl.IsSubmitted(h.slot, h.token),
+              "rb: no enviado no libera slot");
+    }
+    // 2) Enviado con fence F y completed < F: no consume ni recicla; varios frames.
+    {
+        TopoRbSlotTable tbl(4);
+        TopoRbHandle h1{};
+        Check(tbl.Reserve(0, &h1), "rb: reserva h1");
+        Check(tbl.MarkSubmitted(h1.slot, h1.token, 10), "rb: mark h1 fence 10");
+        TopoGpuEntry e;
+        e.pendingRb = h1;
+        uint32_t counts[4] = {77u, 0, 0, 0};
+        Check(!TryPromotePendingRb(e, tbl, counts, 9), "rb: completed < F no promociona");
+        Check(!e.resolvedIndexCount.has_value() && e.pendingRb.has_value(),
+              "rb: completed < F no consume");
+        Check(tbl.Owns(h1.slot, h1.token) && tbl.IsSubmitted(h1.slot, h1.token) &&
+                  tbl.FenceValue(h1.slot, h1.token) == 10,
+              "rb: completed < F conserva token/estado");
+        // Varios frames en vuelo: reservar otro slot con completed < F.
+        TopoRbHandle h2{};
+        Check(tbl.Reserve(9, &h2) && !(h2.slot == h1.slot && h2.token == h1.token),
+              "rb: reserva otro slot con completed < F");
+        Check(tbl.MarkSubmitted(h2.slot, h2.token, 12), "rb: mark h2 fence 12");
+        Check(tbl.Owns(h1.slot, h1.token) && tbl.FenceValue(h1.slot, h1.token) == 10,
+              "rb: h1 conserva token/estado con otro slot en vuelo");
+        Check(!TryPromotePendingRb(e, tbl, counts, 9), "rb: h1 sigue sin promocionar");
+        // Todos los slots ocupados con fences incompletas no se roban.
+        TopoRbHandle h3{}, h4{}, h5{};
+        Check(tbl.Reserve(9, &h3) && tbl.MarkSubmitted(h3.slot, h3.token, 15), "rb: reserva h3");
+        Check(tbl.Reserve(9, &h4) && tbl.MarkSubmitted(h4.slot, h4.token, 20), "rb: reserva h4");
+        Check(!tbl.Reserve(9, &h5), "rb: sin libres ni fences completas no recicla");
+        Check(tbl.Owns(h1.slot, h1.token) && tbl.Owns(h2.slot, h2.token) &&
+                  tbl.Owns(h3.slot, h3.token) && tbl.Owns(h4.slot, h4.token),
+              "rb: todos los tokens intactos");
+    }
+    // 3) completed >= fenceValue: aplica conteo, libera slot y limpia pendingRb.
+    {
+        TopoRbSlotTable tbl(2);
+        TopoRbHandle h{};
+        Check(tbl.Reserve(0, &h) && tbl.MarkSubmitted(h.slot, h.token, 10), "rb: reserva+submit h");
+        TopoGpuEntry e;
+        e.pendingRb = h;
+        uint32_t counts[2] = {0, 0};
+        counts[h.slot] = 33u;
+        Check(TryPromotePendingRb(e, tbl, counts, 10), "rb: completed == F promociona");
+        Check(e.resolvedIndexCount.has_value() && *e.resolvedIndexCount == 33u,
+              "rb: aplica countRbPtr[slot]");
+        Check(!e.pendingRb.has_value(), "rb: limpia pendingRb tras promover");
+        Check(!tbl.Owns(h.slot, h.token) && !tbl.IsSubmitted(h.slot, h.token), "rb: libera slot");
+        TopoRbHandle h2{};
+        Check(tbl.Reserve(10, &h2) && tbl.Owns(h2.slot, h2.token), "rb: slot liberado se puede reservar");
+        Check(h2.token != h.token, "rb: nueva reserva cambia token");
+    }
+    // 4) CL reset sin enviar: DiscardUnsubmitted libera; promocion posterior stale.
+    {
+        TopoRbSlotTable tbl(2);
+        TopoRbHandle h{};
+        Check(tbl.Reserve(0, &h), "rb: reserva para discard");
+        TopoGpuEntry e;
+        e.pendingRb = h;
+        uint32_t counts[2] = {99u, 0};
+        Check(tbl.DiscardUnsubmitted(h.slot, h.token), "rb: DiscardUnsubmitted libera slot");
+        Check(!tbl.Owns(h.slot, h.token), "rb: slot libre tras discard");
+        bool stale = false;
+        Check(!TryPromotePendingRb(e, tbl, counts, 1000, &stale), "rb: stale no promociona");
+        Check(stale, "rb: stale marca outStale");
+        Check(!e.pendingRb.has_value(), "rb: stale limpia pendingRb");
+        Check(!e.resolvedIndexCount.has_value(), "rb: stale no consume conteo");
+        // Con resolvedIndexCount previo no se rompe.
+        TopoGpuEntry e2;
+        e2.resolvedIndexCount = 5u;
+        TopoRbHandle h2{};
+        Check(tbl.Reserve(0, &h2), "rb: reserva h2");
+        e2.pendingRb = h2;
+        Check(tbl.DiscardUnsubmitted(h2.slot, h2.token), "rb: discard h2");
+        stale = false;
+        Check(!TryPromotePendingRb(e2, tbl, counts, 1000, &stale) && stale, "rb: stale e2");
+        Check(e2.resolvedIndexCount.has_value() && *e2.resolvedIndexCount == 5u,
+              "rb: stale conserva resolvedIndexCount");
+        Check(!e2.pendingRb.has_value(), "rb: stale e2 limpia pendingRb");
+    }
+    // MarkSubmitted con token incorrecto rechazado.
+    {
+        TopoRbSlotTable tbl(1);
+        TopoRbHandle h{};
+        Check(tbl.Reserve(0, &h), "rb: reserva token test");
+        Check(!tbl.MarkSubmitted(h.slot, h.token + 77u, 10),
+              "rb: MarkSubmitted token incorrecto rechazado");
+        Check(!tbl.IsSubmitted(h.slot, h.token), "rb: sigue no submitted");
+        Check(tbl.MarkSubmitted(h.slot, h.token, 10), "rb: MarkSubmitted token correcto acepta");
+        Check(!tbl.MarkSubmitted(h.slot, h.token, 11), "rb: MarkSubmitted duplicado rechazado");
+        Check(tbl.FenceValue(h.slot, h.token) == 10, "rb: fenceValue no se sobreescribe");
+        Check(!tbl.DiscardUnsubmitted(h.slot, h.token), "rb: DiscardUnsubmitted rechaza submitted");
+        Check(tbl.Owns(h.slot, h.token), "rb: slot submitted intacto");
+    }
+}
+
 void TestCompactHlslString() {
     const std::string src = COMPACT_IB_HLSL ? COMPACT_IB_HLSL : "";
     Check(src.find("void cs_count(") != std::string::npos, "COMPACT_IB_HLSL contiene cs_count");
@@ -335,6 +486,9 @@ int test_hito9_topo_cache_main() {
     TestHitMiss();
     TestInvalidations();
     TestLru();
+    TestInsertOversizePreserves();
+    TestTrackedBufferUnregister();
+    TestPendingRbSlots();
     TestBuildTopoDepsKey();
     TestResolveTopoDeps();
     TestCompactHlslString();

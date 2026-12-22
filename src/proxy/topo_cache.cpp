@@ -32,6 +32,9 @@ struct GlobalInvQueue {
     std::unordered_map<uintptr_t, TrackedBuffer> buffers;
     std::vector<std::pair<uint64_t, uint64_t>> pendingRanges;
     std::vector<uint64_t> pendingPsos;
+    // Si el mapa de buffers supera kMaxTrackedBuffers se marca overflow y
+    // IsUploadHeapVa pasa a devolver true (fail-safe conservador).
+    std::atomic<bool> overflow{false};
 };
 
 std::mutex& QueueMutex() noexcept {
@@ -270,10 +273,43 @@ std::optional<TopoDepsKey> BuildTopoDepsKey(const TopoDeps& deps, const track::B
 // Bus global de invalidacion
 // ---------------------------------------------------------------------------
 void RegisterTrackedBuffer(uintptr_t resPtr, uint64_t gpuVa, uint64_t sizeBytes, bool isUploadHeap) noexcept {
+    if (!TopoCacheEnabled()) return;
     if (resPtr == 0 || gpuVa == 0 || sizeBytes == 0) return;
     try {
         std::lock_guard<std::mutex> lk(QueueMutex());
-        Queue().buffers[resPtr] = TrackedBuffer{gpuVa, sizeBytes, isUploadHeap};
+        GlobalInvQueue& q = Queue();
+        auto existing = q.buffers.find(resPtr);
+        if (existing == q.buffers.end() && q.buffers.size() >= kMaxTrackedBuffers) {
+            // Tope de tracking: vaciar mapa, invalidar todo y marcar overflow
+            // para que IsUploadHeapVa devuelva true (fail-safe conservador).
+            q.buffers.clear();
+            q.overflow.store(true, std::memory_order_release);
+            AllGen().fetch_add(1, std::memory_order_release);
+            TableBufGen().fetch_add(1, std::memory_order_release);
+            PendingSeq().fetch_add(1, std::memory_order_release);
+        }
+        q.buffers[resPtr] = TrackedBuffer{gpuVa, sizeBytes, isUploadHeap};
+    } catch (...) {
+    }
+}
+
+void UnregisterTrackedBuffer(uintptr_t resPtr) noexcept {
+    if (resPtr == 0) return;
+    try {
+        std::lock_guard<std::mutex> lk(QueueMutex());
+        GlobalInvQueue& q = Queue();
+        auto it = q.buffers.find(resPtr);
+        if (it == q.buffers.end()) return;
+        // Con la cache deshabilitada se borra la entrada pero no se acumulan
+        // rangos pendientes ni se hacen bumps innecesarios.
+        if (TopoCacheEnabled()) {
+            if (it->second.gpuVa != 0 && it->second.sizeBytes != 0) {
+                q.pendingRanges.emplace_back(it->second.gpuVa, it->second.sizeBytes);
+            }
+            TableBufGen().fetch_add(1, std::memory_order_release);
+            PendingSeq().fetch_add(1, std::memory_order_release);
+        }
+        q.buffers.erase(it);
     } catch (...) {
     }
 }
@@ -283,6 +319,7 @@ bool IsUploadHeapVa(uint64_t va) noexcept {
     try {
         std::lock_guard<std::mutex> lk(QueueMutex());
         const GlobalInvQueue& q = Queue();
+        if (q.overflow.load(std::memory_order_acquire)) return true;
         for (const auto& kv : q.buffers) {
             const TrackedBuffer& b = kv.second;
             if (b.isUpload && va >= b.gpuVa && (va - b.gpuVa) < b.sizeBytes) return true;
@@ -337,6 +374,120 @@ InvSnapshot CurrentInvSnapshot() noexcept {
     s.descGen = DescGen().load(std::memory_order_acquire);
     s.tableBufGen = TableBufGen().load(std::memory_order_acquire);
     return s;
+}
+
+// ---------------------------------------------------------------------------
+// Tabla de slots de readback del compactor + promocion pura
+// ---------------------------------------------------------------------------
+TopoRbSlotTable::TopoRbSlotTable(uint32_t slotCount) : slots_(slotCount) {}
+
+uint64_t TopoRbSlotTable::NextToken() noexcept {
+    ++nextToken_;
+    if (nextToken_ == 0) ++nextToken_;  // 0 reservado para "libre"
+    return nextToken_;
+}
+
+void TopoRbSlotTable::Reset() noexcept {
+    for (SlotState& st : slots_) st = SlotState{};
+    cursor_ = 0;
+    // nextToken_ se conserva monotono para que tokens antiguos no colisionen.
+}
+
+bool TopoRbSlotTable::Reserve(uint64_t completedFv, TopoRbHandle* out) noexcept {
+    if (out) *out = TopoRbHandle{};
+    const uint32_t n = static_cast<uint32_t>(slots_.size());
+    if (n == 0) return false;
+    // 1) primer slot libre desde el cursor.
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t idx = (cursor_ + k) % n;
+        SlotState& st = slots_[idx];
+        if (st.token == 0) {
+            const uint64_t tok = NextToken();
+            st.token = tok;
+            st.fenceValue = 0;
+            st.submitted = false;
+            cursor_ = (idx + 1u) % n;
+            if (out) *out = TopoRbHandle{idx, tok};
+            return true;
+        }
+    }
+    // 2) sin libres: reclamar SOLO un slot enviado con fence completada.
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t idx = (cursor_ + k) % n;
+        SlotState& st = slots_[idx];
+        if (st.token != 0 && st.submitted && completedFv >= st.fenceValue) {
+            const uint64_t tok = NextToken();
+            st.token = tok;
+            st.fenceValue = 0;
+            st.submitted = false;
+            cursor_ = (idx + 1u) % n;
+            if (out) *out = TopoRbHandle{idx, tok};
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TopoRbSlotTable::MarkSubmitted(uint32_t slot, uint64_t token, uint64_t fenceValue) noexcept {
+    if (!SlotValid(slot) || token == 0) return false;
+    SlotState& st = slots_[slot];
+    if (st.token != token || st.submitted) return false;
+    st.fenceValue = fenceValue;
+    st.submitted = true;
+    return true;
+}
+
+bool TopoRbSlotTable::DiscardUnsubmitted(uint32_t slot, uint64_t token) noexcept {
+    if (!SlotValid(slot) || token == 0) return false;
+    SlotState& st = slots_[slot];
+    if (st.token != token || st.submitted) return false;
+    st = SlotState{};
+    return true;
+}
+
+bool TopoRbSlotTable::Owns(uint32_t slot, uint64_t token) const noexcept {
+    return SlotValid(slot) && token != 0 && slots_[slot].token == token;
+}
+
+bool TopoRbSlotTable::IsSubmitted(uint32_t slot, uint64_t token) const noexcept {
+    return Owns(slot, token) && slots_[slot].submitted;
+}
+
+uint64_t TopoRbSlotTable::FenceValue(uint32_t slot, uint64_t token) const noexcept {
+    return Owns(slot, token) ? slots_[slot].fenceValue : 0ull;
+}
+
+bool TopoRbSlotTable::IsReady(uint32_t slot, uint64_t token, uint64_t completedFv) const noexcept {
+    return Owns(slot, token) && slots_[slot].submitted && completedFv >= slots_[slot].fenceValue;
+}
+
+bool TopoRbSlotTable::Release(uint32_t slot, uint64_t token, uint64_t completedFv) noexcept {
+    if (!IsReady(slot, token, completedFv)) return false;
+    slots_[slot] = SlotState{};
+    return true;
+}
+
+bool TryPromotePendingRb(TopoGpuEntry& entry, TopoRbSlotTable& slots, const uint32_t* countRbPtr,
+                         uint64_t completedFv, bool* outStale) noexcept {
+    if (outStale) *outStale = false;
+    if (!entry.pendingRb.has_value()) return false;
+    const TopoRbHandle h = *entry.pendingRb;
+    if (!slots.Owns(h.slot, h.token)) {
+        // Slot liberado por reset/reciclado: la entrada no puede consumir un
+        // conteo ajeno; se limpia pendingRb y se sigue con conteo no compactado.
+        entry.pendingRb.reset();
+        if (outStale) *outStale = true;
+        return false;
+    }
+    if (!slots.IsSubmitted(h.slot, h.token)) return false;
+    const uint64_t fv = slots.FenceValue(h.slot, h.token);
+    if (completedFv < fv) return false;
+    if (!countRbPtr) return false;
+    const uint32_t cnt = countRbPtr[h.slot];
+    entry.resolvedIndexCount = cnt;
+    (void)slots.Release(h.slot, h.token, completedFv);
+    entry.pendingRb.reset();
+    return true;
 }
 
 namespace topo_detail {

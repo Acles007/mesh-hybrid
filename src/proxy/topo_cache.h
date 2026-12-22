@@ -9,6 +9,7 @@
 
 #include <d3d12.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -31,6 +32,15 @@ inline constexpr uint64_t kDefaultTopoCacheBytes = 64ull << 20;
 inline constexpr uint64_t kMinTopoEntryBytes = 256ull;
 // Slots del buffer READBACK de conteos asincronos del compactor.
 inline constexpr uint32_t COMPACT_MAX_COUNT_SLOTS = 4096u;
+// Tope del mapa de buffers rastreados para invalidacion (fail-safe al superarlo).
+inline constexpr size_t kMaxTrackedBuffers = 16384u;
+
+// Referencia (slot + token de generacion) a un slot de readback del compactor.
+struct TopoRbHandle {
+    uint32_t slot = 0;
+    uint64_t token = 0;
+    bool operator==(const TopoRbHandle& o) const noexcept { return slot == o.slot && token == o.token; }
+};
 
 // `D3D12_ROOT_PARAMETER_TYPE_*` usados al mapear (space, reg) a root indices.
 inline constexpr uint32_t kRpTable = 0u;
@@ -115,6 +125,7 @@ std::optional<TopoDepsKey> BuildTopoDepsKey(const TopoDeps& deps, const track::B
 // Bus global de invalidacion (lo alimenta proxy.cpp)
 // ---------------------------------------------------------------------------
 void RegisterTrackedBuffer(uintptr_t resPtr, uint64_t gpuVa, uint64_t sizeBytes, bool isUploadHeap) noexcept;
+void UnregisterTrackedBuffer(uintptr_t resPtr) noexcept;
 bool IsUploadHeapVa(uint64_t va) noexcept;
 // resPtr==0 invalida todo. Recurso rastreado => range pendiente + tableBufGen.
 void NotifyResourceMutated(uintptr_t resPtr) noexcept;
@@ -227,6 +238,9 @@ public:
     void Insert(const TopologyCacheKey& key, V&& value, std::vector<uint64_t> trackedVas, bool hasTableDep,
                 uint64_t byteSize, InvSnapshot inv) {
         const uint64_t cost = byteSize < kMinTopoEntryBytes ? kMinTopoEntryBytes : byteSize;
+        // Si la entrada no cabe en el presupuesto no se debe destruir/evictar
+        // nada: la operacion es un no-op conservador.
+        if (cost > maxBytes_) return;
         auto old = entries_.find(key);
         if (old != entries_.end()) {
             totalBytes_ = SatSub(totalBytes_, old->second.byteSize);
@@ -242,7 +256,6 @@ public:
             entries_.erase(lru);
             ++evictions;
         }
-        if (cost > maxBytes_) return;
         ++tick_;
         totalBytes_ = SatAdd(totalBytes_, cost);
         Entry e{};
@@ -352,6 +365,41 @@ private:
     T* p_ = nullptr;
 };
 
+// Tabla pura (sin GPU) de slots del buffer READBACK de conteos del compactor.
+// Cada slot tiene un token de generacion (0 = libre), fenceValue y estado
+// submitted. Un slot solo puede reciclarse si fue enviado y su fence completo;
+// nunca se reutiliza un slot con fence incompleta ni uno no enviado.
+class TopoRbSlotTable {
+public:
+    struct SlotState {
+        uint64_t token = 0;       // 0 = libre
+        uint64_t fenceValue = 0;  // fence value estampado en MarkSubmitted
+        bool submitted = false;
+    };
+
+    explicit TopoRbSlotTable(uint32_t slotCount = COMPACT_MAX_COUNT_SLOTS);
+
+    void Reset() noexcept;
+    uint32_t Capacity() const noexcept { return static_cast<uint32_t>(slots_.size()); }
+
+    bool Reserve(uint64_t completedFv, TopoRbHandle* out) noexcept;
+    bool MarkSubmitted(uint32_t slot, uint64_t token, uint64_t fenceValue) noexcept;
+    bool DiscardUnsubmitted(uint32_t slot, uint64_t token) noexcept;
+    bool Release(uint32_t slot, uint64_t token, uint64_t completedFv) noexcept;
+    bool Owns(uint32_t slot, uint64_t token) const noexcept;
+    bool IsSubmitted(uint32_t slot, uint64_t token) const noexcept;
+    uint64_t FenceValue(uint32_t slot, uint64_t token) const noexcept;
+    bool IsReady(uint32_t slot, uint64_t token, uint64_t completedFv) const noexcept;
+
+private:
+    bool SlotValid(uint32_t slot) const noexcept { return slot < slots_.size(); }
+    uint64_t NextToken() noexcept;
+
+    std::vector<SlotState> slots_;
+    uint32_t cursor_ = 0;
+    uint64_t nextToken_ = 0;
+};
+
 struct TopoGpuEntry {
     TopoComPtr<ID3D12Resource> ibRes;
     uint64_t ibVa = 0;
@@ -363,8 +411,8 @@ struct TopoGpuEntry {
     // Conteo exacto de indices vivos: Some(n) para noDegenerates o tras la
     // promocion asincrona del readback de COMPACT_IB_HLSL.
     std::optional<uint32_t> resolvedIndexCount;
-    // (readback_slot, miss_fence_val) mientras se espera al GPU.
-    std::optional<std::pair<uint32_t, uint64_t>> pendingRb;
+    // Slot de readback (slot + token de generacion) mientras se espera al GPU.
+    std::optional<TopoRbHandle> pendingRb;
 
     TopoGpuEntry() = default;
     TopoGpuEntry(const TopoGpuEntry&) = delete;
@@ -372,6 +420,13 @@ struct TopoGpuEntry {
     TopoGpuEntry(TopoGpuEntry&&) noexcept = default;
     TopoGpuEntry& operator=(TopoGpuEntry&&) noexcept = default;
 };
+
+// Promocion asincrona pura del readback pendiente. No espera nunca: si el slot
+// no se ha enviado o su fence no ha completado, devuelve false sin consumir ni
+// liberar nada. Si el token ya no pertenece al slot (reset/reciclado), limpia
+// pendingRb y marca outStale=true.
+bool TryPromotePendingRb(TopoGpuEntry& entry, TopoRbSlotTable& slots, const uint32_t* countRbPtr,
+                         uint64_t completedFv, bool* outStale = nullptr) noexcept;
 
 struct TopoCompactor {
     bool tried = false;
@@ -382,8 +437,7 @@ struct TopoCompactor {
     TopoComPtr<ID3D12PipelineState> psoScatter;
     TopoComPtr<ID3D12Resource> countRb;
     const uint32_t* countRbPtr = nullptr;
-    uint32_t nextRbSlot = 0;
-    std::vector<uint64_t> rbFence = std::vector<uint64_t>(COMPACT_MAX_COUNT_SLOTS, ~0ull);
+    TopoRbSlotTable rbSlots;
 };
 
 // Deterministic 3-pass GPU index buffer compactor (runs ONLY ONCE on Cache MISS).

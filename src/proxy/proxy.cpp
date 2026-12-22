@@ -566,6 +566,7 @@ enum DevSlot {
     kDevCheckFeatureSupport = 13,
     kDevCreateDescriptorHeap = 14,
     kDevCreateRootSignature = 16,
+    kDevCreateConstantBufferView = 17,
     kDevCreateShaderResourceView = 18,
     kDevCreateUnorderedAccessView = 19,
     kDevCreateCommittedResource = 27,
@@ -637,15 +638,17 @@ enum PlSlot {
     kPlLoadComputePipeline = 10,
     kPlLoadPipeline = 13,  // ID3D12PipelineLibrary1
 };
+enum { kUnknownRelease = 2 };  // IUnknown::Release
 enum { kQueueExecuteCommandLists = 10 };
 enum { kFactoryCreateDevice = 9, kSdkCreateDeviceFactory = 4 };
 
 SlotTab t_devCreateCommandQueue, t_devCreateGraphicsPipelineState, t_devCreateComputePipelineState,
     t_devCreateCommandList, t_devCheckFeatureSupport, t_devCreateDescriptorHeap, t_devCreateRootSignature,
-    t_devCreateShaderResourceView, t_devCreateUnorderedAccessView, t_devCreateCommittedResource, t_devCreatePlacedResource,
-    t_devCreateReservedResource, t_devCreateCommandSignature, t_devCreatePipelineLibrary, t_devCreatePipelineState,
-    t_devCreateCommandList1, t_devCreateCommittedResource1, t_devCreateCommittedResource2, t_devCreatePlacedResource1,
-    t_devCreateCommandQueue1, t_qExecuteCommandLists;
+    t_devCreateConstantBufferView, t_devCreateShaderResourceView, t_devCreateUnorderedAccessView,
+    t_devCreateCommittedResource, t_devCreatePlacedResource, t_devCreateReservedResource, t_devCreateCommandSignature,
+    t_devCreatePipelineLibrary, t_devCreatePipelineState, t_devCreateCommandList1, t_devCreateCommittedResource1,
+    t_devCreateCommittedResource2, t_devCreatePlacedResource1, t_devCreateCommandQueue1, t_qExecuteCommandLists;
+SlotTab t_clRelease, t_resRelease;
 
 SlotTab t_plStorePipeline, t_plLoadGraphicsPipeline, t_plLoadComputePipeline, t_plLoadPipeline;
 
@@ -666,6 +669,33 @@ void HookPipelineLibrary(void* obj);
 void HookFactory(void* obj);
 void HookSdkConfig(void* obj);
 void HookCommandList(void* obj);
+
+// ---------------------------------------------------------------------------
+// Hito 10 (v0.10.1): hooks de IUnknown::Release (recursos y command lists).
+// Solo se limpia el estado del proxy cuando el contador devuelto llega a 0;
+// los Release temporales de QueryInterface (contador > 0) son passthrough.
+// ---------------------------------------------------------------------------
+ULONG STDMETHODCALLTYPE Hk_ResRelease(IUnknown* self) {
+    auto o = ORIG(t_resRelease, self, decltype(&Hk_ResRelease));
+    if (!o) return 0;
+    const ULONG r = o(self);
+    if (r == 0) {
+        try {
+            mh::emu::UnregisterTrackedBuffer(reinterpret_cast<uintptr_t>(self));
+        } catch (...) {
+        }
+    }
+    return r;
+}
+
+void HookResourceRelease(void* obj) {
+    if (!obj) return;
+    try {
+        pin_self();
+        HookSlot(t_resRelease, obj, kUnknownRelease, (void*)&Hk_ResRelease);
+    } catch (...) {
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Hooks de device
@@ -1192,6 +1222,7 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommittedResource(ID3D12Device* self, cons
             }
             res->Release();
         }
+        HookResourceRelease(*ppvResource);
     }
     return hr;
 }
@@ -1212,8 +1243,13 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreatePlacedResource(ID3D12Device* self, ID3D12H
                 heapType = hd.Properties.Type;
             }
             mh::track::OnResourceCreated(res, pDesc, heapType);
+            try {
+                TrackBufferForTopo(res, pDesc, heapType);
+            } catch (...) {
+            }
             res->Release();
         }
+        HookResourceRelease(*ppvResource);
     }
     return hr;
 }
@@ -1231,6 +1267,7 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateReservedResource(ID3D12Device* self, const
             mh::track::OnResourceCreated(res, pDesc, D3D12_HEAP_TYPE_DEFAULT);
             res->Release();
         }
+        HookResourceRelease(*ppvResource);
     }
     return hr;
 }
@@ -1251,6 +1288,7 @@ void TrackResourceOut(void** ppvResource, const D3D12_RESOURCE_DESC* desc, D3D12
             }
             res->Release();
         }
+        HookResourceRelease(*ppvResource);
     } catch (...) {
     }
 }
@@ -1317,8 +1355,9 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreatePlacedResource1(ID3D12Device8* self, ID3D1
             }
         }
         const D3D12_RESOURCE_DESC d = DescFromDesc1(*pDesc);
-        // Placed resources no se registran en el bus de TopologyCache (paridad Rust).
-        TrackResourceOut(ppvResource, &d, heapType, false);
+        // Hito 10 (v0.10.1): hardening intencional; placed resources tambien se
+        // registran en el bus de invalidacion del TopologyCache.
+        TrackResourceOut(ppvResource, &d, heapType, true);
     }
     return hr;
 }
@@ -1336,6 +1375,15 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateDescriptorHeap(ID3D12Device* self, const D
         }
     }
     return hr;
+}
+
+void STDMETHODCALLTYPE Hk_DevCreateConstantBufferView(ID3D12Device* self,
+                                                      const D3D12_CONSTANT_BUFFER_VIEW_DESC* pDesc,
+                                                      D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    mh::emu::NotifyDescriptorMutated();
+    auto o = ORIG(t_devCreateConstantBufferView, self, decltype(&Hk_DevCreateConstantBufferView));
+    if (!o) return;
+    o(self, pDesc, DestDescriptor);
 }
 
 void STDMETHODCALLTYPE Hk_DevCreateShaderResourceView(ID3D12Device* self, ID3D12Resource* pResource,
@@ -1377,6 +1425,25 @@ HRESULT STDMETHODCALLTYPE Hk_ClClose(ID3D12GraphicsCommandList* self) {
     const HRESULT hr = o(self);
     if (SUCCEEDED(hr)) mh::track::OnCmdClose(self);
     return hr;
+}
+
+// Hito 10 (v0.10.1): limpieza de estado al destruir una CL sin haberla enviado.
+// Solo cuando Release devuelve 0 (los releases temporales de QI no limpian).
+ULONG STDMETHODCALLTYPE Hk_ClRelease(IUnknown* self) {
+    auto o = ORIG(t_clRelease, self, decltype(&Hk_ClRelease));
+    if (!o) return 0;
+    const ULONG r = o(self);
+    if (r == 0) {
+        try {
+            mh::emu::OnClDestroyed(self);
+        } catch (...) {
+        }
+        try {
+            mh::track::OnCmdDestroyed(self);
+        } catch (...) {
+        }
+    }
+    return r;
 }
 
 HRESULT STDMETHODCALLTYPE Hk_ClReset(ID3D12GraphicsCommandList* self, ID3D12CommandAllocator* pAllocator,
@@ -2007,6 +2074,7 @@ void HookCommandList(void* obj) {
     if (!obj) return;
     try {
         pin_self();
+        HookSlot(t_clRelease, obj, kUnknownRelease, (void*)&Hk_ClRelease);
         ID3D12GraphicsCommandList6* l6 = nullptr;
         if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l6))) && l6) {
             HookBaseClSlots(l6);
@@ -2048,6 +2116,8 @@ void HookDevice(void* obj) {
     HookSlot(t_devCheckFeatureSupport, dev, kDevCheckFeatureSupport, (void*)&Hk_DevCheckFeatureSupport);
     HookSlot(t_devCreateDescriptorHeap, dev, kDevCreateDescriptorHeap, (void*)&Hk_DevCreateDescriptorHeap);
     HookSlot(t_devCreateRootSignature, dev, kDevCreateRootSignature, (void*)&Hk_DevCreateRootSignature);
+    HookSlot(t_devCreateConstantBufferView, dev, kDevCreateConstantBufferView,
+             (void*)&Hk_DevCreateConstantBufferView);
     HookSlot(t_devCreateShaderResourceView, dev, kDevCreateShaderResourceView, (void*)&Hk_DevCreateShaderResourceView);
     HookSlot(t_devCreateUnorderedAccessView, dev, kDevCreateUnorderedAccessView, (void*)&Hk_DevCreateUnorderedAccessView);
     HookSlot(t_devCreateCommittedResource, dev, kDevCreateCommittedResource, (void*)&Hk_DevCreateCommittedResource);

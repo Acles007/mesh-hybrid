@@ -706,6 +706,11 @@ struct EmuDevice {
     D3D12_GPU_VIRTUAL_ADDRESS uploadVA = 0;
     UINT* uploadPtr = nullptr;
     ComPtr<ID3D12Fence> fence;
+    // Hito 10 (v0.10.1): fence propia del TopologyCache (readback del compactor).
+    // Best-effort: si falla su creacion el compactor falla cerrado.
+    ComPtr<ID3D12Fence> topoFence;
+    // Contador monotonico u64 de topoFence; se incrementa SOLO bajo submitMu.
+    uint64_t topoFenceNext = 0;
     // Hito 5B: firmas internas {DISPATCH} stride 12 y {DRAW_INDEXED} stride 20.
     ComPtr<ID3D12CommandSignature> dispatchSig;
     ComPtr<ID3D12CommandSignature> drawIndexedSig;
@@ -860,6 +865,13 @@ LogThrottle g_indirectCompactedPrefixLog;
 LogThrottle g_countPrepFailLog;
 LogThrottle g_topoCacheLog;
 LogThrottle g_topoCompactorFailLog;
+LogThrottle g_topoPartialLog;
+LogThrottle g_topoRbFullLog;
+LogThrottle g_topoRbStaleLog;
+LogThrottle g_topoSignalFailLog;
+// Contador monotono de eventos topo_cache (sufijo seq= bajo captura para que
+// el dedupe interno de DiagLog no suprima eventos identicos).
+std::atomic<uint64_t> g_topoCacheSeq{0};
 
 static void WarnMultiQueueOnce(EmuDevice& d) {
     if (!d.multiQueueWarned.exchange(true) && g_multiQueueLog.Allow()) {
@@ -3687,6 +3699,19 @@ static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const 
                      std::string(), std::string(), 0, false, 0, false, "fence_create_failed", false);
         return nullptr;
     }
+    // Hito 10 (v0.10.1): fence propia del TopologyCache. Best-effort: si falla
+    // se deja nula y EnsureTopoCompactor falla cerrado (sin tumbar la init).
+    {
+        ID3D12Fence* rawTopoFence = nullptr;
+        const HRESULT thr = dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&rawTopoFence));
+        if (SUCCEEDED(thr) && rawTopoFence) {
+            d->topoFence.Attach(rawTopoFence);
+        } else {
+            if (rawTopoFence) rawTopoFence->Release();
+            d->topoFence.Reset();
+            Diag("warn", "emu: CreateFence(topo) fallo; TopologyCache compactor deshabilitado fail-safe");
+        }
+    }
     // Hito 5B: firmas internas para ExecuteIndirect emulado (patron MeshEmu).
     // dispatchSig: {DISPATCH} stride 12 (lanzar el CS con el record del juego).
     // drawIndexedSig: {DRAW_INDEXED} stride 20 (ejecutar los args escritos por el CS).
@@ -3703,6 +3728,7 @@ static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const 
     if (FAILED(hr) || !d->dispatchSig) {
         d->dispatchSig.Reset();
         d->fence.Reset();
+        d->topoFence.Reset();
         d->uploadPtr = nullptr;
         if (d->upload) d->upload->Unmap(0, nullptr);
         d->upload.Reset();
@@ -3725,6 +3751,7 @@ static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const 
         d->drawIndexedSig.Reset();
         d->dispatchSig.Reset();
         d->fence.Reset();
+        d->topoFence.Reset();
         d->uploadPtr = nullptr;
         if (d->upload) d->upload->Unmap(0, nullptr);
         d->upload.Reset();
@@ -3758,6 +3785,7 @@ static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const 
             d->drawIndexedSig.Reset();
             d->dispatchSig.Reset();
             d->fence.Reset();
+            d->topoFence.Reset();
             d->uploadPtr = nullptr;
             if (d->upload) d->upload->Unmap(0, nullptr);
             d->upload.Reset();
@@ -4100,57 +4128,62 @@ void FlushEmuStateIfActive(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) n
     }
 }
 
-void OnClReset(void* cl) noexcept {
+static void CleanupEmuClUnsubmitted(void* cl) noexcept {
     try {
         auto s = track::FindClState(cl);
         if (!s) return;
         s->emuDirtyReset();
         s->profSamples.clear();
+        s->clearPendingDispatches();
+        const bool hasTopoRb = !s->topoRbSlots.empty();
+        const bool hasUpload = !s->emuUploadSlots.empty();
+        if (hasTopoRb || hasUpload) {
+            auto d = FindEmuDevice(s->emuDevice);
+            if (d) {
+                // R5 fail-safe: si alguna ranura de esta CL sigue reservada
+                // (UINT64_MAX) la CL nunca llego a ExecuteCommandLists y sus
+                // transiciones grabadas se descartan con el Reset. Restaurar el
+                // estado fisico confirmado del scratch para no emitir transiciones
+                // desde un estado irreal en la siguiente grabacion.
+                std::lock_guard<std::mutex> rl(d->recordMu);
+                if (ProfileGpuEnabled() && d->fence) {
+                    const uint64_t completed = d->fence->GetCompletedValue();
+                    const uint64_t freq = d->profiler.freq;
+                    d->profiler.harvest(completed, freq);
+                }
+                if (hasTopoRb) {
+                    // Slots de readback del TopologyCache reservados por esta CL
+                    // pero no enviados: liberar solo si el token sigue siendo de
+                    // esta reserva y no fueron marcados submitted.
+                    for (const auto& h : s->topoRbSlots) {
+                        (void)d->topoCompactor.rbSlots.DiscardUnsubmitted(h.first, h.second);
+                    }
+                }
+                if (hasUpload) {
+                    std::lock_guard<std::mutex> ul(d->uploadMu);
+                    bool unexecuted = false;
+                    uint32_t freed = 0;
+                    for (const auto& ref : s->emuUploadSlots) {
+                        // Solo liberar si el slot sigue reservado por ESTA reserva
+                        // (si otra CL lo re-reservo tras wrap, el token no coincide).
+                        if (ReleaseReservedUploadSlot(ref.slot, ref.reservaId, d->slotPending, d->slotReservaId)) {
+                            unexecuted = true;
+                            ++freed;
+                        }
+                    }
+                    if (unexecuted) {
+                        d->scratchState = d->committedScratchState;
+                        if (s->emuTouchedNorm) d->normState = d->committedNormState;
+                        if (s->emuTouchedDrawRec) d->drawRecState = d->committedDrawRecState;
+                        if (g_resyncLog.Allow()) {
+                            Diag("info", "emu: Reset de CL con DispatchMesh grabado sin ejecutar; scratch resincronizado=1 "
+                                         "slots_liberados=" + std::to_string(freed));
+                        }
+                    }
+                }
+            }
+        }
         s->topoRbSlots.clear();
-        if (s->emuUploadSlots.empty()) {
-            s->emuDevice = nullptr;
-            s->emuScratchRecorded = false;
-            s->emuScratchStateAfter = D3D12_RESOURCE_STATE_COMMON;
-            s->emuNormStateAfter = D3D12_RESOURCE_STATE_COMMON;
-            s->emuDrawRecStateAfter = D3D12_RESOURCE_STATE_COMMON;
-            s->emuTouchedNorm = false;
-            s->emuTouchedDrawRec = false;
-            return;
-        }
-        auto d = FindEmuDevice(s->emuDevice);
-        if (d) {
-            // R5 fail-safe: si alguna ranura de esta CL sigue reservada
-            // (UINT64_MAX) la CL nunca llego a ExecuteCommandLists y sus
-            // transiciones grabadas se descartan con el Reset. Restaurar el
-            // estado fisico confirmado del scratch para no emitir transiciones
-            // desde un estado irreal en la siguiente grabacion.
-            std::lock_guard<std::mutex> rl(d->recordMu);
-            if (ProfileGpuEnabled() && d->fence) {
-                const uint64_t completed = d->fence->GetCompletedValue();
-                const uint64_t freq = d->profiler.freq;
-                d->profiler.harvest(completed, freq);
-            }
-            std::lock_guard<std::mutex> ul(d->uploadMu);
-            bool unexecuted = false;
-            uint32_t freed = 0;
-            for (const auto& ref : s->emuUploadSlots) {
-                // Solo liberar si el slot sigue reservado por ESTA reserva
-                // (si otra CL lo re-reservo tras wrap, el token no coincide).
-                if (ReleaseReservedUploadSlot(ref.slot, ref.reservaId, d->slotPending, d->slotReservaId)) {
-                    unexecuted = true;
-                    ++freed;
-                }
-            }
-            if (unexecuted) {
-                d->scratchState = d->committedScratchState;
-                if (s->emuTouchedNorm) d->normState = d->committedNormState;
-                if (s->emuTouchedDrawRec) d->drawRecState = d->committedDrawRecState;
-                if (g_resyncLog.Allow()) {
-                    Diag("info", "emu: Reset de CL con DispatchMesh grabado sin ejecutar; scratch resincronizado=1 "
-                                 "slots_liberados=" + std::to_string(freed));
-                }
-            }
-        }
         s->emuUploadSlots.clear();
         s->emuDevice = nullptr;
         s->emuScratchRecorded = false;
@@ -4163,13 +4196,16 @@ void OnClReset(void* cl) noexcept {
     }
 }
 
+void OnClReset(void* cl) noexcept { CleanupEmuClUnsubmitted(cl); }
+void OnClDestroyed(void* cl) noexcept { CleanupEmuClUnsubmitted(cl); }
+
 void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12CommandList* const* lists,
                                PFN_QueueExecuteCommandLists orig) noexcept {
     bool origCalled = false;
     try {
         std::vector<UploadSlotRef> slots;
         std::vector<track::ClState::ProfSample> profSamples;
-        std::vector<uint32_t> topoRbSlots;
+        std::vector<TopoRbHandle> topoHandles;
         std::vector<std::shared_ptr<track::ClState>> emuStates;
         std::shared_ptr<EmuDevice> d;
         if (queue && lists && numLists) {
@@ -4186,12 +4222,22 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
                     profSamples.insert(profSamples.end(), s->profSamples.begin(), s->profSamples.end());
                 }
                 if (hasTopoRb) {
-                    topoRbSlots.insert(topoRbSlots.end(), s->topoRbSlots.begin(), s->topoRbSlots.end());
+                    topoHandles.reserve(topoHandles.size() + s->topoRbSlots.size());
+                    for (const auto& h : s->topoRbSlots) {
+                        topoHandles.push_back(TopoRbHandle{h.first, h.second});
+                    }
                 }
                 emuStates.push_back(s);
             }
         }
-        if (!d || !d->fence || (slots.empty() && profSamples.empty() && topoRbSlots.empty())) {
+        // Requiere recordMu tomado.
+        auto discardTopoUnsubmittedLocked = [&](EmuDevice& dev) {
+            for (const TopoRbHandle& h : topoHandles) {
+                (void)dev.topoCompactor.rbSlots.DiscardUnsubmitted(h.slot, h.token);
+            }
+            for (auto& st : emuStates) st->topoRbSlots.clear();
+        };
+        if (!d || !d->fence || (slots.empty() && profSamples.empty() && topoHandles.empty())) {
             if (orig) orig(queue, numLists, lists);
             origCalled = true;
             return;
@@ -4234,6 +4280,11 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
             if (g_multiQueueLog.Allow()) {
                 Diag("warn", "emu: multi-cola deshabilitado; slots reservados se liberaran en Reset via ownerGen");
             }
+            // Hito 10: los slots topo no enviados se descartan limpiamente.
+            if (!topoHandles.empty()) {
+                std::lock_guard<std::mutex> rl(d->recordMu);
+                discardTopoUnsubmittedLocked(*d);
+            }
         }
         if (!disabled) {
             std::lock_guard<std::mutex> rl(d->recordMu);
@@ -4264,12 +4315,31 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
                 snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(hr));
                 Diag("warn", std::string("emu: Signal de fence de upload fallo hr=") + hrb);
             }
-            if (!topoRbSlots.empty()) {
-                std::lock_guard<std::mutex> rl(d->recordMu);
-                for (uint32_t rbSlot : topoRbSlots) {
-                    if (rbSlot < d->topoCompactor.rbFence.size()) {
-                        d->topoCompactor.rbFence[rbSlot] = signalValue;
+            if (!topoHandles.empty()) {
+                if (d->topoFence) {
+                    // Fence propia del TopologyCache (monotonica, bajo submitMu).
+                    const uint64_t topoVal = ++d->topoFenceNext;
+                    const HRESULT thr = queue ? queue->Signal(d->topoFence.Get(), topoVal) : E_FAIL;
+                    if (SUCCEEDED(thr)) {
+                        std::lock_guard<std::mutex> rl(d->recordMu);
+                        for (const TopoRbHandle& h : topoHandles) {
+                            (void)d->topoCompactor.rbSlots.MarkSubmitted(h.slot, h.token, topoVal);
+                        }
+                        for (auto& st : emuStates) st->topoRbSlots.clear();
+                    } else {
+                        if (g_topoSignalFailLog.Allow()) {
+                            char hrb[24];
+                            snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(thr));
+                            Diag("warn", std::string("emu: Signal de fence de TopologyCache fallo hr=") + hrb);
+                        }
+                        // Signal fallido: los slots no llegaran a submitted;
+                        // descartarlos limpiamente y limpiar las listas de las CL.
+                        std::lock_guard<std::mutex> rl(d->recordMu);
+                        discardTopoUnsubmittedLocked(*d);
                     }
+                } else {
+                    std::lock_guard<std::mutex> rl(d->recordMu);
+                    discardTopoUnsubmittedLocked(*d);
                 }
             }
             if (ProfileGpuEnabled()) {
@@ -4438,6 +4508,11 @@ bool BuildCompactEntrySource(const char* entry, std::string& out) {
 bool EnsureTopoCompactor(EmuDevice& d, const EmuClOps& ops) {
     if (d.topoCompactor.tried) return d.topoCompactor.ok;
     d.topoCompactor.tried = true;
+    if (!d.topoFence) {
+        if (g_topoCompactorFailLog.Allow())
+            Diag("warn", "emu: topo compactor sin fence propia (topoFence nula); compactacion omitida fail-safe");
+        return false;
+    }
 #if defined(MESH_HYBRID_WITH_DXIL) && defined(MESH_HYBRID_WITH_DXC)
     try {
         if (!d.dev || !ops.createComputePso || !ops.createRootSignature || !ops.createBuffer) {
@@ -4546,8 +4621,7 @@ bool EnsureTopoCompactor(EmuDevice& d, const EmuClOps& ops) {
         } else if (rawRb) {
             rawRb->Release();
         }
-        d.topoCompactor.rbFence.assign(COMPACT_MAX_COUNT_SLOTS, ~0ull);
-        d.topoCompactor.nextRbSlot = 0;
+        d.topoCompactor.rbSlots.Reset();
         d.topoCompactor.ok = true;
         return true;
     } catch (...) {
@@ -4866,10 +4940,10 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                         dp->topoCache.SyncGlobalInvalidations();
                         ID3D12GraphicsCommandList* cl = static_cast<ID3D12GraphicsCommandList*>(self);
                         ID3D12CommandSignature* drawSigPtr = dp->drawIndexedSig.Get();
-                        const uint64_t completedFv = dp->fence ? dp->fence->GetCompletedValue() : 0ull;
                         const uint64_t depsHash = keyRes->hash;
                         const bool needCompact = !deps.noDegenerates;
                         bool handledAll = true;
+                        bool emittedAny = false;
                         for (UINT oz = 0; oz < z && handledAll; oz += czT) {
                             for (UINT oy = 0; oy < y && handledAll; oy += cyT) {
                                 for (UINT ox = 0; ox < x; ox += cxT) {
@@ -4888,18 +4962,19 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     const UINT off6[6] = {ox, oy, oz, nx, ny, nz};
                                     TopoGpuEntry* hitEntry = dp->topoCache.Get(key);
                                     if (hitEntry) {
-                                        // Promocion asincrona del conteo tras completar el fence del miss.
+                                        // Promocion asincrona (sin esperas): solo si el slot
+                                        // fue enviado y su fence propia completo.
                                         if (!hitEntry->resolvedIndexCount.has_value() &&
                                             hitEntry->pendingRb.has_value()) {
-                                            const uint32_t rbSlot = hitEntry->pendingRb->first;
-                                            if (rbSlot < dp->topoCompactor.rbFence.size()) {
-                                                const uint64_t readyFv = dp->topoCompactor.rbFence[rbSlot];
-                                                if (readyFv != ~0ull && completedFv >= readyFv &&
-                                                    dp->topoCompactor.countRbPtr) {
-                                                    const uint32_t cnt = dp->topoCompactor.countRbPtr[rbSlot];
-                                                    hitEntry->resolvedIndexCount = cnt;
-                                                    hitEntry->pendingRb.reset();
-                                                }
+                                            const uint64_t completedTopoFv =
+                                                dp->topoFence ? dp->topoFence->GetCompletedValue() : 0ull;
+                                            bool stale = false;
+                                            const bool promoted = TryPromotePendingRb(
+                                                *hitEntry, dp->topoCompactor.rbSlots,
+                                                dp->topoCompactor.countRbPtr, completedTopoFv, &stale);
+                                            if (!promoted && stale && g_topoRbStaleLog.Allow()) {
+                                                Diag("warn", "emu: TopologyCache pendingRb obsoleto (slot "
+                                                             "reciclado/reset); se usa conteo sin compactar");
                                             }
                                         }
                                         const uint64_t ibVa = hitEntry->ibVa;
@@ -4956,13 +5031,23 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                             resolved.has_value() ? *resolved
                                                                  : static_cast<uint32_t>(maxIndices64);
                                         ops.drawIndexedInstanced(cl, drawCnt, 1, 0, 0, 0);
-                                        if (mh::CaptureIsEnabled() || g_topoCacheLog.Allow()) {
-                                            std::string cntStr = resolved.has_value()
-                                                ? ("Some(" + std::to_string(*resolved) + ")")
-                                                : std::string("None");
-                                            Diag("info",
-                                                 std::string("emu: DispatchMesh emulado variant=FAST topo_cache=hit compact=") +
-                                                     (needCompact ? "true" : "false") + " count=" + cntStr);
+                                        emittedAny = true;
+                                        {
+                                            const bool cap = mh::CaptureIsEnabled();
+                                            if (cap || g_topoCacheLog.Allow()) {
+                                                std::string cntStr = resolved.has_value()
+                                                    ? ("Some(" + std::to_string(*resolved) + ")")
+                                                    : std::string("None");
+                                                std::string msg =
+                                                    std::string("emu: DispatchMesh emulado variant=FAST topo_cache=hit compact=") +
+                                                    (needCompact ? "true" : "false") + " count=" + cntStr;
+                                                if (cap) {
+                                                    const uint64_t seq =
+                                                        g_topoCacheSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+                                                    msg += " seq=" + std::to_string(seq);
+                                                }
+                                                Diag("info", msg);
+                                            }
                                         }
                                         continue;
                                     }
@@ -5038,7 +5123,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     s->emuDevice = dp->key;
                                     track::SetEmuActive(*s, true);
                                     std::optional<uint32_t> resolvedCnt;
-                                    std::optional<std::pair<uint32_t, uint64_t>> pendingRb;
+                                    std::optional<TopoRbHandle> pendingRb;
 
                                     ops.setComputeRootSignature(cl, e->computeRs);
                                     BindRootArgsImpl(cl, ops, s->gfx, false);
@@ -5118,18 +5203,23 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         ops.resourceBarrier(cl, 1, &tbIb);
 
                                         // Readback asincrono de 4 B (live_index_count).
-                                        if (dp->topoCompactor.countRb) {
-                                            const uint32_t rbSlot = dp->topoCompactor.nextRbSlot;
-                                            dp->topoCompactor.nextRbSlot =
-                                                (rbSlot + 1u) % COMPACT_MAX_COUNT_SLOTS;
-                                            if (rbSlot < dp->topoCompactor.rbFence.size()) {
-                                                dp->topoCompactor.rbFence[rbSlot] = ~0ull;
+                                        // Reserva un slot solo si hay libre o reclamable
+                                        // (submitted + fence completa); nunca reutiliza un
+                                        // slot con fence incompleta.
+                                        if (dp->topoCompactor.countRb && dp->topoCompactor.countRbPtr) {
+                                            const uint64_t completedTopoFv =
+                                                dp->topoFence ? dp->topoFence->GetCompletedValue() : 0ull;
+                                            TopoRbHandle rbHandle{};
+                                            if (dp->topoCompactor.rbSlots.Reserve(completedTopoFv, &rbHandle)) {
+                                                ops.copyBufferRegion(cl, dp->topoCompactor.countRb.Get(),
+                                                                     static_cast<UINT64>(rbHandle.slot) * 4ull,
+                                                                     ibRes.Get(), argsOff, 4);
+                                                s->topoRbSlots.emplace_back(rbHandle.slot, rbHandle.token);
+                                                pendingRb = rbHandle;
+                                            } else if (g_topoRbFullLog.Allow()) {
+                                                Diag("warn", "emu: TopologyCache sin slots de readback reservables; "
+                                                             "se usa conteo sin compactar");
                                             }
-                                            ops.copyBufferRegion(cl, dp->topoCompactor.countRb.Get(),
-                                                                 static_cast<UINT64>(rbSlot) * 4ull,
-                                                                 ibRes.Get(), argsOff, 4);
-                                            s->topoRbSlots.push_back(rbSlot);
-                                            pendingRb = std::make_pair(rbSlot, 0ull);
                                         }
                                     }
 
@@ -5153,6 +5243,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         ? *resolvedCnt
                                         : static_cast<uint32_t>(maxIndices64);
                                     ops.drawIndexedInstanced(cl, drawCnt, 1, 0, 0, 0);
+                                    emittedAny = true;
 
                                     s->emuBoundComputeRs = nullptr;
                                     s->emuBoundGfxRs = e->gfxRs;
@@ -5177,16 +5268,34 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     dp->topoCache.Insert(key, std::move(newEntry), keyRes->trackedVas,
                                                          deps.hasTableDep, allocBytes + 256ull,
                                                          CurrentInvSnapshot());
-                                    if (mh::CaptureIsEnabled() || g_topoCacheLog.Allow()) {
-                                        Diag("info",
-                                             std::string("emu: DispatchMesh emulado variant=FAST topo_cache=miss compact=") +
-                                                 (needCompact ? "true" : "false") +
-                                                 " bytes=" + std::to_string(allocBytes));
+                                    {
+                                        const bool cap = mh::CaptureIsEnabled();
+                                        if (cap || g_topoCacheLog.Allow()) {
+                                            std::string msg =
+                                                std::string("emu: DispatchMesh emulado variant=FAST topo_cache=miss compact=") +
+                                                (needCompact ? "true" : "false") +
+                                                " bytes=" + std::to_string(allocBytes);
+                                            if (cap) {
+                                                const uint64_t seq =
+                                                    g_topoCacheSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+                                                msg += " seq=" + std::to_string(seq);
+                                            }
+                                            Diag("info", msg);
+                                        }
                                     }
                                 }
                             }
                         }
                         if (handledAll) return true;
+                        if (emittedAny) {
+                            // Fallo tardio tras emitir >=1 chunk: NO caer a la ruta
+                            // generica (evita un segundo draw parcial).
+                            if (g_topoPartialLog.Allow()) {
+                                Diag("warn", "emu: DispatchMesh Tier-0 Indexed fallo parcial tras emitir chunks; "
+                                             "sin fallback (evita doble draw)");
+                            }
+                            return true;
+                        }
                     }
                 }
             }

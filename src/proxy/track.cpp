@@ -1105,6 +1105,22 @@ void OnCmdClose(void* cl) {
     } catch (...) {
     }
 }
+void OnCmdDestroyed(void* cl) noexcept {
+    if (!cl) return;
+    try {
+        std::unique_lock<std::shared_mutex> lk(g_clMu);
+        g_cl.erase(cl);
+        // Limpia tambien la ventana FIFO para no dejar entradas pendientes de
+        // este puntero (la reutilizacion de direccion queda protegida por id).
+        for (auto it = g_clOrder.begin(); it != g_clOrder.end();) {
+            if (it->first == cl)
+                it = g_clOrder.erase(it);
+            else
+                ++it;
+        }
+    } catch (...) {
+    }
+}
 void OnCmdSetPso(void* cl, void* pso) {
     try {
         if (auto s = FindCl(cl)) {

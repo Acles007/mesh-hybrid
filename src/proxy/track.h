@@ -151,8 +151,9 @@ struct ClState {
         bool fused = false;
     };
     std::vector<ProfSample> profSamples;
-    // Hito 9 (Bloque 2): slots de readback asincrono del TopologyCache.
-    std::vector<uint32_t> topoRbSlots;
+    // Hito 9 (Bloque 2): slots de readback asincrono del TopologyCache
+    // (slot, token de generacion) reservados por esta grabacion.
+    std::vector<std::pair<uint32_t, uint64_t>> topoRbSlots;
 
     void bump() { ++stateVer; }
 
@@ -229,6 +230,7 @@ void OnUavCreated(ID3D12Resource* res, const D3D12_UNORDERED_ACCESS_VIEW_DESC* d
 void OnCmdReset(void* cl, void* pso);
 void OnCmdClearState(void* cl, void* pso);
 void OnCmdClose(void* cl);
+void OnCmdDestroyed(void* cl) noexcept;
 void OnCmdSetPso(void* cl, void* pso);
 void OnCmdSetRootSignature(void* cl, bool graphics, void* rs);
 void OnCmdRootTable(void* cl, bool graphics, UINT rootParam, uint64_t gpuHandle);
