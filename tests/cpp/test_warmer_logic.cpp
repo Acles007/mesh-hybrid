@@ -73,6 +73,19 @@ void TestCli() {
         Check(ParseCli(W({L"--emit-sample-rs", L"out"}), o, err) == CliResult::Ok && o.emitSampleRs &&
                   o.emitSampleRsDir == L"out",
               "CLI emit-sample-rs");
+        Check(!o.d3d12Debug && !o.d3d12DebugSmoke, "CLI d3d12 debug flags defaults off");
+        Check(ParseCli(W({L"--d3d12-debug", L"--d3d12-debug-smoke"}), o, err) == CliResult::Ok &&
+                  o.d3d12Debug && o.d3d12DebugSmoke,
+              "CLI d3d12-debug y d3d12-debug-smoke");
+        Check(UsageText().find("--d3d12-debug") != std::string::npos &&
+                  UsageText().find("--d3d12-debug-smoke") != std::string::npos,
+              "UsageText d3d12 debug flags");
+        Check(ParseDebugEnvValue("1") && !ParseDebugEnvValue("0") && !ParseDebugEnvValue("") &&
+                  !ParseDebugEnvValue(nullptr) && !ParseDebugEnvValue("11"),
+              "MESH_HYBRID_WARMER_DEBUG solo 1 activa");
+        Check(ShouldEnableD3D12Debug(true, "0") && ShouldEnableD3D12Debug(false, "1") &&
+                  !ShouldEnableD3D12Debug(false, "0") && !ShouldEnableD3D12Debug(false, nullptr),
+              "ShouldEnableD3D12Debug flag/env");
         Check(ParseCli(W({L"--pso-cache", L"cache\\pso_cache.bin"}), o, err) == CliResult::Ok &&
                   o.psoCache == L"cache\\pso_cache.bin",
               "CLI pso-cache");
@@ -667,6 +680,16 @@ void TestFailureAndReportJson() {
     r.psosFailed = 1;
     r.prepareConverted = 1;
     r.prepareFailed = 0;
+    r.d3d12CorePath = "C:\\x\\D3D12\\D3D12Core.dll";
+    r.d3d12CoreVersion = "1.618.3.0";
+    r.d3d12Debug = true;
+    r.d3d12DebugLayer = true;
+    r.d3d12DebugStatus = "enabled; infoqueue_attached";
+    r.d3d12DebugMessages.push_back("severity=ERROR id=1423 desc=bad");
+    r.d3d12InfoQueueErrors = 1;
+    r.d3d12InfoQueueWarnings = 2;
+    r.d3d12InfoQueueMessages = 3;
+    r.d3d12SdkStatus = "exports_enabled";
     r.totalTimeMs = 25;
     r.warning = "no_bundles";
     ReportFailedEntry fe;
@@ -693,6 +716,29 @@ void TestFailureAndReportJson() {
     r.jobs.push_back(je);
     const std::string rj = BuildReportJson(r);
     Check(rj.find("\"exe_name\":\"Game \\\"X\\\"\\\\y\\n.exe\"") != std::string::npos, "report JSON exe_name escapado");
+    Check(rj.find("\"d3d12_core_path\":\"C:\\\\x\\\\D3D12\\\\D3D12Core.dll\"") != std::string::npos,
+          "report JSON d3d12_core_path");
+    Check(rj.find("\"d3d12_core_version\":\"1.618.3.0\"") != std::string::npos, "report JSON d3d12_core_version");
+    Check(rj.find("\"d3d12_debug\":true") != std::string::npos &&
+              rj.find("\"d3d12_debug_layer\":true") != std::string::npos,
+          "report JSON d3d12_debug/debug_layer");
+    Check(rj.find("\"d3d12_debug_messages\":[\"severity=ERROR id=1423 desc=bad\"]") != std::string::npos,
+          "report JSON d3d12_debug_messages");
+    Check(rj.find("\"d3d12_infoqueue_errors\":1") != std::string::npos &&
+              rj.find("\"d3d12_infoqueue_messages\":3") != std::string::npos &&
+              rj.find("\"d3d12_infoqueue_warnings\":2") != std::string::npos,
+          "report JSON d3d12_infoqueue contadores");
+    Check(rj.find("\"d3d12_sdk_status\":\"exports_enabled\"") != std::string::npos,
+          "report JSON d3d12_sdk_status");
+    Check(rj.find("\"d3d12_core_path\"") < rj.find("\"d3d12_core_version\"") &&
+              rj.find("\"d3d12_core_version\"") < rj.find("\"d3d12_debug\"") &&
+              rj.find("\"d3d12_debug\"") < rj.find("\"d3d12_debug_layer\"") &&
+              rj.find("\"d3d12_debug_layer\"") < rj.find("\"d3d12_debug_messages\"") &&
+              rj.find("\"d3d12_debug_messages\"") < rj.find("\"d3d12_debug_status\"") &&
+              rj.find("\"d3d12_debug_status\"") < rj.find("\"d3d12_infoqueue_errors\"") &&
+              rj.find("\"d3d12_infoqueue_warnings\"") < rj.find("\"d3d12_sdk_status\"") &&
+              rj.find("\"d3d12_sdk_status\"") < rj.find("\"dry_run\""),
+          "report JSON d3d12 claves ordenadas");
     Check(rj.find("\"adapter\":\"MockGPU\\t1\"") != std::string::npos, "report JSON adapter escapado");
     Check(rj.find("\"psos_compiled\":0") != std::string::npos &&
               rj.find("\"psos_failed\":1") != std::string::npos &&

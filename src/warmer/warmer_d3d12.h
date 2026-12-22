@@ -58,9 +58,58 @@ struct D3DWarmResult {
     uint32_t metaIndexBlobs = 0;
     uint64_t metaIndexBytes = 0;
     std::string metaIndexError;
+    // Hotfix v0.10.3 (Issue #2): runtime Agility + Debug Layer/InfoQueue.
+    std::string d3d12CorePath;
+    std::string d3d12CoreVersion;
+    bool debugRequested = false;
+    bool debugLayerAvailable = false;
+    std::string debugStatus;
+    std::vector<std::string> debugMessages;
+    uint64_t infoQueueErrors = 0;
+    uint64_t infoQueueWarnings = 0;
+    uint64_t infoQueueMessages = 0;
+    std::string sdkStatus;
     std::vector<JobOutcome> outcomes;
     uint64_t schedulerTimeMs = 0;
 };
+
+// Estado del Agility SDK configurado para este proceso (exports del EXE +
+// SetSDKVersion solo como override con diagnostico).
+struct AgilitySdkStatus {
+    bool requested = false;
+    bool exportsEnabled = false;
+    bool corePresent = false;
+    std::string sdkPath;
+    std::string status = "not_requested";
+};
+
+// Fija D3D12SDKVersion/D3D12SDKPath exportados antes de cargar/usar d3d12.dll.
+// Sin peticion explicita (o sin D3D12Core.dll) neutraliza los exports para
+// degradar al runtime inbox sin romper ejecuciones sin Agility.
+void ConfigureAgilitySdkExports(const WarmerOptions& opts, const std::wstring& exeDir) noexcept;
+AgilitySdkStatus GetAgilitySdkStatus() noexcept;
+
+// Smoke interno opt-in (--d3d12-debug-smoke): crea device (Agility si aplica),
+// root signature minima y un PSO compute trivial con Debug Layer/InfoQueue.
+struct D3DSmokeResult {
+    bool skipped = false;
+    bool ok = false;
+    std::string skipReason;
+    std::string error;
+    std::string adapter;
+    bool debugRequested = false;
+    bool debugLayerAvailable = false;
+    std::string debugStatus;
+    std::vector<std::string> debugMessages;
+    uint64_t infoQueueErrors = 0;
+    uint64_t infoQueueWarnings = 0;
+    uint64_t infoQueueMessages = 0;
+    std::string corePath;
+    std::string coreVersion;
+    std::string sdkStatus;
+};
+
+bool RunD3D12DebugSmoke(const WarmerOptions& opts, const std::wstring& exeDir, D3DSmokeResult& out) noexcept;
 
 // --emit-sample-rs: serializa la root signature canonica del sample
 // MeshletRender (CBV(b0), RootConstants(b1,2), SRV(t0..t3)) y sus variantes

@@ -902,6 +902,77 @@ bool ShouldHookCommandListType(uint32_t) noexcept {
     return true;
 }
 
+namespace {
+
+inline bool GuidEquals(const GuidValue& a, const GuidValue& b) noexcept {
+    return a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 &&
+           std::memcmp(a.data4, b.data4, sizeof(a.data4)) == 0;
+}
+
+constexpr GuidValue kIidIUnknown{0x00000000u, 0x0000u, 0x0000u, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+constexpr GuidValue kIidId3d12Object{0xc4fec28fu, 0x7966u, 0x4e95u,
+                                     {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}};
+constexpr GuidValue kIidId3d12DeviceChild{0x905db94bu, 0xa00cu, 0x4140u,
+                                          {0x9d, 0xf5, 0x2b, 0x64, 0xca, 0x9e, 0xa3, 0x57}};
+constexpr GuidValue kIidId3d12CommandList{0x7116d91cu, 0xe7e4u, 0x47ceu,
+                                          {0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5}};
+
+constexpr GuidValue kIidId3d12Device{0x189819f1u, 0x1db6u, 0x4b57u,
+                                     {0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7}};
+constexpr GuidValue kIidId3d12Device1{0x77acce80u, 0x638eu, 0x4e65u,
+                                      {0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e}};
+constexpr GuidValue kIidId3d12Device2{0x30baa41eu, 0xb15bu, 0x475cu,
+                                      {0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28}};
+constexpr GuidValue kIidId3d12Device3{0x81dadc15u, 0x2badu, 0x4392u,
+                                      {0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98}};
+constexpr GuidValue kIidId3d12Device4{0xe865df17u, 0xa9eeu, 0x46f9u,
+                                      {0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5}};
+constexpr GuidValue kIidId3d12Device5{0x8b4f173bu, 0x2feau, 0x4b80u,
+                                      {0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d}};
+constexpr GuidValue kIidId3d12Device6{0xc70b221bu, 0x40e4u, 0x4a17u,
+                                      {0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc}};
+constexpr GuidValue kIidId3d12Device7{0x5c014b53u, 0x68a1u, 0x4b9bu,
+                                      {0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b}};
+constexpr GuidValue kIidId3d12Device8{0x9218e6bbu, 0xf944u, 0x4f7eu,
+                                      {0xa7, 0x5c, 0xb1, 0xb2, 0xc7, 0xb7, 0x01, 0xf3}};
+constexpr GuidValue kIidId3d12Device9{0x4c80e962u, 0xf032u, 0x4f60u,
+                                      {0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c}};
+constexpr GuidValue kIidId3d12Device10{0x517f8718u, 0xaa66u, 0x49f9u,
+                                       {0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31}};
+constexpr GuidValue kIidId3d12Device11{0x5405c344u, 0xd457u, 0x444eu,
+                                       {0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39}};
+constexpr GuidValue kIidId3d12Device12{0x5af5c532u, 0x4c91u, 0x4cd0u,
+                                       {0xb5, 0x41, 0x15, 0xa4, 0x05, 0x39, 0x5f, 0xc5}};
+constexpr GuidValue kIidId3d12Device13{0x14eecffcu, 0x4df8u, 0x40f7u,
+                                       {0xa1, 0x18, 0x5c, 0x81, 0x6f, 0x45, 0x69, 0x5e}};
+constexpr GuidValue kIidId3d12Device14{0x5f6e592du, 0xd895u, 0x44c2u,
+                                       {0x8e, 0x4a, 0x88, 0xad, 0x49, 0x26, 0xd3, 0x23}};
+constexpr GuidValue kIidId3d12Device15{0x76cff76fu, 0x1e9bu, 0x4450u,
+                                       {0x8c, 0xdc, 0x34, 0xf1, 0xaf, 0x78, 0x8e, 0x5b}};
+constexpr GuidValue kIidId3d12Device16{0xb34a50ddu, 0xe102u, 0x428fu,
+                                       {0x82, 0xa0, 0x82, 0x29, 0x4a, 0x27, 0xbb, 0xe6}};
+constexpr GuidValue kIidId3d12Device17{0x42f64b44u, 0x6264u, 0x4a04u,
+                                       {0xb6, 0x44, 0x34, 0xff, 0x8d, 0x28, 0x0c, 0x1a}};
+
+}  // namespace
+
+bool RiidIsDeviceQi(const GuidValue& iid) noexcept {
+    return GuidEquals(iid, kIidId3d12Device) || GuidEquals(iid, kIidId3d12Device1) ||
+           GuidEquals(iid, kIidId3d12Device2) || GuidEquals(iid, kIidId3d12Device3) ||
+           GuidEquals(iid, kIidId3d12Device4) || GuidEquals(iid, kIidId3d12Device5) ||
+           GuidEquals(iid, kIidId3d12Device6) || GuidEquals(iid, kIidId3d12Device7) ||
+           GuidEquals(iid, kIidId3d12Device8) || GuidEquals(iid, kIidId3d12Device9) ||
+           GuidEquals(iid, kIidId3d12Device10) || GuidEquals(iid, kIidId3d12Device11) ||
+           GuidEquals(iid, kIidId3d12Device12) || GuidEquals(iid, kIidId3d12Device13) ||
+           GuidEquals(iid, kIidId3d12Device14) || GuidEquals(iid, kIidId3d12Device15) ||
+           GuidEquals(iid, kIidId3d12Device16) || GuidEquals(iid, kIidId3d12Device17);
+}
+
+bool RiidIsHookableClQi(const GuidValue& iid) noexcept {
+    return !(GuidEquals(iid, kIidIUnknown) || GuidEquals(iid, kIidId3d12Object) ||
+             GuidEquals(iid, kIidId3d12DeviceChild) || GuidEquals(iid, kIidId3d12CommandList));
+}
+
 void* SanitizeInitialPsoForDriver(void* pso, bool isEmuPso) noexcept {
     return (pso != nullptr && !isEmuPso) ? pso : nullptr;
 }

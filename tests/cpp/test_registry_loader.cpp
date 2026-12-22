@@ -1346,16 +1346,21 @@ int test_hito9_proxy_core_main();
 int test_hito9_dxil_main();
 int test_hito9_topo_cache_main();
 int test_hito10_v0102_main();
+int test_hotfix_v0103_hooks_main();
+int test_hotfix_v0103_gpu_hooks_main();
+int test_warmer_debug_smoke_main();
 int test_warmer_logic_main();
 int test_log_sync_main();
 
 int main(int argc, char** argv) {
     if (argc >= 2) {
+        if (std::strcmp(argv[1], "--gpu-hooks") == 0) return test_hotfix_v0103_gpu_hooks_main();
+        if (std::strcmp(argv[1], "--warmer-debug-smoke") == 0) return test_warmer_debug_smoke_main();
         if (std::strcmp(argv[1], "--dump-registry") == 0 && argc == 3) {
             const std::wstring path = WidenArg(argv[2]);
             return DumpRegistry(path.c_str());
         }
-        std::fprintf(stderr, "uso: mesh_registry_tests [--dump-registry <path>]\n");
+        std::fprintf(stderr, "uso: mesh_registry_tests [--gpu-hooks | --dump-registry <path>]\n");
         return 2;
     }
     int rc = test_proxy_utils_main();
@@ -1379,6 +1384,8 @@ int main(int argc, char** argv) {
     rc = test_hito9_topo_cache_main();
     if (rc != 0) return rc;
     rc = test_hito10_v0102_main();
+    if (rc != 0) return rc;
+    rc = test_hotfix_v0103_hooks_main();
     if (rc != 0) return rc;
     rc = test_warmer_logic_main();
     if (rc != 0) return rc;

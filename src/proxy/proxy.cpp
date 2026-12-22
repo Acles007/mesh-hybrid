@@ -465,7 +465,8 @@ bool ShouldDeferRealLoad() {
 // un slot puede estar parcheado en varias vtables distintas (p.ej. wrappers de
 // capa de debug); el original se busca por la vtable del objeto.
 // ---------------------------------------------------------------------------
-constexpr int kMaxVtables = 16;
+constexpr int kMaxVtables = 128;
+static_assert(kMaxVtables >= 128, "SlotTab debe cubrir al menos 128 vtables (paridad Rust MAX_VTABLES)");
 struct SlotTab {
     void** vt[kMaxVtables] = {};
     void* fn[kMaxVtables] = {};
@@ -477,6 +478,122 @@ struct SlotTab {
 
 std::mutex g_hookMu;
 std::atomic<bool> g_slotOverflowWarned{false};
+std::atomic<uint64_t> g_slotOverflowCount{0};
+
+// Filtros de QueryInterface (paridad Rust riid_is_device_qi / riid_is_hookable_cl_qi).
+mh::emu::GuidValue ToGuidValue(REFGUID g) noexcept {
+    mh::emu::GuidValue v{};
+    static_assert(sizeof(v) == sizeof(GUID), "GuidValue debe coincidir con GUID");
+    std::memcpy(&v, &g, sizeof v);
+    return v;
+}
+
+bool RiidIsDeviceQi(REFGUID iid) noexcept { return mh::emu::RiidIsDeviceQi(ToGuidValue(iid)); }
+bool RiidIsHookableClQi(REFGUID iid) noexcept { return mh::emu::RiidIsHookableClQi(ToGuidValue(iid)); }
+
+// Guardas de reentrancia thread_local para QueryInterface (paridad Rust
+// CL_QI_GUARD / DEV_QI_GUARD).
+thread_local bool g_clQiGuard = false;
+thread_local bool g_devQiGuard = false;
+
+struct ThreadBoolGuard {
+    bool* flag = nullptr;
+    bool prev = false;
+    explicit ThreadBoolGuard(bool& f) noexcept : flag(&f), prev(f) { f = true; }
+    ~ThreadBoolGuard() {
+        if (flag) *flag = prev;
+    }
+    ThreadBoolGuard(const ThreadBoolGuard&) = delete;
+    ThreadBoolGuard& operator=(const ThreadBoolGuard&) = delete;
+};
+
+inline void* VtablePtrOf(void* obj) noexcept { return obj ? *reinterpret_cast<void**>(obj) : nullptr; }
+
+inline void ReleaseComRaw(void* obj) noexcept {
+    if (!obj) return;
+    static_cast<IUnknown*>(obj)->Release();
+}
+
+// QI con guarda activa (evita recursion del post-hook de QueryInterface).
+void* ClQiGuarded(void* obj, REFIID iid) noexcept {
+    if (!obj) return nullptr;
+    ThreadBoolGuard guard(g_clQiGuard);
+    void* out = nullptr;
+    if (SUCCEEDED(static_cast<IUnknown*>(obj)->QueryInterface(iid, &out)) && out) return out;
+    return nullptr;
+}
+
+void* DevQiGuarded(void* obj, REFIID iid) noexcept {
+    if (!obj) return nullptr;
+    ThreadBoolGuard guard(g_devQiGuard);
+    void* out = nullptr;
+    if (SUCCEEDED(static_cast<IUnknown*>(obj)->QueryInterface(iid, &out)) && out) return out;
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.3: MESH_HYBRID_TRACE_CL=1 (paridad Rust trace_cl_enabled /
+// emit_cl_trace). Apagado: solo una carga atomica + rama; sin I/O ni allocs.
+// ---------------------------------------------------------------------------
+std::atomic<int> g_traceClState{0};  // 0 = sin resolver, 1 = off, 2 = on
+std::mutex g_traceClStateMu;
+std::mutex g_traceClFileMu;
+
+bool TraceClEnabled() noexcept {
+    int s = g_traceClState.load(std::memory_order_acquire);
+    if (s != 0) return s == 2;
+    try {
+        std::lock_guard<std::mutex> lk(g_traceClStateMu);
+        s = g_traceClState.load(std::memory_order_relaxed);
+        if (s == 0) {
+            char v[16]{};
+            const DWORD n = GetEnvironmentVariableA("MESH_HYBRID_TRACE_CL", v, static_cast<DWORD>(sizeof v));
+            const bool on = (n == 1 && v[0] == '1');
+            s = on ? 2 : 1;
+            g_traceClState.store(s, std::memory_order_release);
+        }
+        return s == 2;
+    } catch (...) {
+        return false;
+    }
+}
+
+void ResetTraceClStateForTest() noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(g_traceClStateMu);
+        g_traceClState.store(0, std::memory_order_release);
+    } catch (...) {
+    }
+}
+
+void EmitClTrace(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAfter, uint32_t type, bool hasList6,
+                 bool hasList7, bool hooked) noexcept {
+    if (!TraceClEnabled() || !event) return;
+    try {
+        const std::wstring& logDir = mh::LogDir();
+        if (logDir.empty()) return;
+        char line[512];
+        const int n = std::snprintf(
+            line, sizeof line,
+            "{\"type\":\"cl_trace\",\"event\":\"%s\",\"cl\":\"0x%llx\",\"vtable_before\":\"0x%llx\","
+            "\"vtable_after\":\"0x%llx\",\"type\":%u,\"has_list6\":%s,\"has_list7\":%s,\"hooked\":%s}\n",
+            event, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cl)),
+            static_cast<unsigned long long>(vtBefore), static_cast<unsigned long long>(vtAfter),
+            static_cast<unsigned>(type), hasList6 ? "true" : "false", hasList7 ? "true" : "false",
+            hooked ? "true" : "false");
+        if (n <= 0 || n >= static_cast<int>(sizeof line)) return;
+        std::lock_guard<std::mutex> lk(g_traceClFileMu);
+        const std::wstring path = logDir + L"\\capture.jsonl";
+        HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+        DWORD wrote = 0;
+        WriteFile(h, line, static_cast<DWORD>(n), &wrote, nullptr);
+        CloseHandle(h);
+    } catch (...) {
+    }
+}
 
 void* OrigFor(SlotTab& t, void* self) {
     if (!self) return nullptr;
@@ -524,6 +641,7 @@ void HookSlot(SlotTab& t, void* obj, int slot, void* hook) {
         for (int i = 0; i < n; ++i)
             if (t.vt[i] == vt) return;
         if (n >= kMaxVtables) {
+            g_slotOverflowCount.fetch_add(1, std::memory_order_acq_rel);
             overflow = true;
         } else if (vt[slot] == hook) {
             return;
@@ -541,7 +659,7 @@ void HookSlot(SlotTab& t, void* obj, int slot, void* hook) {
     if (overflow) {
         bool expect = false;
         if (g_slotOverflowWarned.compare_exchange_strong(expect, true))
-            mh::DiagLog("warn", "SlotTab: mas de 16 vtables; vtables extra no se hookean");
+            mh::DiagLog("warn", "SlotTab: mas de 128 vtables; vtables extra no se hookean");
     }
 }
 
@@ -633,6 +751,7 @@ enum ClSlot {
     kClBeginRenderPass = 68,  // ID3D12GraphicsCommandList4
     kClEndRenderPass = 69,    // ID3D12GraphicsCommandList4
     kClDispatchMesh = 79,     // ID3D12GraphicsCommandList6
+    kClBarrier = 80,          // ID3D12GraphicsCommandList7
 };
 enum PlSlot {
     kPlStorePipeline = 8,
@@ -640,7 +759,7 @@ enum PlSlot {
     kPlLoadComputePipeline = 10,
     kPlLoadPipeline = 13,  // ID3D12PipelineLibrary1
 };
-enum { kUnknownRelease = 2 };  // IUnknown::Release
+enum { kUnknownQueryInterface = 0, kUnknownRelease = 2 };  // IUnknown::QueryInterface/Release
 enum { kQueueExecuteCommandLists = 10 };
 enum { kFactoryCreateDevice = 9, kSdkCreateDeviceFactory = 4 };
 
@@ -650,7 +769,7 @@ SlotTab t_devCreateCommandQueue, t_devCreateGraphicsPipelineState, t_devCreateCo
     t_devCreateCommittedResource, t_devCreatePlacedResource, t_devCreateReservedResource, t_devCreateCommandSignature,
     t_devCreatePipelineLibrary, t_devCreatePipelineState, t_devCreateCommandList1, t_devCreateCommittedResource1,
     t_devCreateCommittedResource2, t_devCreatePlacedResource1, t_devCreateCommandQueue1, t_qExecuteCommandLists;
-SlotTab t_clRelease, t_resRelease;
+SlotTab t_clRelease, t_resRelease, t_clQueryInterface, t_clBarrier, t_devQueryInterface;
 
 SlotTab t_plStorePipeline, t_plLoadGraphicsPipeline, t_plLoadComputePipeline, t_plLoadPipeline;
 
@@ -671,6 +790,14 @@ void HookPipelineLibrary(void* obj);
 void HookFactory(void* obj);
 void HookSdkConfig(void* obj);
 void HookCommandList(void* obj);
+HRESULT STDMETHODCALLTYPE Hk_ClQueryInterface(IUnknown* self, REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE Hk_DevQueryInterface(IUnknown* self, REFIID riid, void** ppv);
+void EnsureCommandListHooked(void* obj);
+bool TraceClEnabled() noexcept;
+void EmitClTrace(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAfter, uint32_t type, bool hasList6,
+                 bool hasList7, bool hooked) noexcept;
+void EmitClTraceSample(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAfter, uint32_t type) noexcept;
+D3D12_COMMAND_LIST_TYPE ClGetTypeSafe(void* cl) noexcept;
 
 // ---------------------------------------------------------------------------
 // Hito 10 (v0.10.1): hooks de IUnknown::Release (recursos y command lists).
@@ -1197,10 +1324,18 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandList(ID3D12Device* self, UINT nodeM
     auto* realInit = static_cast<ID3D12PipelineState*>(
         mh::emu::SanitizeInitialPsoForDriver(pInitialState, initIsEmu));
     const HRESULT hr = o(self, nodeMask, type, pCommandAllocator, realInit, riid, ppCommandList);
-    if (SUCCEEDED(hr) && ppCommandList && *ppCommandList &&
-        mh::emu::ShouldHookCommandListType(static_cast<uint32_t>(type))) {
+    if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
+        const bool trace = TraceClEnabled();
+        const uintptr_t beforeVt =
+            trace ? reinterpret_cast<uintptr_t>(VtablePtrOf(*ppCommandList)) : 0u;
+        // Todos los tipos se ofrecen a HookCommandList; decide capacidades por QI.
         HookCommandList(*ppCommandList);
         mh::track::OnCmdReset(*ppCommandList, pInitialState);
+        if (trace) {
+            EmitClTraceSample("create_command_list", *ppCommandList, beforeVt,
+                              reinterpret_cast<uintptr_t>(VtablePtrOf(*ppCommandList)),
+                              static_cast<uint32_t>(type));
+        }
     }
     return hr;
 }
@@ -1211,10 +1346,18 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandList1(ID3D12Device4* self, UINT nod
     auto o = ORIG(t_devCreateCommandList1, self, decltype(&Hk_DevCreateCommandList1));
     if (!o) return E_FAIL;
     const HRESULT hr = o(self, nodeMask, type, flags, riid, ppCommandList);
-    if (SUCCEEDED(hr) && ppCommandList && *ppCommandList &&
-        mh::emu::ShouldHookCommandListType(static_cast<uint32_t>(type))) {
+    if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
+        const bool trace = TraceClEnabled();
+        const uintptr_t beforeVt =
+            trace ? reinterpret_cast<uintptr_t>(VtablePtrOf(*ppCommandList)) : 0u;
+        // Todos los tipos se ofrecen a HookCommandList; decide capacidades por QI.
         HookCommandList(*ppCommandList);
         mh::track::OnCmdReset(*ppCommandList, nullptr);
+        if (trace) {
+            EmitClTraceSample("create_command_list1", *ppCommandList, beforeVt,
+                              reinterpret_cast<uintptr_t>(VtablePtrOf(*ppCommandList)),
+                              static_cast<uint32_t>(type));
+        }
     }
     return hr;
 }
@@ -1448,10 +1591,21 @@ inline void MaybeFlushPending(ID3D12GraphicsCommandList* self) {
 
 HRESULT STDMETHODCALLTYPE Hk_ClClose(ID3D12GraphicsCommandList* self) {
     MaybeFlushPending(self);
+    const bool trace = TraceClEnabled();
+    const uintptr_t beforeVt = trace ? reinterpret_cast<uintptr_t>(VtablePtrOf(self)) : 0u;
     auto o = ORIG(t_clClose, self, decltype(&Hk_ClClose));
     if (!o) return E_FAIL;
     const HRESULT hr = o(self);
     if (SUCCEEDED(hr)) mh::track::OnCmdClose(self);
+    // D3D12Core puede cambiar la vtable en OPEN -> CLOSED: re-hook inmediato.
+    HookCommandList(self);
+    if (trace) {
+        const uintptr_t afterVt = reinterpret_cast<uintptr_t>(VtablePtrOf(self));
+        if (beforeVt != afterVt) {
+            EmitClTraceSample("close_vtable_change", self, beforeVt, afterVt,
+                              static_cast<uint32_t>(ClGetTypeSafe(self)));
+        }
+    }
     return hr;
 }
 
@@ -1476,6 +1630,8 @@ ULONG STDMETHODCALLTYPE Hk_ClRelease(IUnknown* self) {
 
 HRESULT STDMETHODCALLTYPE Hk_ClReset(ID3D12GraphicsCommandList* self, ID3D12CommandAllocator* pAllocator,
                                      ID3D12PipelineState* pInitialState) {
+    const bool trace = TraceClEnabled();
+    const uintptr_t beforeVt = trace ? reinterpret_cast<uintptr_t>(VtablePtrOf(self)) : 0u;
     auto o = ORIG(t_clReset, self, decltype(&Hk_ClReset));
     if (!o) return E_FAIL;
     // Hito 8A/v0.10.2: nunca pasar un PSO emulado/stand-in al driver D3D12 real.
@@ -1489,6 +1645,15 @@ HRESULT STDMETHODCALLTYPE Hk_ClReset(ID3D12GraphicsCommandList* self, ID3D12Comm
         } catch (...) {
         }
         mh::track::OnCmdReset(self, pInitialState);
+        // D3D12Core puede cambiar la vtable en CLOSED -> OPEN: re-hook inmediato.
+        HookCommandList(self);
+        if (trace) {
+            const uintptr_t afterVt = reinterpret_cast<uintptr_t>(VtablePtrOf(self));
+            if (beforeVt != afterVt) {
+                EmitClTraceSample("reset_vtable_change", self, beforeVt, afterVt,
+                                  static_cast<uint32_t>(ClGetTypeSafe(self)));
+            }
+        }
     }
     return hr;
 }
@@ -1731,6 +1896,55 @@ void STDMETHODCALLTYPE Hk_ClResourceBarrier(ID3D12GraphicsCommandList* self, UIN
         if (pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && pBarriers[i].UAV.pResource)
             mh::track::OnCmdWrite(self, pBarriers[i].UAV.pResource, mh::track::kWkResourceBarrier);
     }
+}
+
+// Enhanced barriers (ID3D12GraphicsCommandList7): invalida TopologyCache ante
+// escrituras globales/buffers, igual que scan_barrier_groups en Rust.
+constexpr uint32_t kBarrierWriteAccessMask =
+    D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
+    D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_STREAM_OUTPUT |
+    D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST |
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE |
+    D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE | D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE |
+    D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE;
+
+void ScanBarrierGroups(const D3D12_BARRIER_GROUP* groups, UINT numGroups) noexcept {
+    if (!groups || numGroups == 0) return;
+    for (UINT gi = 0; gi < numGroups; ++gi) {
+        const D3D12_BARRIER_GROUP& g = groups[gi];
+        if (g.Type == D3D12_BARRIER_TYPE_GLOBAL) {
+            if (g.NumBarriers == 0 || !g.pGlobalBarriers) continue;
+            bool globalWrite = false;
+            for (UINT i = 0; i < g.NumBarriers; ++i) {
+                if ((static_cast<uint32_t>(g.pGlobalBarriers[i].AccessAfter) & kBarrierWriteAccessMask) != 0u) {
+                    globalWrite = true;
+                    break;
+                }
+            }
+            if (globalWrite) mh::emu::NotifyResourceMutated(0);
+        } else if (g.Type == D3D12_BARRIER_TYPE_BUFFER) {
+            if (g.NumBarriers == 0 || !g.pBufferBarriers) continue;
+            for (UINT i = 0; i < g.NumBarriers; ++i) {
+                if (g.pBufferBarriers[i].pResource)
+                    mh::emu::NotifyResourceMutated(reinterpret_cast<uintptr_t>(g.pBufferBarriers[i].pResource));
+            }
+        }
+    }
+}
+
+void STDMETHODCALLTYPE Hk_ClBarrier(ID3D12GraphicsCommandList7* self, UINT NumBarrierGroups,
+                                    const D3D12_BARRIER_GROUP* pBarrierGroups) {
+    MaybeFlushPending(static_cast<ID3D12GraphicsCommandList*>(self));
+    if (mh::track::AnyEmuActive())
+        mh::emu::FlushEmuStateIfActive(static_cast<ID3D12GraphicsCommandList*>(self),
+                                       GetClOpsCached(static_cast<ID3D12GraphicsCommandList*>(self)));
+    try {
+        ScanBarrierGroups(pBarrierGroups, NumBarrierGroups);
+    } catch (...) {
+    }
+    auto o = ORIG(t_clBarrier, self, decltype(&Hk_ClBarrier));
+    if (!o) return;
+    o(self, NumBarrierGroups, pBarrierGroups);
 }
 
 void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(ID3D12GraphicsCommandList* self,
@@ -2012,6 +2226,95 @@ void STDMETHODCALLTYPE Hk_ClDispatchMesh(ID3D12GraphicsCommandList6* self, UINT 
 }
 
 // ---------------------------------------------------------------------------
+// Hotfix v0.10.3: hooks de IUnknown::QueryInterface (slot 0) en CommandList y
+// Device, con guardas thread_local de reentrancia y filtros de IID (paridad
+// Rust hk_cl_query_interface / hk_dev_query_interface).
+// ---------------------------------------------------------------------------
+HRESULT STDMETHODCALLTYPE Hk_ClQueryInterface(IUnknown* self, REFIID riid, void** ppv) {
+    auto o = ORIG(t_clQueryInterface, self, decltype(&Hk_ClQueryInterface));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, riid, ppv);
+    if (SUCCEEDED(hr) && ppv && *ppv && !g_clQiGuard) {
+        if (RiidIsHookableClQi(riid)) {
+            // El caller posee la referencia devuelta: se parchea in-place, sin Release.
+            HookCommandList(*ppv);
+        }
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hk_DevQueryInterface(IUnknown* self, REFIID riid, void** ppv) {
+    auto o = ORIG(t_devQueryInterface, self, decltype(&Hk_DevQueryInterface));
+    if (!o) return E_FAIL;
+    const HRESULT hr = o(self, riid, ppv);
+    if (SUCCEEDED(hr) && ppv && *ppv && !g_devQiGuard) {
+        if (RiidIsDeviceQi(riid)) {
+            // Solo interfaces Device0..17; nunca DXGI/subobjetos. Sin Release.
+            HookDevice(*ppv);
+        }
+    }
+    return hr;
+}
+
+bool ClCoreHooksInstalled(void* cl) {
+    if (!cl) return false;
+    void** vt = static_cast<void**>(VtablePtrOf(cl));
+    if (!vt) return false;
+    if (vt[kUnknownQueryInterface] != reinterpret_cast<void*>(&Hk_ClQueryInterface) ||
+        vt[kUnknownRelease] != reinterpret_cast<void*>(&Hk_ClRelease))
+        return false;
+    void* g = ClQiGuarded(cl, IID_ID3D12GraphicsCommandList);
+    if (!g) return true;  // COPY/VIDEO_*: solo hooks IUnknown seguros
+    ReleaseComRaw(g);
+    return vt[kClClose] == reinterpret_cast<void*>(&Hk_ClClose) &&
+           vt[kClExecuteIndirect] == reinterpret_cast<void*>(&Hk_ClExecuteIndirect);
+}
+
+D3D12_COMMAND_LIST_TYPE ClGetTypeSafe(void* cl) noexcept {
+    if (!cl) return static_cast<D3D12_COMMAND_LIST_TYPE>(UINT_MAX);
+    void** vt = static_cast<void**>(VtablePtrOf(cl));
+    if (!vt) return static_cast<D3D12_COMMAND_LIST_TYPE>(UINT_MAX);
+    using FnGetType = D3D12_COMMAND_LIST_TYPE(STDMETHODCALLTYPE*)(void*);
+    auto fn = (FnGetType)vt[8];  // ID3D12CommandList::GetType
+    if (!fn) return static_cast<D3D12_COMMAND_LIST_TYPE>(UINT_MAX);
+    return fn(cl);
+}
+
+void ClTraceFlags(void* cl, bool& hasList6, bool& hasList7, bool& hooked) noexcept {
+    hasList6 = false;
+    hasList7 = false;
+    hooked = false;
+    if (!cl) return;
+    try {
+        void* q6 = ClQiGuarded(cl, IID_ID3D12GraphicsCommandList6);
+        hasList6 = q6 != nullptr;
+        if (q6) ReleaseComRaw(q6);
+        void* q7 = ClQiGuarded(cl, IID_ID3D12GraphicsCommandList7);
+        hasList7 = q7 != nullptr;
+        if (q7) ReleaseComRaw(q7);
+        hooked = ClCoreHooksInstalled(cl);
+    } catch (...) {
+    }
+}
+
+void EmitClTraceSample(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAfter, uint32_t type) noexcept {
+    if (!TraceClEnabled()) return;
+    bool hasList6 = false;
+    bool hasList7 = false;
+    bool hooked = false;
+    ClTraceFlags(cl, hasList6, hasList7, hooked);
+    EmitClTrace(event, cl, vtBefore, vtAfter, type, hasList6, hasList7, hooked);
+}
+
+void EnsureCommandListHooked(void* obj) {
+    if (!obj) return;
+    try {
+        if (!ClCoreHooksInstalled(obj)) HookCommandList(obj);
+    } catch (...) {
+    }
+}
+
+// ---------------------------------------------------------------------------
 // M1: hooks de command queue (ExecuteCommandLists) para senalar la fence que
 // libera slots del upload ring al completarse la GPU.
 // ---------------------------------------------------------------------------
@@ -2038,6 +2341,13 @@ void STDMETHODCALLTYPE Hk_QExecuteCommandLists(ID3D12CommandQueue* self, UINT Nu
     auto o = ORIG(t_qExecuteCommandLists, self, decltype(&Hk_QExecuteCommandLists));
     if (!o) return;
     try {
+        // Red de seguridad: re-enlaza hooks si D3D12Core cambio la vtable tras
+        // Reset/Close/reutilizacion antes de enviar las CLs a la GPU.
+        if (ppCommandLists && NumCommandLists > 0) {
+            for (UINT i = 0; i < NumCommandLists; ++i) {
+                if (ppCommandLists[i]) EnsureCommandListHooked(ppCommandLists[i]);
+            }
+        }
         mh::emu::HandleExecuteCommandLists(self, NumCommandLists, ppCommandLists, o);
         return;
     } catch (...) {
@@ -2109,116 +2419,248 @@ void HookBaseClSlots(void* obj) {
     HookSlot(t_clExecuteIndirect, obj, kClExecuteIndirect, (void*)&Hk_ClExecuteIndirect);
 }
 
+inline void HookClReleaseSlot(void* obj) {
+    if (!obj) return;
+    HookSlot(t_clRelease, obj, kUnknownRelease, (void*)&Hk_ClRelease);
+}
+
+inline void HookClQueryInterfaceSlot(void* obj) {
+    if (!obj) return;
+    HookSlot(t_clQueryInterface, obj, kUnknownQueryInterface, (void*)&Hk_ClQueryInterface);
+}
+
+inline void HookClRenderPassSlots(void* obj) {
+    if (!obj) return;
+    HookSlot(t_clBeginRenderPass, obj, kClBeginRenderPass, (void*)&Hk_ClBeginRenderPass);
+    HookSlot(t_clEndRenderPass, obj, kClEndRenderPass, (void*)&Hk_ClEndRenderPass);
+}
+
+inline void HookClDispatchMeshSlot(void* obj) {
+    if (!obj) return;
+    HookSlot(t_clDispatchMesh, obj, kClDispatchMesh, (void*)&Hk_ClDispatchMesh);
+}
+
+inline void HookClBarrierSlot(void* obj) {
+    if (!obj) return;
+    HookSlot(t_clBarrier, obj, kClBarrier, (void*)&Hk_ClBarrier);
+}
+
+// Parches de la cadena grafica completa limitados a las interfaces validadas
+// por QI positivo (paridad Rust hook_graphics_cl_ptr).
+void HookGraphicsClPtr(void* ptr, bool hasList4, bool hasList6, bool hasList7) {
+    if (!ptr) return;
+    HookClQueryInterfaceSlot(ptr);
+    HookClReleaseSlot(ptr);
+    HookBaseClSlots(ptr);
+    if (hasList4) HookClRenderPassSlots(ptr);
+    if (hasList6) HookClDispatchMeshSlot(ptr);
+    if (hasList7) HookClBarrierSlot(ptr);
+}
+
 void HookCommandList(void* obj) {
     if (!obj) return;
     try {
         pin_self();
-        HookSlot(t_clRelease, obj, kUnknownRelease, (void*)&Hk_ClRelease);
-        ID3D12GraphicsCommandList6* l6 = nullptr;
-        if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l6))) && l6) {
-            HookSlot(t_clRelease, l6, kUnknownRelease, (void*)&Hk_ClRelease);
-            HookBaseClSlots(l6);
-            HookSlot(t_clBeginRenderPass, l6, kClBeginRenderPass, (void*)&Hk_ClBeginRenderPass);
-            HookSlot(t_clEndRenderPass, l6, kClEndRenderPass, (void*)&Hk_ClEndRenderPass);
-            HookSlot(t_clDispatchMesh, l6, kClDispatchMesh, (void*)&Hk_ClDispatchMesh);
-            l6->Release();
-            return;
+        ThreadBoolGuard guard(g_clQiGuard);
+        HookClQueryInterfaceSlot(obj);
+        HookClReleaseSlot(obj);
+
+        // Validar cada interfaz antes de tocar sus slots (paridad Rust
+        // hook_command_list_locked). QI con guarda para evitar recursion.
+        void* l = ClQiGuarded(obj, IID_ID3D12GraphicsCommandList);
+        if (!l) return;  // COPY/VIDEO_*: solo IUnknown QI/Release
+
+        void* l4 = ClQiGuarded(obj, IID_ID3D12GraphicsCommandList4);
+        void* l6 = ClQiGuarded(obj, IID_ID3D12GraphicsCommandList6);
+        void* l7 = ClQiGuarded(obj, IID_ID3D12GraphicsCommandList7);
+        const bool hasL7 = l7 != nullptr;
+        const bool hasL6 = l6 != nullptr || hasL7;
+        const bool hasL4 = l4 != nullptr || hasL6;
+        // Solo parchear slots graficos en obj si el QI GraphicsCommandList
+        // comparte puntero/vtable validada; si no, solo en los QI devueltos.
+        const bool directGraphicsOk = l == obj || VtablePtrOf(l) == VtablePtrOf(obj);
+        if (directGraphicsOk) {
+            HookGraphicsClPtr(obj, hasL4, hasL6, hasL7);
+        } else {
+            HookGraphicsClPtr(l, false, false, false);
         }
-        ID3D12GraphicsCommandList4* l4 = nullptr;
-        if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l4))) && l4) {
-            HookSlot(t_clRelease, l4, kUnknownRelease, (void*)&Hk_ClRelease);
-            HookBaseClSlots(l4);
-            HookSlot(t_clBeginRenderPass, l4, kClBeginRenderPass, (void*)&Hk_ClBeginRenderPass);
-            HookSlot(t_clEndRenderPass, l4, kClEndRenderPass, (void*)&Hk_ClEndRenderPass);
-            l4->Release();
-            return;
+        if (l4) {
+            HookGraphicsClPtr(l4, true, false, false);
+            ReleaseComRaw(l4);
         }
-        ID3D12GraphicsCommandList* l = nullptr;
-        if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l))) && l) {
-            HookSlot(t_clRelease, l, kUnknownRelease, (void*)&Hk_ClRelease);
-            HookBaseClSlots(l);
-            l->Release();
+        if (l6) {
+            HookGraphicsClPtr(l6, true, true, false);
+            ReleaseComRaw(l6);
         }
+        if (l7) {
+            HookGraphicsClPtr(l7, true, true, true);
+            ReleaseComRaw(l7);
+        }
+        ReleaseComRaw(l);
     } catch (...) {
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hooks de device (paridad Rust hook_device_locked / hook_device*_slots)
+// ---------------------------------------------------------------------------
+const GUID kIidId3d12Device15 = {0x76cff76f, 0x1e9b, 0x4450, {0x8c, 0xdc, 0x34, 0xf1, 0xaf, 0x78, 0x8e, 0x5b}};
+const GUID kIidId3d12Device16 = {0xb34a50dd, 0xe102, 0x428f, {0x82, 0xa0, 0x82, 0x29, 0x4a, 0x27, 0xbb, 0xe6}};
+const GUID kIidId3d12Device17 = {0x42f64b44, 0x6264, 0x4a04, {0xb6, 0x44, 0x34, 0xff, 0x8d, 0x28, 0x0c, 0x1a}};
+
+inline void HookDevQueryInterfaceSlot(void* obj) {
+    if (!obj) return;
+    HookSlot(t_devQueryInterface, obj, kUnknownQueryInterface, (void*)&Hk_DevQueryInterface);
+}
+
+void HookDevBaseSlots(void* ptr) {
+    if (!ptr) return;
+    HookSlot(t_devCreateCommandQueue, ptr, kDevCreateCommandQueue, (void*)&Hk_DevCreateCommandQueue);
+    HookSlot(t_devCreateGraphicsPipelineState, ptr, kDevCreateGraphicsPipelineState,
+             (void*)&Hk_DevCreateGraphicsPipelineState);
+    HookSlot(t_devCreateComputePipelineState, ptr, kDevCreateComputePipelineState,
+             (void*)&Hk_DevCreateComputePipelineState);
+    HookSlot(t_devCreateCommandList, ptr, kDevCreateCommandList, (void*)&Hk_DevCreateCommandList);
+    HookSlot(t_devCheckFeatureSupport, ptr, kDevCheckFeatureSupport, (void*)&Hk_DevCheckFeatureSupport);
+    HookSlot(t_devCreateDescriptorHeap, ptr, kDevCreateDescriptorHeap, (void*)&Hk_DevCreateDescriptorHeap);
+    HookSlot(t_devCreateRootSignature, ptr, kDevCreateRootSignature, (void*)&Hk_DevCreateRootSignature);
+    HookSlot(t_devCreateConstantBufferView, ptr, kDevCreateConstantBufferView,
+             (void*)&Hk_DevCreateConstantBufferView);
+    HookSlot(t_devCreateShaderResourceView, ptr, kDevCreateShaderResourceView, (void*)&Hk_DevCreateShaderResourceView);
+    HookSlot(t_devCreateUnorderedAccessView, ptr, kDevCreateUnorderedAccessView,
+             (void*)&Hk_DevCreateUnorderedAccessView);
+    HookSlot(t_devCreateCommittedResource, ptr, kDevCreateCommittedResource, (void*)&Hk_DevCreateCommittedResource);
+    HookSlot(t_devCreatePlacedResource, ptr, kDevCreatePlacedResource, (void*)&Hk_DevCreatePlacedResource);
+    HookSlot(t_devCreateReservedResource, ptr, kDevCreateReservedResource, (void*)&Hk_DevCreateReservedResource);
+    HookSlot(t_devCreateCommandSignature, ptr, kDevCreateCommandSignature, (void*)&Hk_DevCreateCommandSignature);
+}
+
+void HookDev1Slots(void* ptr) {
+    if (!ptr) return;
+    HookDevBaseSlots(ptr);
+    HookSlot(t_devCreatePipelineLibrary, ptr, kDevCreatePipelineLibrary, (void*)&Hk_DevCreatePipelineLibrary);
+}
+
+void HookDev2Slots(void* ptr) {
+    if (!ptr) return;
+    HookDev1Slots(ptr);
+    HookSlot(t_devCreatePipelineState, ptr, kDevCreatePipelineState, (void*)&Hk_DevCreatePipelineState);
+}
+
+void HookDev4Slots(void* ptr) {
+    if (!ptr) return;
+    HookDev2Slots(ptr);
+    HookSlot(t_devCreateCommandList1, ptr, kDevCreateCommandList1, (void*)&Hk_DevCreateCommandList1);
+    HookSlot(t_devCreateCommittedResource1, ptr, kDevCreateCommittedResource1,
+             (void*)&Hk_DevCreateCommittedResource1);
+}
+
+void HookDev8Slots(void* ptr) {
+    if (!ptr) return;
+    HookDev4Slots(ptr);
+    HookSlot(t_devCreateCommittedResource2, ptr, kDevCreateCommittedResource2,
+             (void*)&Hk_DevCreateCommittedResource2);
+    HookSlot(t_devCreatePlacedResource1, ptr, kDevCreatePlacedResource1, (void*)&Hk_DevCreatePlacedResource1);
+}
+
+void HookDev9Slots(void* ptr) {
+    if (!ptr) return;
+    HookDev8Slots(ptr);
+    HookSlot(t_devCreateCommandQueue1, ptr, kDevCreateCommandQueue1, (void*)&Hk_DevCreateCommandQueue1);
 }
 
 void HookDevice(void* obj) {
     if (!obj) return;
     try {
-    ID3D12Device* dev = nullptr;
-    if (FAILED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&dev))) || !dev) return;
-    pin_self();
-    HookSlot(t_devCreateCommandQueue, dev, kDevCreateCommandQueue, (void*)&Hk_DevCreateCommandQueue);
-    HookSlot(t_devCreateGraphicsPipelineState, dev, kDevCreateGraphicsPipelineState,
-             (void*)&Hk_DevCreateGraphicsPipelineState);
-    HookSlot(t_devCreateComputePipelineState, dev, kDevCreateComputePipelineState,
-             (void*)&Hk_DevCreateComputePipelineState);
-    HookSlot(t_devCreateCommandList, dev, kDevCreateCommandList, (void*)&Hk_DevCreateCommandList);
-    HookSlot(t_devCheckFeatureSupport, dev, kDevCheckFeatureSupport, (void*)&Hk_DevCheckFeatureSupport);
-    HookSlot(t_devCreateDescriptorHeap, dev, kDevCreateDescriptorHeap, (void*)&Hk_DevCreateDescriptorHeap);
-    HookSlot(t_devCreateRootSignature, dev, kDevCreateRootSignature, (void*)&Hk_DevCreateRootSignature);
-    HookSlot(t_devCreateConstantBufferView, dev, kDevCreateConstantBufferView,
-             (void*)&Hk_DevCreateConstantBufferView);
-    HookSlot(t_devCreateShaderResourceView, dev, kDevCreateShaderResourceView, (void*)&Hk_DevCreateShaderResourceView);
-    HookSlot(t_devCreateUnorderedAccessView, dev, kDevCreateUnorderedAccessView, (void*)&Hk_DevCreateUnorderedAccessView);
-    HookSlot(t_devCreateCommittedResource, dev, kDevCreateCommittedResource, (void*)&Hk_DevCreateCommittedResource);
-    HookSlot(t_devCreatePlacedResource, dev, kDevCreatePlacedResource, (void*)&Hk_DevCreatePlacedResource);
-    HookSlot(t_devCreateReservedResource, dev, kDevCreateReservedResource, (void*)&Hk_DevCreateReservedResource);
-    HookSlot(t_devCreateCommandSignature, dev, kDevCreateCommandSignature, (void*)&Hk_DevCreateCommandSignature);
+        ThreadBoolGuard guard(g_devQiGuard);
+        ID3D12Device* dev = nullptr;
+        if (FAILED(static_cast<IUnknown*>(obj)->QueryInterface(IID_PPV_ARGS(&dev))) || !dev) return;
+        pin_self();
+        // Nunca parchear la vtable de obj como device si el QI validado no
+        // comparte puntero/vtable (interfaces DXGI/subobjetos intactas).
+        const bool directOk = static_cast<void*>(dev) == obj || VtablePtrOf(dev) == VtablePtrOf(obj);
 
-    ID3D12Device1* dev1 = nullptr;
-    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev1))) && dev1) {
-        HookSlot(t_devCreatePipelineLibrary, dev1, kDevCreatePipelineLibrary, (void*)&Hk_DevCreatePipelineLibrary);
-        dev1->Release();
-    }
-    ID3D12Device2* dev2 = nullptr;
-    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2) {
-        HookSlot(t_devCreatePipelineState, dev2, kDevCreatePipelineState, (void*)&Hk_DevCreatePipelineState);
-        dev2->Release();
-    }
-    ID3D12Device4* dev4 = nullptr;
-    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev4))) && dev4) {
-        HookSlot(t_devCreateCommandList1, dev4, kDevCreateCommandList1, (void*)&Hk_DevCreateCommandList1);
-        HookSlot(t_devCreateCommittedResource1, dev4, kDevCreateCommittedResource1,
-                 (void*)&Hk_DevCreateCommittedResource1);
-        dev4->Release();
-    }
-    ID3D12Device8* dev8 = nullptr;
-    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev8))) && dev8) {
-        HookSlot(t_devCreateCommittedResource2, dev8, kDevCreateCommittedResource2,
-                 (void*)&Hk_DevCreateCommittedResource2);
-        HookSlot(t_devCreatePlacedResource1, dev8, kDevCreatePlacedResource1, (void*)&Hk_DevCreatePlacedResource1);
-        dev8->Release();
-    }
-    ID3D12Device9* dev9 = nullptr;
-    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev9))) && dev9) {
-        HookSlot(t_devCreateCommandQueue1, dev9, kDevCreateCommandQueue1, (void*)&Hk_DevCreateCommandQueue1);
-        dev9->Release();
-    }
-    // Deteccion de capacidades reales del dispositivo (para Lower16Bytecode del PS).
-    try {
-        auto cf = ORIG(t_devCheckFeatureSupport, dev, decltype(&Hk_DevCheckFeatureSupport));
-        if (cf) {
-            D3D12_FEATURE_DATA_SHADER_MODEL sm{};
-            sm.HighestShaderModel = D3D_SHADER_MODEL_6_5;
-            const HRESULT qsm = cf(dev, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm));
-            const unsigned smv = SUCCEEDED(qsm) ? static_cast<unsigned>(sm.HighestShaderModel) : 0u;
-            char smMsg[160];
-            snprintf(smMsg, sizeof smMsg, "GPU: shader model detectado=0x%x (consulta 6.5, hr=0x%08x)", smv,
-                     static_cast<unsigned>(qsm));
-            mh::DiagLog("info", smMsg);
-            D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4{};
-            const HRESULT qhr = cf(dev, D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4));
-            const bool supp = SUCCEEDED(qhr) && o4.Native16BitShaderOpsSupported != FALSE;
-            mh::emu::SetDeviceNative16(dev, supp);
-            mh::DiagLog("info", std::string("GPU: Native16BitShaderOpsSupported=") + (supp ? "1" : "0"));
+        HookDevQueryInterfaceSlot(dev);
+        HookDevBaseSlots(dev);
+        if (directOk) {
+            HookDevQueryInterfaceSlot(obj);
+            HookDevBaseSlots(obj);
         }
-    } catch (...) {
-    }
-    // Hito 7 Fase 2: precargar pso_cache.bin v2 y pipeline_lib.bin en RAM.
-    mh::emu::OnDeviceCreated(dev);
-    dev->Release();
+
+        ID3D12Device1* dev1 = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev1))) && dev1) {
+            HookDevQueryInterfaceSlot(dev1);
+            HookDev1Slots(dev1);
+            if (directOk) HookDev1Slots(obj);
+            dev1->Release();
+        }
+        ID3D12Device2* dev2 = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2) {
+            HookDevQueryInterfaceSlot(dev2);
+            HookDev2Slots(dev2);
+            if (directOk) HookDev2Slots(obj);
+            dev2->Release();
+        }
+        ID3D12Device4* dev4 = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev4))) && dev4) {
+            HookDevQueryInterfaceSlot(dev4);
+            HookDev4Slots(dev4);
+            if (directOk) HookDev4Slots(obj);
+            dev4->Release();
+        }
+        ID3D12Device8* dev8 = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev8))) && dev8) {
+            HookDevQueryInterfaceSlot(dev8);
+            HookDev8Slots(dev8);
+            if (directOk) HookDev8Slots(obj);
+            dev8->Release();
+        }
+        ID3D12Device9* dev9 = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev9))) && dev9) {
+            HookDevQueryInterfaceSlot(dev9);
+            HookDev9Slots(dev9);
+            if (directOk) HookDev9Slots(obj);
+            dev9->Release();
+        }
+        // DirectX-Headers / Agility SDK Device10..17; heredan Device9.
+        const GUID* devIids[] = {
+            &IID_ID3D12Device10,          &IID_ID3D12Device11,          &IID_ID3D12Device12,
+            &IID_ID3D12Device13,          &IID_ID3D12Device14,          &kIidId3d12Device15,
+            &kIidId3d12Device16,          &kIidId3d12Device17,
+        };
+        for (const GUID* iid : devIids) {
+            void* dq = nullptr;
+            if (SUCCEEDED(static_cast<IUnknown*>(dev)->QueryInterface(*iid, &dq)) && dq) {
+                HookDevQueryInterfaceSlot(dq);
+                HookDev9Slots(dq);
+                if (directOk) HookDev9Slots(obj);
+                ReleaseComRaw(dq);
+            }
+        }
+
+        // Deteccion de capacidades reales del dispositivo (para Lower16Bytecode del PS).
+        try {
+            auto cf = ORIG(t_devCheckFeatureSupport, dev, decltype(&Hk_DevCheckFeatureSupport));
+            if (cf) {
+                D3D12_FEATURE_DATA_SHADER_MODEL sm{};
+                sm.HighestShaderModel = D3D_SHADER_MODEL_6_5;
+                const HRESULT qsm = cf(dev, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm));
+                const unsigned smv = SUCCEEDED(qsm) ? static_cast<unsigned>(sm.HighestShaderModel) : 0u;
+                char smMsg[160];
+                snprintf(smMsg, sizeof smMsg, "GPU: shader model detectado=0x%x (consulta 6.5, hr=0x%08x)", smv,
+                         static_cast<unsigned>(qsm));
+                mh::DiagLog("info", smMsg);
+                D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4{};
+                const HRESULT qhr = cf(dev, D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4));
+                const bool supp = SUCCEEDED(qhr) && o4.Native16BitShaderOpsSupported != FALSE;
+                mh::emu::SetDeviceNative16(dev, supp);
+                mh::DiagLog("info", std::string("GPU: Native16BitShaderOpsSupported=") + (supp ? "1" : "0"));
+            }
+        } catch (...) {
+        }
+        // Hito 7 Fase 2: precargar pso_cache.bin v2 y pipeline_lib.bin en RAM.
+        mh::emu::OnDeviceCreated(dev);
+        dev->Release();
     } catch (...) {
     }
 }
@@ -2265,6 +2707,8 @@ void HookFactory(void* obj) {
         if (FAILED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&f))) || !f) return;
         pin_self();
         HookSlot(t_facCreateDevice, f, kFactoryCreateDevice, (void*)&Hk_FactoryCreateDevice);
+        if (obj == static_cast<void*>(f) || VtablePtrOf(obj) == VtablePtrOf(f))
+            HookSlot(t_facCreateDevice, obj, kFactoryCreateDevice, (void*)&Hk_FactoryCreateDevice);
         f->Release();
     } catch (...) {
     }
@@ -2277,12 +2721,63 @@ void HookSdkConfig(void* obj) {
         if (FAILED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&c))) || !c) return;
         pin_self();
         HookSlot(t_sdkCreateDeviceFactory, c, kSdkCreateDeviceFactory, (void*)&Hk_SdkCreateDeviceFactory);
+        if (obj == static_cast<void*>(c) || VtablePtrOf(obj) == VtablePtrOf(c))
+            HookSlot(t_sdkCreateDeviceFactory, obj, kSdkCreateDeviceFactory, (void*)&Hk_SdkCreateDeviceFactory);
         c->Release();
     } catch (...) {
     }
 }
 
 }  // namespace
+
+#ifdef MESH_HYBRID_TEST_HOOK_API
+// API de pruebas unitarias sin GPU (solo se compila en mesh_registry_tests):
+// expone los hooks reales de proxy.cpp para validar paridad Rust.
+namespace mh::proxy_test {
+
+namespace {
+SlotTab g_testSlotTab;
+}
+
+void HookCommandList(void* obj) { ::HookCommandList(obj); }
+void HookDevice(void* obj) { ::HookDevice(obj); }
+void HookQueue(void* obj) { ::HookQueue(obj, D3D12_COMMAND_LIST_TYPE_DIRECT); }
+void HookFactory(void* obj) { ::HookFactory(obj); }
+void HookSdkConfig(void* obj) { ::HookSdkConfig(obj); }
+void EnsureCommandListHooked(void* obj) { ::EnsureCommandListHooked(obj); }
+void HookDevQueryInterfaceSlot(void* obj) { ::HookDevQueryInterfaceSlot(obj); }
+bool ClCoreHooksInstalled(void* obj) { return ::ClCoreHooksInstalled(obj); }
+bool ClBarrierSlotHooked(void* obj) {
+    if (!obj) return false;
+    void** vt = static_cast<void**>(::VtablePtrOf(obj));
+    return vt && vt[::kClBarrier] == reinterpret_cast<void*>(&::Hk_ClBarrier);
+}
+bool RiidIsDeviceQi(const GUID& g) { return ::RiidIsDeviceQi(g); }
+bool RiidIsHookableClQi(const GUID& g) { return ::RiidIsHookableClQi(g); }
+void ScanBarrierGroupsForTest(const D3D12_BARRIER_GROUP* groups, UINT numGroups) {
+    ::ScanBarrierGroups(groups, numGroups);
+}
+void ResetTraceClStateForTest() { ::ResetTraceClStateForTest(); }
+
+void HookSlotTest(void* obj, int slot, void* hook) { HookSlot(g_testSlotTab, obj, slot, hook); }
+void* OrigForTest(void* obj) { return OrigFor(g_testSlotTab, obj); }
+int SlotTabTestCount() { return g_testSlotTab.n.load(std::memory_order_acquire); }
+int SlotTabCapacity() { return ::kMaxVtables; }
+uint64_t SlotTabOverflowCount() { return ::g_slotOverflowCount.load(std::memory_order_acquire); }
+void ResetSlotTabTest() {
+    std::lock_guard<std::mutex> lk(::g_hookMu);
+    for (int i = 0; i < ::kMaxVtables; ++i) {
+        g_testSlotTab.vt[i] = nullptr;
+        g_testSlotTab.fn[i] = nullptr;
+    }
+    g_testSlotTab.slot.store(-1, std::memory_order_relaxed);
+    g_testSlotTab.hook.store(nullptr, std::memory_order_relaxed);
+    g_testSlotTab.n.store(0, std::memory_order_release);
+    g_testSlotTab.warnedUnknown.store(false, std::memory_order_relaxed);
+}
+
+}  // namespace mh::proxy_test
+#endif
 
 // ---------------------------------------------------------------------------
 // Exports implementados localmente (el resto son thunks MASM)

@@ -486,6 +486,24 @@ bool ParseSyntheticStandin(const char* value) noexcept;
 // graficas por QueryInterface).
 bool ShouldHookCommandListType(uint32_t type) noexcept;
 
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.3 (paridad Rust c3687d4): filtros de QueryInterface por GUID.
+// Estructura pura de 16 bytes con el layout exacto de COM `GUID`.
+// ---------------------------------------------------------------------------
+struct GuidValue {
+    uint32_t data1 = 0;
+    uint16_t data2 = 0;
+    uint16_t data3 = 0;
+    uint8_t data4[8] = {};
+};
+static_assert(sizeof(GuidValue) == 16, "GuidValue debe tener el layout ABI de GUID");
+
+// Acepta SOLO ID3D12Device (Device0) y ID3D12Device1..17.
+bool RiidIsDeviceQi(const GuidValue& iid) noexcept;
+// Rechaza IUnknown, ID3D12Object, ID3D12DeviceChild e ID3D12CommandList;
+// cualquier otro QI exitoso se considera GraphicsCommandListN.
+bool RiidIsHookableClQi(const GuidValue& iid) noexcept;
+
 // Proteccion contra pasar PSOs emulados/stand-in al driver D3D12 real.
 void* SanitizeInitialPsoForDriver(void* pso, bool isEmuPso) noexcept;
 bool ShouldForwardExecuteBundle(void* bundle, bool isEmuPso) noexcept;

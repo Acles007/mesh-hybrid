@@ -1,9 +1,9 @@
 {
-  "schema": "mesh-hybrid-benchmark-v0102-v1",
-  "hito": "9-hotfix-v0.10.2",
-  "version": "v0.10.2",
+  "schema": "mesh-hybrid-benchmark-v0103-v1",
+  "hito": "9-hotfix-v0.10.3",
+  "version": "v0.10.3",
   "abi": 11,
-  "generated_at_utc": "2026-12-22T19:39:47Z",
+  "generated_at_utc": "2026-12-22T23:46:00Z",
   "sanitized": true,
   "sanitization_note": "Sin rutas locales, sin nombre de host y sin logs completos por repeticion; los datos crudos por repeticion se regeneran con scripts/run_benchmark.ps1.",
   "standard": {
@@ -13,7 +13,7 @@
     "dispatch_mode": "direct",
     "grid_x": 9,
     "grid_y": 9,
-    "generated_at_utc": "2026-12-22T19:36:08Z",
+    "generated_at_utc": "2026-12-22T23:42:35Z",
     "host": {
       "computer": "DESKTOP-LNCA7CT",
       "os_caption": "Microsoft Windows 10 IoT Enterprise LTSC",
@@ -55,11 +55,11 @@
         "sdk_version": 618
       },
       "meshemu_version": "0.3.1-beta",
-      "meshemu_proxy_sha256": "e379ad3d5c7163bffad4208b6c730b698b1cab9c5a70003aba03421888983161",
+      "meshemu_proxy_sha256": "794bc2c13c5083a6620c8ae05d0a984f487941034f78113b2d30cced2b9cd5f9",
       "mesh_hybrid_dll": "<repo>\\build\\bin\\Release\\d3d12.dll",
-      "mesh_hybrid_dll_sha256": "92098a56c0158ea9bf085eed5beece2a47a8705319345091ccfd76227a6609c2",
+      "mesh_hybrid_dll_sha256": "697dede40b6625751a822f3132045dd472320c8bf8c53af136b77d987e4d5f80",
       "bench_harness": "<repo>\\build\\bench\\work\\bin\\bench_harness.exe",
-      "bench_harness_sha256": "8da049d10583ded64fe7ffdb69f3acc81bd00e85b70262a752111cd65b2134d4",
+      "bench_harness_sha256": "9aafe9bdda837e6bbdccd51a4f8805112fbff3ebec3c02e9479704ec47d69b8a",
       "shader_ms_game_sha256": "79989c47276498ac96bde7cae73943452f4952e7386fa75388026137b7e0b9b5",
       "shader_ps_simple_sha256": "2049c0617af6035bc25650ad220046d7c458e50d99ab01c66070d817b9215652"
     },
@@ -135,7 +135,7 @@
             "emulation_resources_ready": true,
             "shader_model_line": "GPU: shader model 67",
             "emulated_pso_lines": [
-              "13:35:54.155 [ 9844] mesh PSO ms=df9663dd09a141052f22c4b034907f05 ps=4a933e50e155a45e1bbd2e20fe2b534b as=none -> emulated 00000000"
+              "17:42:20.664 [15284] mesh PSO ms=df9663dd09a141052f22c4b034907f05 ps=4a933e50e155a45e1bbd2e20fe2b534b as=none -> emulated 00000000"
             ]
           }
         },
@@ -159,63 +159,63 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 14.04616,
-            "mean": 14.020944,
-            "std": 0.388066,
-            "min": 13.6362,
-            "max": 14.55264
+            "median": 14.37212,
+            "mean": 14.48528,
+            "std": 0.305908,
+            "min": 14.24892,
+            "max": 15.009
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 14.04616,
-            "mean": 14.020944,
-            "std": 0.388066,
-            "min": 13.6362,
-            "max": 14.55264
+            "median": 14.37212,
+            "mean": 14.48528,
+            "std": 0.305908,
+            "min": 14.24892,
+            "max": 15.009
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.014046,
-            "mean": 0.014021,
-            "std": 0.000388,
-            "min": 0.013636,
-            "max": 0.014553
+            "median": 0.014372,
+            "mean": 0.014485,
+            "std": 0.000306,
+            "min": 0.014249,
+            "max": 0.015009
           },
           "fps_equiv": {
             "n": 5,
-            "median": 71193.835183,
-            "mean": 71365.358922,
-            "std": 1964.265284,
-            "min": 68716.054269,
-            "max": 73334.213344
+            "median": 69579.157424,
+            "mean": 69059.695192,
+            "std": 1426.267667,
+            "min": 66626.690652,
+            "max": 70180.757559
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 1.4604,
-            "mean": 1.45016,
-            "std": 0.017841,
-            "min": 1.4271,
-            "max": 1.4656
+            "median": 1.4454,
+            "mean": 1.48642,
+            "std": 0.076974,
+            "min": 1.4305,
+            "max": 1.6153
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 1.4604,
-            "mean": 1.45016,
-            "std": 0.017841,
-            "min": 1.4271,
-            "max": 1.4656
+            "median": 1.4454,
+            "mean": 1.48642,
+            "std": 0.076974,
+            "min": 1.4305,
+            "max": 1.6153
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 18.0864,
-            "mean": 18.3331,
-            "std": 0.758203,
-            "min": 17.7852,
-            "max": 19.6144
+            "median": 18.5576,
+            "mean": 18.50482,
+            "std": 0.64604,
+            "min": 17.7263,
+            "max": 19.2283
           },
           "delta_vs_meshemu_vs_pct": 0,
-          "delta_vs_meshemu_fallback_pct": 0.524,
-          "delta_vs_mh_fallback_pct": -27.634
+          "delta_vs_meshemu_fallback_pct": 3.141,
+          "delta_vs_mh_fallback_pct": -27.725
         },
         "pixel_match": {
           "reference_kind": "cpu_reference",
@@ -261,7 +261,7 @@
             "emulation_resources_ready": true,
             "shader_model_line": "GPU: shader model 67",
             "emulated_pso_lines": [
-              "13:35:55.004 [ 2752] mesh PSO ms=df9663dd09a141052f22c4b034907f05 ps=4a933e50e155a45e1bbd2e20fe2b534b as=none -> emulated 00000000"
+              "17:42:21.526 [17584] mesh PSO ms=df9663dd09a141052f22c4b034907f05 ps=4a933e50e155a45e1bbd2e20fe2b534b as=none -> emulated 00000000"
             ]
           }
         },
@@ -285,63 +285,63 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 13.97288,
-            "mean": 14.130704,
-            "std": 0.480918,
-            "min": 13.66504,
-            "max": 14.8392
+            "median": 13.9344,
+            "mean": 14.5698,
+            "std": 1.168737,
+            "min": 13.5272,
+            "max": 16.0832
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 13.97288,
-            "mean": 14.130704,
-            "std": 0.480918,
-            "min": 13.66504,
-            "max": 14.8392
+            "median": 13.9344,
+            "mean": 14.5698,
+            "std": 1.168737,
+            "min": 13.5272,
+            "max": 16.0832
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.013973,
-            "mean": 0.014131,
-            "std": 0.000481,
-            "min": 0.013665,
-            "max": 0.014839
+            "median": 0.013934,
+            "mean": 0.01457,
+            "std": 0.001169,
+            "min": 0.013527,
+            "max": 0.016083
           },
           "fps_equiv": {
             "n": 5,
-            "median": 71567.207333,
-            "mean": 70832.423743,
-            "std": 2371.06869,
-            "min": 67389.077578,
-            "max": 73179.441846
+            "median": 71764.840969,
+            "mean": 68979.709767,
+            "std": 5371.765095,
+            "min": 62176.681257,
+            "max": 73925.12863
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 1.4344,
-            "mean": 1.46512,
-            "std": 0.073768,
-            "min": 1.4088,
-            "max": 1.5935
+            "median": 1.4581,
+            "mean": 1.48888,
+            "std": 0.086407,
+            "min": 1.415,
+            "max": 1.6325
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 1.4344,
-            "mean": 1.46512,
-            "std": 0.073768,
-            "min": 1.4088,
-            "max": 1.5935
+            "median": 1.4581,
+            "mean": 1.48888,
+            "std": 0.086407,
+            "min": 1.415,
+            "max": 1.6325
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 18.5335,
-            "mean": 18.46598,
-            "std": 1.086545,
-            "min": 16.7253,
-            "max": 19.4295
+            "median": 18.8386,
+            "mean": 19.4102,
+            "std": 1.665942,
+            "min": 17.8118,
+            "max": 21.348
           },
-          "delta_vs_meshemu_vs_pct": -0.522,
+          "delta_vs_meshemu_vs_pct": -3.046,
           "delta_vs_meshemu_fallback_pct": 0,
-          "delta_vs_mh_fallback_pct": -28.012
+          "delta_vs_mh_fallback_pct": -29.926
         },
         "pixel_match": {
           "reference_kind": "cpu_reference",
@@ -380,9 +380,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fallback\\logs\\warmup\\capture.jsonl",
             "exists": true,
-            "events": 33,
+            "events": 35,
             "parse_errors": 0,
-            "log_events": 27,
+            "log_events": 29,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -441,62 +441,62 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 19.40996,
-            "mean": 19.209512,
-            "std": 0.950897,
-            "min": 17.86296,
-            "max": 20.30692
+            "median": 19.8852,
+            "mean": 23.224068,
+            "std": 8.33364,
+            "min": 18.96524,
+            "max": 38.11358
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 19.40996,
-            "mean": 19.209512,
-            "std": 0.950897,
-            "min": 17.86296,
-            "max": 20.30692
+            "median": 19.8852,
+            "mean": 23.224068,
+            "std": 8.33364,
+            "min": 18.96524,
+            "max": 38.11358
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.01941,
-            "mean": 0.01921,
-            "std": 0.000951,
-            "min": 0.017863,
-            "max": 0.020307
+            "median": 0.019885,
+            "mean": 0.023224,
+            "std": 0.008334,
+            "min": 0.018965,
+            "max": 0.038114
           },
           "fps_equiv": {
             "n": 5,
-            "median": 51519.941308,
-            "mean": 52161.552572,
-            "std": 2628.366569,
-            "min": 49244.297018,
-            "max": 55981.763381
+            "median": 50288.656891,
+            "mean": 46287.865742,
+            "std": 11260.999528,
+            "min": 26237.367364,
+            "max": 52728.043515
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 0.8688,
-            "mean": 0.88476,
-            "std": 0.051176,
-            "min": 0.8428,
-            "max": 0.9659
+            "median": 0.9212,
+            "mean": 0.93566,
+            "std": 0.104896,
+            "min": 0.8382,
+            "max": 1.0823
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 0.8688,
-            "mean": 0.88476,
-            "std": 0.051176,
-            "min": 0.8428,
-            "max": 0.9659
+            "median": 0.9212,
+            "mean": 0.93566,
+            "std": 0.104896,
+            "min": 0.8382,
+            "max": 1.0823
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 26.154,
-            "mean": 26.87196,
-            "std": 2.550805,
-            "min": 25.145,
-            "max": 31.3511
+            "median": 25.0064,
+            "mean": 32.43024,
+            "std": 16.881514,
+            "min": 23.7524,
+            "max": 62.5991
           },
-          "delta_vs_meshemu_vs_pct": 38.187,
-          "delta_vs_meshemu_fallback_pct": 38.912,
+          "delta_vs_meshemu_vs_pct": 38.36,
+          "delta_vs_meshemu_fallback_pct": 42.706,
           "delta_vs_mh_fallback_pct": 0
         },
         "pixel_match": {
@@ -536,9 +536,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fast\\logs\\warmup_fast\\capture.jsonl",
             "exists": true,
-            "events": 218,
+            "events": 220,
             "parse_errors": 0,
-            "log_events": 212,
+            "log_events": 214,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -869,63 +869,63 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 12.43796,
-            "mean": 12.75004,
-            "std": 0.549736,
-            "min": 12.30856,
-            "max": 13.52392
+            "median": 13.18856,
+            "mean": 13.170576,
+            "std": 0.808268,
+            "min": 12.06872,
+            "max": 14.28736
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 12.43796,
-            "mean": 12.75004,
-            "std": 0.549736,
-            "min": 12.30856,
-            "max": 13.52392
+            "median": 13.18856,
+            "mean": 13.170576,
+            "std": 0.808268,
+            "min": 12.06872,
+            "max": 14.28736
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.012438,
-            "mean": 0.01275,
-            "std": 0.00055,
-            "min": 0.012309,
-            "max": 0.013524
+            "median": 0.013189,
+            "mean": 0.013171,
+            "std": 0.000808,
+            "min": 0.012069,
+            "max": 0.014287
           },
           "fps_equiv": {
             "n": 5,
-            "median": 80399.036498,
-            "mean": 78545.477933,
-            "std": 3315.752535,
-            "min": 73943.05793,
-            "max": 81244.272279
+            "median": 75823.289275,
+            "mean": 76156.811513,
+            "std": 4693.17487,
+            "min": 69991.936929,
+            "max": 82858.828442
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 0.2762,
-            "mean": 0.27654,
-            "std": 0.001176,
-            "min": 0.2754,
-            "max": 0.2783
+            "median": 0.2919,
+            "mean": 0.28846,
+            "std": 0.008089,
+            "min": 0.2767,
+            "max": 0.2963
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 0.2762,
-            "mean": 0.27654,
-            "std": 0.001176,
-            "min": 0.2754,
-            "max": 0.2783
+            "median": 0.2919,
+            "mean": 0.28846,
+            "std": 0.008089,
+            "min": 0.2767,
+            "max": 0.2963
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 16.6138,
-            "mean": 16.4224,
-            "std": 0.790365,
-            "min": 15.3239,
-            "max": 17.2975
+            "median": 17.27,
+            "mean": 17.36908,
+            "std": 0.505013,
+            "min": 16.7137,
+            "max": 18.0959
           },
-          "delta_vs_meshemu_vs_pct": -11.449,
-          "delta_vs_meshemu_fallback_pct": -10.985,
-          "delta_vs_mh_fallback_pct": -35.92
+          "delta_vs_meshemu_vs_pct": -8.235,
+          "delta_vs_meshemu_fallback_pct": -5.353,
+          "delta_vs_mh_fallback_pct": -33.677
         },
         "pixel_match": {
           "reference_kind": "cpu_reference",
@@ -964,9 +964,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fast\\logs\\warmup_dynamic\\capture.jsonl",
             "exists": true,
-            "events": 33,
+            "events": 35,
             "parse_errors": 0,
-            "log_events": 27,
+            "log_events": 29,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -1106,63 +1106,63 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 14.3408,
-            "mean": 14.564304,
-            "std": 0.772232,
-            "min": 13.86404,
-            "max": 15.5974
+            "median": 15.25816,
+            "mean": 15.138208,
+            "std": 0.841604,
+            "min": 14.17396,
+            "max": 16.24504
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 14.3408,
-            "mean": 14.564304,
-            "std": 0.772232,
-            "min": 13.86404,
-            "max": 15.5974
+            "median": 15.25816,
+            "mean": 15.138208,
+            "std": 0.841604,
+            "min": 14.17396,
+            "max": 16.24504
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.014341,
-            "mean": 0.014564,
-            "std": 0.000772,
-            "min": 0.013864,
-            "max": 0.015597
+            "median": 0.015258,
+            "mean": 0.015138,
+            "std": 0.000842,
+            "min": 0.014174,
+            "max": 0.016245
           },
           "fps_equiv": {
             "n": 5,
-            "median": 69731.116814,
-            "mean": 68813.185023,
-            "std": 3588.603391,
-            "min": 64113.249644,
-            "max": 72129.047522
+            "median": 65538.701914,
+            "mean": 66221.211152,
+            "std": 3672.033095,
+            "min": 61557.250705,
+            "max": 70551.913509
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 0.859,
-            "mean": 0.87074,
-            "std": 0.067613,
-            "min": 0.8136,
-            "max": 0.9787
+            "median": 0.8346,
+            "mean": 0.8341,
+            "std": 0.035892,
+            "min": 0.7877,
+            "max": 0.8797
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 0.859,
-            "mean": 0.87074,
-            "std": 0.067613,
-            "min": 0.8136,
-            "max": 0.9787
+            "median": 0.8346,
+            "mean": 0.8341,
+            "std": 0.035892,
+            "min": 0.7877,
+            "max": 0.8797
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 18.9433,
-            "mean": 19.44712,
-            "std": 1.717443,
-            "min": 17.8712,
-            "max": 22.3026
+            "median": 19.1505,
+            "mean": 20.45146,
+            "std": 2.677882,
+            "min": 17.9653,
+            "max": 24.3155
           },
-          "delta_vs_meshemu_vs_pct": 2.098,
-          "delta_vs_meshemu_fallback_pct": 2.633,
-          "delta_vs_mh_fallback_pct": -26.116
+          "delta_vs_meshemu_vs_pct": 6.165,
+          "delta_vs_meshemu_fallback_pct": 9.5,
+          "delta_vs_mh_fallback_pct": -23.269
         },
         "pixel_match": {
           "reference_kind": "cpu_reference",
@@ -1826,7 +1826,7 @@
     "dispatch_mode": "direct",
     "grid_x": 27,
     "grid_y": 30,
-    "generated_at_utc": "2026-12-22T19:36:43Z",
+    "generated_at_utc": "2026-12-22T23:43:11Z",
     "host": {
       "computer": "DESKTOP-LNCA7CT",
       "os_caption": "Microsoft Windows 10 IoT Enterprise LTSC",
@@ -1868,11 +1868,11 @@
         "sdk_version": 618
       },
       "meshemu_version": "0.3.1-beta",
-      "meshemu_proxy_sha256": "d5818bc88309a24dd8d0c39e254609da8e1fdebe3ca8b184dbb8e67cbe148346",
+      "meshemu_proxy_sha256": "9c8e207bbe5668d8f767ea4c3239cc8cd507f127ed2f9d83a73c43eaea5046df",
       "mesh_hybrid_dll": "<repo>\\build\\bin\\Release\\d3d12.dll",
-      "mesh_hybrid_dll_sha256": "92098a56c0158ea9bf085eed5beece2a47a8705319345091ccfd76227a6609c2",
+      "mesh_hybrid_dll_sha256": "697dede40b6625751a822f3132045dd472320c8bf8c53af136b77d987e4d5f80",
       "bench_harness": "<repo>\\build\\bench\\work\\bin\\bench_harness.exe",
-      "bench_harness_sha256": "eb2ba95cbcc8ec6205c2d81e29655afe3e8a93d29dd260a395a983339e9e7226",
+      "bench_harness_sha256": "37d0ae364fa212e832b153e54f79f5605450722c7aa485f9d5db73dcf1a3a0b1",
       "shader_ms_game_sha256": "79989c47276498ac96bde7cae73943452f4952e7386fa75388026137b7e0b9b5",
       "shader_ps_simple_sha256": "2049c0617af6035bc25650ad220046d7c458e50d99ab01c66070d817b9215652"
     },
@@ -1948,7 +1948,7 @@
             "emulation_resources_ready": true,
             "shader_model_line": "GPU: shader model 67",
             "emulated_pso_lines": [
-              "13:36:26.972 [ 5816] mesh PSO ms=df9663dd09a141052f22c4b034907f05 ps=4a933e50e155a45e1bbd2e20fe2b534b as=none -> emulated 00000000"
+              "17:42:53.988 [ 6600] mesh PSO ms=df9663dd09a141052f22c4b034907f05 ps=4a933e50e155a45e1bbd2e20fe2b534b as=none -> emulated 00000000"
             ]
           }
         },
@@ -1972,63 +1972,63 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 72.57956,
-            "mean": 72.346928,
-            "std": 2.290862,
-            "min": 69.01516,
-            "max": 74.72452
+            "median": 73.43392,
+            "mean": 75.168092,
+            "std": 4.637388,
+            "min": 72.42824,
+            "max": 83.40186
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 72.57956,
-            "mean": 72.346928,
-            "std": 2.290862,
-            "min": 69.01516,
-            "max": 74.72452
+            "median": 73.43392,
+            "mean": 75.168092,
+            "std": 4.637388,
+            "min": 72.42824,
+            "max": 83.40186
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.07258,
-            "mean": 0.072347,
-            "std": 0.002291,
-            "min": 0.069015,
-            "max": 0.074725
+            "median": 0.073434,
+            "mean": 0.075168,
+            "std": 0.004637,
+            "min": 0.072428,
+            "max": 0.083402
           },
           "fps_equiv": {
             "n": 5,
-            "median": 13777.983774,
-            "mean": 13833.53164,
-            "std": 444.016339,
-            "min": 13382.488104,
-            "max": 14489.570118
+            "median": 13617.685124,
+            "mean": 13341.149502,
+            "std": 762.593654,
+            "min": 11990.140268,
+            "max": 13806.769293
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 1.482,
-            "mean": 1.52568,
-            "std": 0.127277,
-            "min": 1.4334,
-            "max": 1.7434
+            "median": 1.4519,
+            "mean": 1.45302,
+            "std": 0.006907,
+            "min": 1.4451,
+            "max": 1.4629
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 1.482,
-            "mean": 1.52568,
-            "std": 0.127277,
-            "min": 1.4334,
-            "max": 1.7434
+            "median": 1.4519,
+            "mean": 1.45302,
+            "std": 0.006907,
+            "min": 1.4451,
+            "max": 1.4629
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 87.6672,
-            "mean": 88.83866,
-            "std": 3.306695,
-            "min": 84.6373,
-            "max": 92.8315
+            "median": 89.5239,
+            "mean": 97.91222,
+            "std": 19.009283,
+            "min": 88.8012,
+            "max": 131.9084
           },
           "delta_vs_meshemu_vs_pct": 0,
-          "delta_vs_meshemu_fallback_pct": -47.598,
-          "delta_vs_mh_fallback_pct": -59.011
+          "delta_vs_meshemu_fallback_pct": -51.61,
+          "delta_vs_mh_fallback_pct": -63.898
         },
         "pixel_match": {
           "reference_kind": "cpu_reference",
@@ -2074,7 +2074,7 @@
             "emulation_resources_ready": true,
             "shader_model_line": "GPU: shader model 67",
             "emulated_pso_lines": [
-              "13:36:27.855 [  916] mesh PSO ms=df9663dd09a141052f22c4b034907f05 ps=4a933e50e155a45e1bbd2e20fe2b534b as=none -> emulated 00000000"
+              "17:42:54.900 [ 4848] mesh PSO ms=df9663dd09a141052f22c4b034907f05 ps=4a933e50e155a45e1bbd2e20fe2b534b as=none -> emulated 00000000"
             ]
           }
         },
@@ -2098,63 +2098,63 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 138.50588,
-            "mean": 142.185992,
-            "std": 13.113831,
-            "min": 134.00604,
-            "max": 165.27832
+            "median": 151.75496,
+            "mean": 154.951544,
+            "std": 7.760547,
+            "min": 148.52992,
+            "max": 167.93036
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 138.50588,
-            "mean": 142.185992,
-            "std": 13.113831,
-            "min": 134.00604,
-            "max": 165.27832
+            "median": 151.75496,
+            "mean": 154.951544,
+            "std": 7.760547,
+            "min": 148.52992,
+            "max": 167.93036
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.138506,
-            "mean": 0.142186,
-            "std": 0.013114,
-            "min": 0.134006,
-            "max": 0.165278
+            "median": 0.151755,
+            "mean": 0.154952,
+            "std": 0.007761,
+            "min": 0.14853,
+            "max": 0.16793
           },
           "fps_equiv": {
             "n": 5,
-            "median": 7219.910086,
-            "mean": 7076.30769,
-            "std": 586.769938,
-            "min": 6050.400319,
-            "max": 7462.350205
+            "median": 6589.57045,
+            "mean": 6466.019537,
+            "std": 309.357224,
+            "min": 5954.849379,
+            "max": 6732.65023
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 1.4358,
-            "mean": 1.44126,
-            "std": 0.01662,
-            "min": 1.4283,
-            "max": 1.4701
+            "median": 1.5018,
+            "mean": 1.49746,
+            "std": 0.04871,
+            "min": 1.4464,
+            "max": 1.5563
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 1.4358,
-            "mean": 1.44126,
-            "std": 0.01662,
-            "min": 1.4283,
-            "max": 1.4701
+            "median": 1.5018,
+            "mean": 1.49746,
+            "std": 0.04871,
+            "min": 1.4464,
+            "max": 1.5563
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 168.5447,
-            "mean": 172.8688,
-            "std": 15.0852,
-            "min": 163.1737,
-            "max": 199.3806
+            "median": 183.567,
+            "mean": 187.48514,
+            "std": 9.124904,
+            "min": 180.1683,
+            "max": 202.9709
           },
-          "delta_vs_meshemu_vs_pct": 90.833,
+          "delta_vs_meshemu_vs_pct": 106.655,
           "delta_vs_meshemu_fallback_pct": 0,
-          "delta_vs_mh_fallback_pct": -21.78
+          "delta_vs_mh_fallback_pct": -25.394
         },
         "pixel_match": {
           "reference_kind": "cpu_reference",
@@ -2193,9 +2193,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fallback\\logs\\warmup\\capture.jsonl",
             "exists": true,
-            "events": 33,
+            "events": 35,
             "parse_errors": 0,
-            "log_events": 27,
+            "log_events": 29,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -2254,62 +2254,62 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 177.07176,
-            "mean": 178.244896,
-            "std": 6.169749,
-            "min": 169.79928,
-            "max": 185.54348
+            "median": 203.40904,
+            "mean": 203.61804,
+            "std": 8.766357,
+            "min": 190.94148,
+            "max": 215.26712
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 177.07176,
-            "mean": 178.244896,
-            "std": 6.169749,
-            "min": 169.79928,
-            "max": 185.54348
+            "median": 203.40904,
+            "mean": 203.61804,
+            "std": 8.766357,
+            "min": 190.94148,
+            "max": 215.26712
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.177072,
-            "mean": 0.178245,
-            "std": 0.00617,
-            "min": 0.169799,
-            "max": 0.185543
+            "median": 0.203409,
+            "mean": 0.203618,
+            "std": 0.008766,
+            "min": 0.190941,
+            "max": 0.215267
           },
           "fps_equiv": {
             "n": 5,
-            "median": 5647.427913,
-            "mean": 5615.671475,
-            "std": 195.540622,
-            "min": 5389.572299,
-            "max": 5889.30648
+            "median": 4916.202348,
+            "mean": 4918.515251,
+            "std": 213.869562,
+            "min": 4645.39127,
+            "max": 5237.206709
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 0.8556,
-            "mean": 0.85112,
-            "std": 0.030981,
-            "min": 0.8113,
-            "max": 0.8946
+            "median": 0.8309,
+            "mean": 0.83266,
+            "std": 0.021128,
+            "min": 0.8111,
+            "max": 0.8569
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 0.8556,
-            "mean": 0.85112,
-            "std": 0.030981,
-            "min": 0.8113,
-            "max": 0.8946
+            "median": 0.8309,
+            "mean": 0.83266,
+            "std": 0.021128,
+            "min": 0.8111,
+            "max": 0.8569
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 214.4969,
-            "mean": 215.55048,
-            "std": 7.624881,
-            "min": 204.7936,
-            "max": 224.2343
+            "median": 246.3727,
+            "mean": 246.39004,
+            "std": 10.660222,
+            "min": 231.0986,
+            "max": 261.1982
           },
-          "delta_vs_meshemu_vs_pct": 143.969,
-          "delta_vs_meshemu_fallback_pct": 27.844,
+          "delta_vs_meshemu_vs_pct": 176.996,
+          "delta_vs_meshemu_fallback_pct": 34.038,
           "delta_vs_mh_fallback_pct": 0
         },
         "pixel_match": {
@@ -2349,9 +2349,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fast\\logs\\warmup_fast\\capture.jsonl",
             "exists": true,
-            "events": 218,
+            "events": 220,
             "parse_errors": 0,
-            "log_events": 212,
+            "log_events": 214,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -2682,63 +2682,63 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 46.6528,
-            "mean": 46.904264,
-            "std": 1.500429,
-            "min": 45.1608,
-            "max": 48.8016
+            "median": 47.04308,
+            "mean": 46.92,
+            "std": 1.246604,
+            "min": 44.97432,
+            "max": 48.26356
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 46.6528,
-            "mean": 46.904264,
-            "std": 1.500429,
-            "min": 45.1608,
-            "max": 48.8016
+            "median": 47.04308,
+            "mean": 46.92,
+            "std": 1.246604,
+            "min": 44.97432,
+            "max": 48.26356
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.046653,
-            "mean": 0.046904,
-            "std": 0.0015,
-            "min": 0.045161,
-            "max": 0.048802
+            "median": 0.047043,
+            "mean": 0.04692,
+            "std": 0.001247,
+            "min": 0.044974,
+            "max": 0.048264
           },
           "fps_equiv": {
             "n": 5,
-            "median": 21434.940668,
-            "mean": 21337.42209,
-            "std": 680.014363,
-            "min": 20491.131438,
-            "max": 22143.097554
+            "median": 21257.111567,
+            "mean": 21325.112884,
+            "std": 576.004299,
+            "min": 20719.565652,
+            "max": 22234.910945
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 0.2807,
-            "mean": 0.28062,
-            "std": 0.003163,
-            "min": 0.2762,
-            "max": 0.285
+            "median": 0.2847,
+            "mean": 0.28438,
+            "std": 0.004258,
+            "min": 0.2785,
+            "max": 0.2901
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 0.2807,
-            "mean": 0.28062,
-            "std": 0.003163,
-            "min": 0.2762,
-            "max": 0.285
+            "median": 0.2847,
+            "mean": 0.28438,
+            "std": 0.004258,
+            "min": 0.2785,
+            "max": 0.2901
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 59.1652,
-            "mean": 60.21324,
-            "std": 1.81714,
-            "min": 58.5255,
-            "max": 62.4616
+            "median": 61.4592,
+            "mean": 61.03892,
+            "std": 1.927696,
+            "min": 58.8438,
+            "max": 63.1835
           },
-          "delta_vs_meshemu_vs_pct": -35.722,
-          "delta_vs_meshemu_fallback_pct": -66.317,
-          "delta_vs_mh_fallback_pct": -73.653
+          "delta_vs_meshemu_vs_pct": -35.938,
+          "delta_vs_meshemu_fallback_pct": -69.001,
+          "delta_vs_mh_fallback_pct": -76.873
         },
         "pixel_match": {
           "reference_kind": "cpu_reference",
@@ -2777,9 +2777,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fast\\logs\\warmup_dynamic\\capture.jsonl",
             "exists": true,
-            "events": 34,
+            "events": 36,
             "parse_errors": 0,
-            "log_events": 28,
+            "log_events": 30,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -2919,63 +2919,63 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 60.0746,
-            "mean": 59.976952,
-            "std": 1.666581,
-            "min": 57.34788,
-            "max": 61.8632
+            "median": 64.53544,
+            "mean": 65.472648,
+            "std": 3.319972,
+            "min": 62.27888,
+            "max": 70.01664
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 60.0746,
-            "mean": 59.976952,
-            "std": 1.666581,
-            "min": 57.34788,
-            "max": 61.8632
+            "median": 64.53544,
+            "mean": 65.472648,
+            "std": 3.319972,
+            "min": 62.27888,
+            "max": 70.01664
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.060075,
-            "mean": 0.059977,
-            "std": 0.001667,
-            "min": 0.057348,
-            "max": 0.061863
+            "median": 0.064535,
+            "mean": 0.065473,
+            "std": 0.00332,
+            "min": 0.062279,
+            "max": 0.070017
           },
           "fps_equiv": {
             "n": 5,
-            "median": 16645.970177,
-            "mean": 16683.556124,
-            "std": 471.805422,
-            "min": 16164.698884,
-            "max": 17437.436223
+            "median": 15495.361928,
+            "mean": 15304.494854,
+            "std": 763.044391,
+            "min": 14282.319174,
+            "max": 16056.807701
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 1.1913,
-            "mean": 1.24216,
-            "std": 0.098563,
-            "min": 1.154,
-            "max": 1.3525
+            "median": 1.2854,
+            "mean": 1.2749,
+            "std": 0.112701,
+            "min": 1.1399,
+            "max": 1.3917
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 1.1913,
-            "mean": 1.24216,
-            "std": 0.098563,
-            "min": 1.154,
-            "max": 1.3525
+            "median": 1.2854,
+            "mean": 1.2749,
+            "std": 0.112701,
+            "min": 1.1399,
+            "max": 1.3917
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 76.1172,
-            "mean": 81.90978,
-            "std": 15.029881,
-            "min": 72.6714,
-            "max": 108.6255
+            "median": 80.7124,
+            "mean": 82.01428,
+            "std": 4.950253,
+            "min": 77.5901,
+            "max": 89.0351
           },
-          "delta_vs_meshemu_vs_pct": -17.229,
-          "delta_vs_meshemu_fallback_pct": -56.627,
-          "delta_vs_mh_fallback_pct": -66.073
+          "delta_vs_meshemu_vs_pct": -12.118,
+          "delta_vs_meshemu_fallback_pct": -57.474,
+          "delta_vs_mh_fallback_pct": -68.273
         },
         "pixel_match": {
           "reference_kind": "cpu_reference",
@@ -3639,7 +3639,7 @@
     "dispatch_mode": "indirect",
     "grid_x": 9,
     "grid_y": 9,
-    "generated_at_utc": "2026-12-22T19:37:08Z",
+    "generated_at_utc": "2026-12-22T23:43:32Z",
     "host": {
       "computer": "DESKTOP-LNCA7CT",
       "os_caption": "Microsoft Windows 10 IoT Enterprise LTSC",
@@ -3681,11 +3681,11 @@
         "sdk_version": 618
       },
       "meshemu_version": "0.3.1-beta",
-      "meshemu_proxy_sha256": "7781af68ad83942a37fb2a01463def85f5f2a0bacc22db30c099ce058675cca1",
+      "meshemu_proxy_sha256": "4fe88d5c3bbfab6e1e20504644f650ace67a1d9ba679f20c7de8ce84762323a0",
       "mesh_hybrid_dll": "<repo>\\build\\bin\\Release\\d3d12.dll",
-      "mesh_hybrid_dll_sha256": "92098a56c0158ea9bf085eed5beece2a47a8705319345091ccfd76227a6609c2",
+      "mesh_hybrid_dll_sha256": "697dede40b6625751a822f3132045dd472320c8bf8c53af136b77d987e4d5f80",
       "bench_harness": "<repo>\\build\\bench\\work\\bin\\bench_harness.exe",
-      "bench_harness_sha256": "34a15cfe2325460228b88b434ddbd351d1b1ebd40763c262c3d11ca12d84fa9d",
+      "bench_harness_sha256": "bb587bda20738282cd5bb3c8491f021b1ce0b3dcf00ced77a14feb92ec12c121",
       "shader_ms_game_sha256": "79989c47276498ac96bde7cae73943452f4952e7386fa75388026137b7e0b9b5",
       "shader_ps_simple_sha256": "2049c0617af6035bc25650ad220046d7c458e50d99ab01c66070d817b9215652"
     },
@@ -3741,7 +3741,9 @@
         "pixel_hash": null,
         "covered_pixels": null,
         "run": null
-      }
+      },
+      "direct_reference_hash": "0xc8ac65937b9d7649",
+      "direct_reference_source": "warmup_direct_same_session_gpu"
     },
     "configs": {
       "mh_fallback": {
@@ -3754,9 +3756,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fallback\\logs\\warmup\\capture.jsonl",
             "exists": true,
-            "events": 34,
+            "events": 36,
             "parse_errors": 0,
-            "log_events": 27,
+            "log_events": 29,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 0,
@@ -3813,59 +3815,59 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 15.42132,
-            "mean": 15.130064,
-            "std": 0.432322,
-            "min": 14.48296,
-            "max": 15.43468
+            "median": 14.23692,
+            "mean": 14.326392,
+            "std": 0.416215,
+            "min": 13.86248,
+            "max": 14.9504
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 15.42132,
-            "mean": 15.130064,
-            "std": 0.432322,
-            "min": 14.48296,
-            "max": 15.43468
+            "median": 14.23692,
+            "mean": 14.326392,
+            "std": 0.416215,
+            "min": 13.86248,
+            "max": 14.9504
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.015421,
-            "mean": 0.01513,
-            "std": 0.000432,
-            "min": 0.014483,
-            "max": 0.015435
+            "median": 0.014237,
+            "mean": 0.014326,
+            "std": 0.000416,
+            "min": 0.013862,
+            "max": 0.01495
           },
           "fps_equiv": {
             "n": 5,
-            "median": 64845.292102,
-            "mean": 66137.584725,
-            "std": 1925.529109,
-            "min": 64789.163105,
-            "max": 69046.65897
+            "median": 70239.911442,
+            "mean": 69847.805574,
+            "std": 2003.864344,
+            "min": 66887.842466,
+            "max": 72137.16449
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 1.8574,
-            "mean": 1.8602,
-            "std": 0.015244,
-            "min": 1.8432,
-            "max": 1.8841
+            "median": 4.2623,
+            "mean": 4.32608,
+            "std": 0.123447,
+            "min": 4.252,
+            "max": 4.5424
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 1.8574,
-            "mean": 1.8602,
-            "std": 0.015244,
-            "min": 1.8432,
-            "max": 1.8841
+            "median": 4.2623,
+            "mean": 4.32608,
+            "std": 0.123447,
+            "min": 4.252,
+            "max": 4.5424
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 20.3633,
-            "mean": 20.65846,
-            "std": 0.933475,
-            "min": 19.6679,
-            "max": 22.1115
+            "median": 18.6122,
+            "mean": 18.85672,
+            "std": 0.642832,
+            "min": 18.4329,
+            "max": 19.981
           },
           "delta_vs_meshemu_vs_pct": null,
           "delta_vs_meshemu_fallback_pct": null,
@@ -3883,7 +3885,9 @@
           "big_pixels_gt2_max": 0,
           "test_hashes": [
             "0xc8ac65937b9d7649"
-          ]
+          ],
+          "direct_reference_hash": "0xc8ac65937b9d7649",
+          "direct_reference_match": true
         },
         "logs": {
           "warmup_harness_log": "<repo>\\build\\bench\\logs\\mh_fallback_warmup.log",
@@ -3908,9 +3912,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fast\\logs\\warmup_fast\\capture.jsonl",
             "exists": true,
-            "events": 34,
+            "events": 36,
             "parse_errors": 0,
-            "log_events": 27,
+            "log_events": 29,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 0,
@@ -4057,63 +4061,63 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 15.44604,
-            "mean": 15.35556,
-            "std": 0.972525,
-            "min": 13.90924,
-            "max": 16.54032
+            "median": 14.283,
+            "mean": 14.352288,
+            "std": 0.323619,
+            "min": 13.9512,
+            "max": 14.80012
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 15.44604,
-            "mean": 15.35556,
-            "std": 0.972525,
-            "min": 13.90924,
-            "max": 16.54032
+            "median": 14.283,
+            "mean": 14.352288,
+            "std": 0.323619,
+            "min": 13.9512,
+            "max": 14.80012
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.015446,
-            "mean": 0.015356,
-            "std": 0.000973,
-            "min": 0.013909,
-            "max": 0.01654
+            "median": 0.014283,
+            "mean": 0.014352,
+            "std": 0.000324,
+            "min": 0.013951,
+            "max": 0.0148
           },
           "fps_equiv": {
             "n": 5,
-            "median": 64741.513035,
-            "mean": 65338.18693,
-            "std": 4254.543614,
-            "min": 60458.322451,
-            "max": 71894.654201
+            "median": 70013.302527,
+            "mean": 69703.537558,
+            "std": 1565.569864,
+            "min": 67567.019727,
+            "max": 71678.421928
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 1.8892,
-            "mean": 2.02866,
-            "std": 0.246576,
-            "min": 1.8573,
-            "max": 2.444
+            "median": 4.2683,
+            "mean": 4.28268,
+            "std": 0.05757,
+            "min": 4.2197,
+            "max": 4.3719
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 1.8892,
-            "mean": 2.02866,
-            "std": 0.246576,
-            "min": 1.8573,
-            "max": 2.444
+            "median": 4.2683,
+            "mean": 4.28268,
+            "std": 0.05757,
+            "min": 4.2197,
+            "max": 4.3719
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 21.0991,
-            "mean": 25.46686,
-            "std": 7.165742,
-            "min": 19.8558,
-            "max": 36.5459
+            "median": 19.158,
+            "mean": 19.04764,
+            "std": 0.414491,
+            "min": 18.583,
+            "max": 19.4529
           },
           "delta_vs_meshemu_vs_pct": null,
           "delta_vs_meshemu_fallback_pct": null,
-          "delta_vs_mh_fallback_pct": 0.16
+          "delta_vs_mh_fallback_pct": 0.324
         },
         "pixel_match": {
           "reference_kind": "cpu_reference",
@@ -4127,7 +4131,9 @@
           "big_pixels_gt2_max": 0,
           "test_hashes": [
             "0xc8ac65937b9d7649"
-          ]
+          ],
+          "direct_reference_hash": "0xc8ac65937b9d7649",
+          "direct_reference_match": true
         },
         "logs": {
           "warmup_harness_log": "<repo>\\build\\bench\\logs\\mh_fast_warmup.log",
@@ -4457,7 +4463,7 @@
     "dispatch_mode": "indirect",
     "grid_x": 27,
     "grid_y": 30,
-    "generated_at_utc": "2026-12-22T19:37:32Z",
+    "generated_at_utc": "2026-12-22T23:43:54Z",
     "host": {
       "computer": "DESKTOP-LNCA7CT",
       "os_caption": "Microsoft Windows 10 IoT Enterprise LTSC",
@@ -4499,11 +4505,11 @@
         "sdk_version": 618
       },
       "meshemu_version": "0.3.1-beta",
-      "meshemu_proxy_sha256": "7673af5ada4d720fdce3b919967b14481ac19565a20c6dcb8741482729e31c6c",
+      "meshemu_proxy_sha256": "0acc6f124c1c4a4f8efbb64f50ac0c1d5dea693ed459393ed153db198690f592",
       "mesh_hybrid_dll": "<repo>\\build\\bin\\Release\\d3d12.dll",
-      "mesh_hybrid_dll_sha256": "92098a56c0158ea9bf085eed5beece2a47a8705319345091ccfd76227a6609c2",
+      "mesh_hybrid_dll_sha256": "697dede40b6625751a822f3132045dd472320c8bf8c53af136b77d987e4d5f80",
       "bench_harness": "<repo>\\build\\bench\\work\\bin\\bench_harness.exe",
-      "bench_harness_sha256": "d676a4ff5a334afc63dd04a1231bce0c439efe04f1d55e8cc56c5462c0270366",
+      "bench_harness_sha256": "5b6e09d688e33ec3376992f51907478c3e6da5f6945846a1f7c5b0f9172ec0d5",
       "shader_ms_game_sha256": "79989c47276498ac96bde7cae73943452f4952e7386fa75388026137b7e0b9b5",
       "shader_ps_simple_sha256": "2049c0617af6035bc25650ad220046d7c458e50d99ab01c66070d817b9215652"
     },
@@ -4559,7 +4565,9 @@
         "pixel_hash": null,
         "covered_pixels": null,
         "run": null
-      }
+      },
+      "direct_reference_hash": "0x46d12c32f7bd7fad",
+      "direct_reference_source": "warmup_direct_same_session_gpu"
     },
     "configs": {
       "mh_fallback": {
@@ -4572,9 +4580,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fallback\\logs\\warmup\\capture.jsonl",
             "exists": true,
-            "events": 34,
+            "events": 36,
             "parse_errors": 0,
-            "log_events": 27,
+            "log_events": 29,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 0,
@@ -4631,59 +4639,59 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 137.92352,
-            "mean": 136.600176,
-            "std": 12.865462,
-            "min": 123.43424,
-            "max": 151.28184
+            "median": 147.87024,
+            "mean": 144.444352,
+            "std": 7.002983,
+            "min": 132.32768,
+            "max": 149.21424
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 137.92352,
-            "mean": 136.600176,
-            "std": 12.865462,
-            "min": 123.43424,
-            "max": 151.28184
+            "median": 147.87024,
+            "mean": 144.444352,
+            "std": 7.002983,
+            "min": 132.32768,
+            "max": 149.21424
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.137924,
-            "mean": 0.1366,
-            "std": 0.012865,
-            "min": 0.123434,
-            "max": 0.151282
+            "median": 0.14787,
+            "mean": 0.144444,
+            "std": 0.007003,
+            "min": 0.132328,
+            "max": 0.149214
           },
           "fps_equiv": {
             "n": 5,
-            "median": 7250.395002,
-            "mean": 7373.223854,
-            "std": 698.700729,
-            "min": 6610.178723,
-            "max": 8101.479784
+            "median": 6762.685987,
+            "mean": 6936.899842,
+            "std": 356.368869,
+            "min": 6701.773236,
+            "max": 7556.997901
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 1.8676,
-            "mean": 1.8845,
-            "std": 0.033859,
-            "min": 1.8571,
-            "max": 1.9407
+            "median": 4.3129,
+            "mean": 4.32594,
+            "std": 0.091401,
+            "min": 4.2219,
+            "max": 4.4696
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 1.8676,
-            "mean": 1.8845,
-            "std": 0.033859,
-            "min": 1.8571,
-            "max": 1.9407
+            "median": 4.3129,
+            "mean": 4.32594,
+            "std": 0.091401,
+            "min": 4.2219,
+            "max": 4.4696
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 166.5813,
-            "mean": 166.0024,
-            "std": 14.840262,
-            "min": 150.5678,
-            "max": 182.4273
+            "median": 179.0658,
+            "mean": 175.14014,
+            "std": 8.394827,
+            "min": 160.7042,
+            "max": 181.0131
           },
           "delta_vs_meshemu_vs_pct": null,
           "delta_vs_meshemu_fallback_pct": null,
@@ -4701,7 +4709,9 @@
           "big_pixels_gt2_max": 0,
           "test_hashes": [
             "0x46d12c32f7bd7fad"
-          ]
+          ],
+          "direct_reference_hash": "0x46d12c32f7bd7fad",
+          "direct_reference_match": true
         },
         "logs": {
           "warmup_harness_log": "<repo>\\build\\bench\\logs\\mh_fallback_warmup.log",
@@ -4726,9 +4736,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fast\\logs\\warmup_fast\\capture.jsonl",
             "exists": true,
-            "events": 34,
+            "events": 36,
             "parse_errors": 0,
-            "log_events": 27,
+            "log_events": 29,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 0,
@@ -4875,63 +4885,63 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 54.60508,
-            "mean": 54.846392,
-            "std": 0.77924,
-            "min": 53.83624,
-            "max": 55.71932
+            "median": 55.61708,
+            "mean": 57.34408,
+            "std": 3.829318,
+            "min": 54.77668,
+            "max": 64.07732
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 54.60508,
-            "mean": 54.846392,
-            "std": 0.77924,
-            "min": 53.83624,
-            "max": 55.71932
+            "median": 55.61708,
+            "mean": 57.34408,
+            "std": 3.829318,
+            "min": 54.77668,
+            "max": 64.07732
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.054605,
-            "mean": 0.054846,
-            "std": 0.000779,
-            "min": 0.053836,
-            "max": 0.055719
+            "median": 0.055617,
+            "mean": 0.057344,
+            "std": 0.003829,
+            "min": 0.054777,
+            "max": 0.064077
           },
           "fps_equiv": {
             "n": 5,
-            "median": 18313.314439,
-            "mean": 18235.686614,
-            "std": 259.265617,
-            "min": 17947.096268,
-            "max": 18574.848466
+            "median": 17980.088131,
+            "mean": 17496.298879,
+            "std": 1080.572695,
+            "min": 15606.145825,
+            "max": 18255.943953
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 1.8785,
-            "mean": 1.91236,
-            "std": 0.076552,
-            "min": 1.8656,
-            "max": 2.0483
+            "median": 4.2758,
+            "mean": 4.33482,
+            "std": 0.137777,
+            "min": 4.2439,
+            "max": 4.5746
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 1.8785,
-            "mean": 1.91236,
-            "std": 0.076552,
-            "min": 1.8656,
-            "max": 2.0483
+            "median": 4.2758,
+            "mean": 4.33482,
+            "std": 0.137777,
+            "min": 4.2439,
+            "max": 4.5746
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 70.0627,
-            "mean": 69.62624,
-            "std": 1.170552,
-            "min": 67.8622,
-            "max": 70.6051
+            "median": 69.2442,
+            "mean": 71.46592,
+            "std": 4.740712,
+            "min": 68.5048,
+            "max": 79.7675
           },
           "delta_vs_meshemu_vs_pct": null,
           "delta_vs_meshemu_fallback_pct": null,
-          "delta_vs_mh_fallback_pct": -60.409
+          "delta_vs_mh_fallback_pct": -62.388
         },
         "pixel_match": {
           "reference_kind": "cpu_reference",
@@ -4945,7 +4955,9 @@
           "big_pixels_gt2_max": 0,
           "test_hashes": [
             "0x46d12c32f7bd7fad"
-          ]
+          ],
+          "direct_reference_hash": "0x46d12c32f7bd7fad",
+          "direct_reference_match": true
         },
         "logs": {
           "warmup_harness_log": "<repo>\\build\\bench\\logs\\mh_fast_warmup.log",
@@ -5275,7 +5287,7 @@
     "dispatch_mode": "direct",
     "grid_x": 9,
     "grid_y": 9,
-    "generated_at_utc": "2026-12-22T19:37:58Z",
+    "generated_at_utc": "2026-12-22T23:44:20Z",
     "host": {
       "computer": "DESKTOP-LNCA7CT",
       "os_caption": "Microsoft Windows 10 IoT Enterprise LTSC",
@@ -5317,11 +5329,11 @@
         "sdk_version": 618
       },
       "meshemu_version": "0.3.1-beta",
-      "meshemu_proxy_sha256": "6dd3e44b35fda2e990ad6a98b418b345a72abb5823d7f664e878143509ac14b0",
+      "meshemu_proxy_sha256": "01b692a4977e3ecd5ce686cc1ed4af895607b4c679be5b3d8a92eba4dc559005",
       "mesh_hybrid_dll": "<repo>\\build\\bin\\Release\\d3d12.dll",
-      "mesh_hybrid_dll_sha256": "92098a56c0158ea9bf085eed5beece2a47a8705319345091ccfd76227a6609c2",
+      "mesh_hybrid_dll_sha256": "697dede40b6625751a822f3132045dd472320c8bf8c53af136b77d987e4d5f80",
       "bench_harness": "<repo>\\build\\bench\\work\\bin\\bench_harness.exe",
-      "bench_harness_sha256": "79d49b1452bd4f7338a767e46609a23318a4c57c34efee4327c749170f438e61",
+      "bench_harness_sha256": "edebe3a335b82f73ed3c8a0a190c1e0f6db3432d8c9d78a2c53eeb0dbd9ead4c",
       "shader_ms_game_sha256": "79989c47276498ac96bde7cae73943452f4952e7386fa75388026137b7e0b9b5",
       "shader_ps_simple_sha256": "2049c0617af6035bc25650ad220046d7c458e50d99ab01c66070d817b9215652"
     },
@@ -5390,9 +5402,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fast\\logs\\warmup_dynamic\\capture.jsonl",
             "exists": true,
-            "events": 27,
+            "events": 29,
             "parse_errors": 0,
-            "log_events": 21,
+            "log_events": 23,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -5532,59 +5544,59 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 15.3525,
-            "mean": 15.37075,
-            "std": 2.285551,
+            "median": 13.52375,
+            "mean": 15.52225,
+            "std": 4.397869,
             "min": 13.265,
-            "max": 18.73125
+            "max": 23.36
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 0.49128,
-            "mean": 0.491864,
-            "std": 0.073138,
+            "median": 0.43276,
+            "mean": 0.496712,
+            "std": 0.140732,
             "min": 0.42448,
-            "max": 0.5994
+            "max": 0.74752
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.015352,
-            "mean": 0.015371,
-            "std": 0.002286,
+            "median": 0.013524,
+            "mean": 0.015522,
+            "std": 0.004398,
             "min": 0.013265,
-            "max": 0.018731
+            "max": 0.02336
           },
           "fps_equiv": {
             "n": 5,
-            "median": 65135.97134,
-            "mean": 66172.934513,
-            "std": 9419.961147,
-            "min": 53386.720053,
+            "median": 73943.98743,
+            "mean": 67591.610456,
+            "std": 14000.171519,
+            "min": 42808.219178,
             "max": 75386.35507
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 0.0532,
-            "mean": 0.06006,
-            "std": 0.010823,
-            "min": 0.0517,
-            "max": 0.0758
+            "median": 0.0528,
+            "mean": 0.05664,
+            "std": 0.00676,
+            "min": 0.0512,
+            "max": 0.0645
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 1.6625,
-            "mean": 1.876875,
-            "std": 0.338205,
-            "min": 1.615625,
-            "max": 2.36875
+            "median": 1.65,
+            "mean": 1.77,
+            "std": 0.211239,
+            "min": 1.6,
+            "max": 2.015625
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 1.2651,
-            "mean": 1.55694,
-            "std": 0.496108,
-            "min": 1.1456,
-            "max": 2.2773
+            "median": 2.3276,
+            "mean": 2.31226,
+            "std": 0.262871,
+            "min": 1.9892,
+            "max": 2.712
           },
           "delta_vs_meshemu_vs_pct": null,
           "delta_vs_meshemu_fallback_pct": null,
@@ -5627,9 +5639,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fast\\logs\\warmup_dynamic\\capture.jsonl",
             "exists": true,
-            "events": 27,
+            "events": 29,
             "parse_errors": 0,
-            "log_events": 21,
+            "log_events": 23,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -5769,59 +5781,59 @@
           "n": 5,
           "gpu_us_per_dispatch": {
             "n": 5,
-            "median": 11.94875,
-            "mean": 11.98925,
-            "std": 0.157124,
-            "min": 11.825,
-            "max": 12.24625
+            "median": 12.775,
+            "mean": 32.411688,
+            "std": 44.365987,
+            "min": 12.135,
+            "max": 111.773438
           },
           "gpu_ms_total": {
             "n": 5,
-            "median": 0.38236,
-            "mean": 0.383656,
-            "std": 0.005028,
-            "min": 0.3784,
-            "max": 0.39188
+            "median": 0.4088,
+            "mean": 1.037174,
+            "std": 1.419712,
+            "min": 0.38832,
+            "max": 3.57675
           },
           "ms_per_frame_equiv": {
             "n": 5,
-            "median": 0.011949,
-            "mean": 0.011989,
-            "std": 0.000157,
-            "min": 0.011825,
-            "max": 0.012246
+            "median": 0.012775,
+            "mean": 0.032412,
+            "std": 0.044366,
+            "min": 0.012135,
+            "max": 0.111773
           },
           "fps_equiv": {
             "n": 5,
-            "median": 83690.762632,
-            "mean": 83419.399128,
-            "std": 1082.257427,
-            "min": 81657.650301,
-            "max": 84566.596195
+            "median": 78277.886497,
+            "mean": 65477.267708,
+            "std": 31681.110523,
+            "min": 8946.669422,
+            "max": 82406.262876
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 0.0191,
-            "mean": 0.01936,
-            "std": 0.000493,
-            "min": 0.019,
-            "max": 0.0202
+            "median": 0.0193,
+            "mean": 0.02,
+            "std": 0.002349,
+            "min": 0.0181,
+            "max": 0.0241
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 0.596875,
-            "mean": 0.605,
-            "std": 0.015405,
-            "min": 0.59375,
-            "max": 0.63125
+            "median": 0.603125,
+            "mean": 0.625,
+            "std": 0.073421,
+            "min": 0.565625,
+            "max": 0.753125
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 1.8505,
-            "mean": 1.8759,
-            "std": 0.550036,
-            "min": 1.0339,
-            "max": 2.5417
+            "median": 2.2198,
+            "mean": 3.40194,
+            "std": 2.663272,
+            "min": 1.839,
+            "max": 8.1388
           },
           "delta_vs_meshemu_vs_pct": null,
           "delta_vs_meshemu_fallback_pct": null,
@@ -5864,9 +5876,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_fast\\logs\\warmup_fast\\capture.jsonl",
             "exists": true,
-            "events": 81,
+            "events": 83,
             "parse_errors": 0,
-            "log_events": 75,
+            "log_events": 77,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -6061,58 +6073,58 @@
           "gpu_us_per_dispatch": {
             "n": 5,
             "median": 10.4075,
-            "mean": 10.437,
-            "std": 0.066665,
+            "mean": 10.546,
+            "std": 0.310395,
             "min": 10.40625,
-            "max": 10.55625
+            "max": 11.10125
           },
           "gpu_ms_total": {
             "n": 5,
             "median": 0.33304,
-            "mean": 0.333984,
-            "std": 0.002133,
+            "mean": 0.337472,
+            "std": 0.009933,
             "min": 0.333,
-            "max": 0.3378
+            "max": 0.35524
           },
           "ms_per_frame_equiv": {
             "n": 5,
             "median": 0.010408,
-            "mean": 0.010437,
-            "std": 6.7e-05,
+            "mean": 0.010546,
+            "std": 0.00031,
             "min": 0.010406,
-            "max": 0.010556
+            "max": 0.011101
           },
           "fps_equiv": {
             "n": 5,
             "median": 96084.554408,
-            "mean": 95816.07383,
-            "std": 606.813404,
-            "min": 94730.609828,
+            "mean": 94885.941054,
+            "std": 2686.637586,
+            "min": 90079.945952,
             "max": 96096.096096
           },
           "cpu_ms_total": {
             "n": 5,
-            "median": 0.0091,
-            "mean": 0.00932,
-            "std": 0.000606,
-            "min": 0.009,
-            "max": 0.0104
+            "median": 0.0095,
+            "mean": 0.00994,
+            "std": 0.000796,
+            "min": 0.0092,
+            "max": 0.0109
           },
           "cpu_us_per_dispatch": {
             "n": 5,
-            "median": 0.284375,
-            "mean": 0.29125,
-            "std": 0.018931,
-            "min": 0.28125,
-            "max": 0.325
+            "median": 0.296875,
+            "mean": 0.310625,
+            "std": 0.024863,
+            "min": 0.2875,
+            "max": 0.340625
           },
           "wall_ms_total": {
             "n": 5,
-            "median": 2.1674,
-            "mean": 2.18386,
-            "std": 0.239323,
-            "min": 1.9461,
-            "max": 2.5554
+            "median": 1.8994,
+            "mean": 1.78364,
+            "std": 0.480027,
+            "min": 0.9782,
+            "max": 2.1974
           },
           "delta_vs_meshemu_vs_pct": null,
           "delta_vs_meshemu_fallback_pct": null,
@@ -6551,30 +6563,30 @@
   },
   "asms": {
     "mode": "AsMs",
-    "timestamp_utc": "2026-12-22T19:38:16.1634044Z",
+    "timestamp_utc": "2026-12-22T23:44:35.1785565Z",
     "grid": "9x9",
     "frames": 500,
     "warmup": 100,
-    "mesh_hybrid_dll_sha256": "92098a56c0158ea9bf085eed5beece2a47a8705319345091ccfd76227a6609c2",
+    "mesh_hybrid_dll_sha256": "697dede40b6625751a822f3132045dd472320c8bf8c53af136b77d987e4d5f80",
     "capture": "off_reps",
     "reference_kind": "deterministic_self+cull_check",
     "pixel_hash": "0x02441de45ad058c5",
     "covered_pixels": 25976,
     "full_uncull_covered_pixels": 51044,
     "culled_pixel_pct": 49.11,
-    "gpu_us_median": 13.7018,
-    "gpu_us_min": 13.2977,
-    "gpu_us_max": 17.9394,
-    "cpu_us_median": 3.548,
+    "gpu_us_median": 14.3195,
+    "gpu_us_min": 12.393,
+    "gpu_us_max": 14.3758,
+    "cpu_us_median": 3.96,
     "gpu_samples_us": [
-      13.29768,
-      17.93944,
-      13.70176
+      14.37576,
+      14.31952,
+      12.39304
     ],
     "cpu_samples_us": [
-      4.0864,
-      3.4664,
-      3.548
+      3.4862,
+      3.9776,
+      3.96
     ],
     "emulated_dispatches": 1,
     "skipped_dispatches": 0,
@@ -6592,7 +6604,7 @@
     "benchmark_mode": "ColdStart",
     "grid_x": 9,
     "grid_y": 9,
-    "generated_at_utc": "2026-12-22T19:38:48Z",
+    "generated_at_utc": "2026-12-22T23:45:02Z",
     "host": {
       "computer": "DESKTOP-LNCA7CT",
       "os_caption": "Microsoft Windows 10 IoT Enterprise LTSC",
@@ -6634,13 +6646,13 @@
         "sdk_version": 618
       },
       "meshemu_version": "0.3.1-beta",
-      "meshemu_proxy_sha256": "4fa31745c47f27253e006c88261f7728244615daebd6fa5ab210bf928f94e8d2",
+      "meshemu_proxy_sha256": "67550775149d4b220f1c2dba00cbc87e675518e1ffd35b2b2da1a3e006b14fe4",
       "mesh_hybrid_dll": "<repo>\\build\\bin\\Release\\d3d12.dll",
-      "mesh_hybrid_dll_sha256": "92098a56c0158ea9bf085eed5beece2a47a8705319345091ccfd76227a6609c2",
+      "mesh_hybrid_dll_sha256": "697dede40b6625751a822f3132045dd472320c8bf8c53af136b77d987e4d5f80",
       "mesh_warmer": "<repo>\\build\\bin\\Release\\mesh_warmer.exe",
-      "mesh_warmer_sha256": "3e6f014ef74ad405a81baa0378ca72bd05e5e4b8243127f3dce43a859eb7ad9d",
+      "mesh_warmer_sha256": "be0cfbf6e53eae5c2e716dbaffc1f2715f8a28f03d3912aa2cacbe2e4ad42663",
       "bench_harness": "<repo>\\build\\bench\\work\\bin\\bench_harness.exe",
-      "bench_harness_sha256": "04f872614c9d213ad5b342a4bfe8792971c66bdeb7808961057160896d6ec055",
+      "bench_harness_sha256": "3d829db23847cf903b0a0d086398f1123778a0404b90ae097308ac0428317ffb",
       "shader_ms_game_sha256": "79989c47276498ac96bde7cae73943452f4952e7386fa75388026137b7e0b9b5",
       "shader_ps_simple_sha256": "2049c0617af6035bc25650ad220046d7c458e50d99ab01c66070d817b9215652",
       "pso_cache": "<repo>\\build\\bench\\runs\\mh_prewarmed\\cache\\pso_cache.bin",
@@ -6718,43 +6730,43 @@
           "pso_count": 1,
           "pso_create_ms": {
             "n": 5,
-            "median": 0.929,
-            "mean": 1.05048,
-            "std": 0.312275,
-            "min": 0.8872,
-            "max": 1.6079
+            "median": 0.9332,
+            "mean": 1.09006,
+            "std": 0.36634,
+            "min": 0.8911,
+            "max": 1.7437
           },
           "pso_create_ms_per_pso": {
             "n": 5,
-            "median": 0.929,
-            "mean": 1.05048,
-            "std": 0.312275,
-            "min": 0.8872,
-            "max": 1.6079
+            "median": 0.9332,
+            "mean": 1.09006,
+            "std": 0.36634,
+            "min": 0.8911,
+            "max": 1.7437
           },
           "record_ms": {
             "n": 5,
-            "median": 20.7012,
-            "mean": 24.95262,
-            "std": 6.540506,
-            "min": 20.016,
-            "max": 33.9221
+            "median": 20.2254,
+            "mean": 20.3221,
+            "std": 0.384613,
+            "min": 19.7867,
+            "max": 20.7226
           },
           "first_frame_ms": {
             "n": 5,
-            "median": 0.9296,
-            "mean": 0.85152,
-            "std": 0.350379,
-            "min": 0.2541,
-            "max": 1.1825
+            "median": 0.545,
+            "mean": 0.74012,
+            "std": 0.301604,
+            "min": 0.5098,
+            "max": 1.1339
           },
           "first_dispatch_gpu_ms": {
             "n": 5,
-            "median": 0.0954,
-            "mean": 0.0806,
-            "std": 0.031353,
-            "min": 0.0246,
-            "max": 0.09572
+            "median": 0.096,
+            "mean": 0.098216,
+            "std": 0.003846,
+            "min": 0.09512,
+            "max": 0.1028
           },
           "delta_vs_meshemu_cold_pct": {
             "pso_create_ms": 0,
@@ -6764,11 +6776,11 @@
             "first_dispatch_gpu_ms": 0
           },
           "delta_vs_mh_cold_pct": {
-            "pso_create_ms": -34.193,
-            "pso_create_ms_per_pso": -34.193,
-            "record_ms": -79.219,
-            "first_frame_ms": -4.046,
-            "first_dispatch_gpu_ms": -32.551
+            "pso_create_ms": -13.999,
+            "pso_create_ms_per_pso": -13.999,
+            "record_ms": -65.936,
+            "first_frame_ms": -11.884,
+            "first_dispatch_gpu_ms": -32.735
           }
         },
         "pixel_match": {
@@ -6801,7 +6813,7 @@
             "<repo>\\build\\bench\\logs\\meshemu_cold_rep5.compare.log"
           ]
         },
-        "rep1_pso_create_ms": 1.6079,
+        "rep1_pso_create_ms": 1.7437,
         "repeat_count": 5
       },
       "mh_prewarmed": {
@@ -6814,9 +6826,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_prep\\logs\\warmup_fast\\capture.jsonl",
             "exists": true,
-            "events": 218,
+            "events": 220,
             "parse_errors": 0,
-            "log_events": 212,
+            "log_events": 214,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -7162,6 +7174,16 @@
             "bundles_valid": 1,
             "cache_root": "<repo>\\build\\bench\\runs\\mh_prewarmed\\cache\\translated",
             "commit_status": "ok",
+            "d3d12_core_path": "<repo>\\build\\bin\\Release\\warmer_stage\\8376\\D3D12\\D3D12Core.dll",
+            "d3d12_core_version": "1.618.3.0",
+            "d3d12_debug": false,
+            "d3d12_debug_layer": false,
+            "d3d12_debug_messages": [],
+            "d3d12_debug_status": "not_requested",
+            "d3d12_infoqueue_errors": 0,
+            "d3d12_infoqueue_messages": 0,
+            "d3d12_infoqueue_warnings": 0,
+            "d3d12_sdk_status": "exports_enabled; SetSDKVersion=ok",
             "dry_run": false,
             "exe_name": "bench_harness.exe",
             "failed": [],
@@ -7203,7 +7225,7 @@
                 "root_sig_source": "sidecar",
                 "stage": "vs_fast",
                 "state": "ok",
-                "time_ms": 2,
+                "time_ms": 1,
                 "variant": "fast"
               },
               {
@@ -7216,7 +7238,7 @@
                 "root_sig_source": "sidecar",
                 "stage": "vs_fallback",
                 "state": "ok",
-                "time_ms": 2,
+                "time_ms": 1,
                 "variant": "fallback"
               },
               {
@@ -7229,7 +7251,7 @@
                 "root_sig_source": "sidecar",
                 "stage": "vs_tier0",
                 "state": "ok",
-                "time_ms": 2,
+                "time_ms": 1,
                 "variant": "tier0"
               }
             ],
@@ -7315,8 +7337,8 @@
               "<user>\\Documents\\edgar\\build\\warm_sample\\rs"
             ],
             "threads": 16,
-            "timestamp_utc": "2026-12-22T19:38:43Z",
-            "total_time_ms": 221
+            "timestamp_utc": "2026-12-22T23:44:57Z",
+            "total_time_ms": 144
           }
         },
         "pso_count": 1,
@@ -7325,57 +7347,57 @@
           "pso_count": 1,
           "pso_create_ms": {
             "n": 5,
-            "median": 0.7085,
-            "mean": 0.7329,
-            "std": 0.157896,
-            "min": 0.5142,
-            "max": 0.9503
+            "median": 0.5258,
+            "mean": 0.58534,
+            "std": 0.104015,
+            "min": 0.502,
+            "max": 0.7455
           },
           "pso_create_ms_per_pso": {
             "n": 5,
-            "median": 0.7085,
-            "mean": 0.7329,
-            "std": 0.157896,
-            "min": 0.5142,
-            "max": 0.9503
+            "median": 0.5258,
+            "mean": 0.58534,
+            "std": 0.104015,
+            "min": 0.502,
+            "max": 0.7455
           },
           "record_ms": {
             "n": 5,
-            "median": 94.8592,
-            "mean": 83.87994,
-            "std": 18.719391,
-            "min": 63.0673,
-            "max": 99.8046
+            "median": 60.6066,
+            "mean": 68.08438,
+            "std": 15.647935,
+            "min": 58.0589,
+            "max": 95.5869
           },
           "first_frame_ms": {
             "n": 5,
-            "median": 0.5648,
-            "mean": 0.73382,
-            "std": 0.237404,
-            "min": 0.5546,
-            "max": 0.9946
+            "median": 0.5719,
+            "mean": 0.66172,
+            "std": 0.215618,
+            "min": 0.5344,
+            "max": 1.0459
           },
           "first_dispatch_gpu_ms": {
             "n": 5,
-            "median": 0.14049,
-            "mean": 0.139902,
-            "std": 0.003353,
-            "min": 0.1362,
-            "max": 0.14361
+            "median": 0.14108,
+            "mean": 0.141162,
+            "std": 0.00171,
+            "min": 0.1385,
+            "max": 0.1429
           },
           "delta_vs_meshemu_cold_pct": {
-            "pso_create_ms": -23.735,
-            "pso_create_ms_per_pso": -23.735,
-            "record_ms": 358.23,
-            "first_frame_ms": -39.243,
-            "first_dispatch_gpu_ms": 47.264
+            "pso_create_ms": -43.656,
+            "pso_create_ms_per_pso": -43.656,
+            "record_ms": 199.656,
+            "first_frame_ms": 4.936,
+            "first_dispatch_gpu_ms": 46.958
           },
           "delta_vs_mh_cold_pct": {
-            "pso_create_ms": -49.812,
-            "pso_create_ms_per_pso": -49.812,
-            "record_ms": -4.777,
-            "first_frame_ms": -41.701,
-            "first_dispatch_gpu_ms": -0.672
+            "pso_create_ms": -51.544,
+            "pso_create_ms_per_pso": -51.544,
+            "record_ms": 2.075,
+            "first_frame_ms": -7.534,
+            "first_dispatch_gpu_ms": -1.149
           }
         },
         "pixel_match": {
@@ -7408,7 +7430,7 @@
             "<repo>\\build\\bench\\logs\\mh_prewarmed_cold_rep5.compare.log"
           ]
         },
-        "rep1_pso_create_ms": 0.7027,
+        "rep1_pso_create_ms": 0.7455,
         "repeat_count": 5
       },
       "mh_cold": {
@@ -7421,9 +7443,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_prep\\logs\\warmup_fast\\capture.jsonl",
             "exists": true,
-            "events": 218,
+            "events": 220,
             "parse_errors": 0,
-            "log_events": 212,
+            "log_events": 214,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -7770,50 +7792,50 @@
           "pso_count": 1,
           "pso_create_ms": {
             "n": 5,
-            "median": 1.4117,
-            "mean": 1.98808,
-            "std": 1.642802,
-            "min": 1.0841,
-            "max": 4.9127
+            "median": 1.0851,
+            "mean": 1.95422,
+            "std": 1.946303,
+            "min": 1.07,
+            "max": 5.4358
           },
           "pso_create_ms_per_pso": {
             "n": 5,
-            "median": 1.4117,
-            "mean": 1.98808,
-            "std": 1.642802,
-            "min": 1.0841,
-            "max": 4.9127
+            "median": 1.0851,
+            "mean": 1.95422,
+            "std": 1.946303,
+            "min": 1.07,
+            "max": 5.4358
           },
           "record_ms": {
             "n": 5,
-            "median": 99.6175,
-            "mean": 90.43376,
-            "std": 29.773265,
-            "min": 59.765,
-            "max": 130.0514
+            "median": 59.3743,
+            "mean": 64.8664,
+            "std": 13.378525,
+            "min": 58.1295,
+            "max": 88.7779
           },
           "first_frame_ms": {
             "n": 5,
-            "median": 0.9688,
-            "mean": 0.82022,
-            "std": 0.227028,
-            "min": 0.5489,
-            "max": 0.9961
+            "median": 0.6185,
+            "mean": 0.79834,
+            "std": 0.283641,
+            "min": 0.5697,
+            "max": 1.2033
           },
           "first_dispatch_gpu_ms": {
             "n": 5,
-            "median": 0.14144,
-            "mean": 0.140914,
-            "std": 0.00204,
-            "min": 0.13756,
-            "max": 0.14306
+            "median": 0.14272,
+            "mean": 0.142694,
+            "std": 0.000931,
+            "min": 0.14143,
+            "max": 0.14402
           },
           "delta_vs_meshemu_cold_pct": {
-            "pso_create_ms": 51.959,
-            "pso_create_ms_per_pso": 51.959,
-            "record_ms": 381.216,
-            "first_frame_ms": 4.217,
-            "first_dispatch_gpu_ms": 48.26
+            "pso_create_ms": 16.277,
+            "pso_create_ms_per_pso": 16.277,
+            "record_ms": 193.563,
+            "first_frame_ms": 13.486,
+            "first_dispatch_gpu_ms": 48.667
           },
           "delta_vs_mh_cold_pct": {
             "pso_create_ms": 0,
@@ -7853,7 +7875,7 @@
             "<repo>\\build\\bench\\logs\\mh_cold_cold_rep5.compare.log"
           ]
         },
-        "rep1_pso_create_ms": 4.9127,
+        "rep1_pso_create_ms": 5.4358,
         "repeat_count": 5
       }
     },
@@ -8257,7 +8279,7 @@
     "benchmark_mode": "ColdStart",
     "grid_x": 9,
     "grid_y": 9,
-    "generated_at_utc": "2026-12-22T19:39:17Z",
+    "generated_at_utc": "2026-12-22T23:45:29Z",
     "host": {
       "computer": "DESKTOP-LNCA7CT",
       "os_caption": "Microsoft Windows 10 IoT Enterprise LTSC",
@@ -8299,13 +8321,13 @@
         "sdk_version": 618
       },
       "meshemu_version": "0.3.1-beta",
-      "meshemu_proxy_sha256": "c744b6fbd634b27f186170317bf60dc5d8cbadd1bbff4ae7aea33733c197b5df",
+      "meshemu_proxy_sha256": "30bcec369a555d103bb2fbb482dccde7bcca489749077fd2e3bac0832f841618",
       "mesh_hybrid_dll": "<repo>\\build\\bin\\Release\\d3d12.dll",
-      "mesh_hybrid_dll_sha256": "92098a56c0158ea9bf085eed5beece2a47a8705319345091ccfd76227a6609c2",
+      "mesh_hybrid_dll_sha256": "697dede40b6625751a822f3132045dd472320c8bf8c53af136b77d987e4d5f80",
       "mesh_warmer": "<repo>\\build\\bin\\Release\\mesh_warmer.exe",
-      "mesh_warmer_sha256": "3e6f014ef74ad405a81baa0378ca72bd05e5e4b8243127f3dce43a859eb7ad9d",
+      "mesh_warmer_sha256": "be0cfbf6e53eae5c2e716dbaffc1f2715f8a28f03d3912aa2cacbe2e4ad42663",
       "bench_harness": "<repo>\\build\\bench\\work\\bin\\bench_harness.exe",
-      "bench_harness_sha256": "beb967d2468c23fc6f3dadadfc1e991ca8691b495a42df8a5ba84e95aba2f4c9",
+      "bench_harness_sha256": "4da8ef82e4ad69dd34603fb2af39d05325566e40737efa03a05709f493e5b0ac",
       "shader_ms_game_sha256": "79989c47276498ac96bde7cae73943452f4952e7386fa75388026137b7e0b9b5",
       "shader_ps_simple_sha256": "2049c0617af6035bc25650ad220046d7c458e50d99ab01c66070d817b9215652",
       "pso_cache": "<repo>\\build\\bench\\runs\\mh_prewarmed\\cache\\pso_cache.bin",
@@ -8383,43 +8405,43 @@
           "pso_count": 4,
           "pso_create_ms": {
             "n": 5,
-            "median": 2.6373,
-            "mean": 3.14422,
-            "std": 1.153177,
-            "min": 2.5966,
-            "max": 5.2062
+            "median": 2.733,
+            "mean": 3.2116,
+            "std": 1.158134,
+            "min": 2.6162,
+            "max": 5.2796
           },
           "pso_create_ms_per_pso": {
             "n": 5,
-            "median": 0.659325,
-            "mean": 0.786055,
-            "std": 0.288294,
-            "min": 0.64915,
-            "max": 1.30155
+            "median": 0.68325,
+            "mean": 0.8029,
+            "std": 0.289533,
+            "min": 0.65405,
+            "max": 1.3199
           },
           "record_ms": {
             "n": 5,
-            "median": 21.7762,
-            "mean": 27.7361,
-            "std": 9.868811,
-            "min": 19.7788,
-            "max": 39.2879
+            "median": 20.3272,
+            "mean": 20.23968,
+            "std": 0.371383,
+            "min": 19.7969,
+            "max": 20.6975
           },
           "first_frame_ms": {
             "n": 5,
-            "median": 0.5085,
-            "mean": 0.5235,
-            "std": 0.265171,
-            "min": 0.2408,
-            "max": 0.953
+            "median": 0.7905,
+            "mean": 0.6652,
+            "std": 0.293924,
+            "min": 0.2187,
+            "max": 0.9751
           },
           "first_dispatch_gpu_ms": {
             "n": 5,
-            "median": 0.09516,
-            "mean": 0.070068,
-            "std": 0.035669,
-            "min": 0.02564,
-            "max": 0.09636
+            "median": 0.09636,
+            "mean": 0.082892,
+            "std": 0.033452,
+            "min": 0.02328,
+            "max": 0.1028
           },
           "delta_vs_meshemu_cold_pct": {
             "pso_create_ms": 0,
@@ -8429,11 +8451,11 @@
             "first_dispatch_gpu_ms": 0
           },
           "delta_vs_mh_cold_pct": {
-            "pso_create_ms": -56.331,
-            "pso_create_ms_per_pso": -56.331,
-            "record_ms": -77.917,
-            "first_frame_ms": -45.387,
-            "first_dispatch_gpu_ms": -33.399
+            "pso_create_ms": -26.823,
+            "pso_create_ms_per_pso": -26.823,
+            "record_ms": -65.309,
+            "first_frame_ms": -21.053,
+            "first_dispatch_gpu_ms": -32.63
           }
         },
         "pixel_match": {
@@ -8466,7 +8488,7 @@
             "<repo>\\build\\bench\\logs\\meshemu_cold_rep5.compare.log"
           ]
         },
-        "rep1_pso_create_ms": 5.2062,
+        "rep1_pso_create_ms": 5.2796,
         "repeat_count": 5
       },
       "mh_prewarmed": {
@@ -8479,9 +8501,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_prep\\logs\\warmup_fast\\capture.jsonl",
             "exists": true,
-            "events": 236,
+            "events": 238,
             "parse_errors": 0,
-            "log_events": 227,
+            "log_events": 229,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -8938,6 +8960,16 @@
             "bundles_valid": 4,
             "cache_root": "<repo>\\build\\bench\\runs\\mh_prewarmed\\cache\\translated",
             "commit_status": "ok",
+            "d3d12_core_path": "<repo>\\build\\bin\\Release\\warmer_stage\\6168\\D3D12\\D3D12Core.dll",
+            "d3d12_core_version": "1.618.3.0",
+            "d3d12_debug": false,
+            "d3d12_debug_layer": false,
+            "d3d12_debug_messages": [],
+            "d3d12_debug_status": "not_requested",
+            "d3d12_infoqueue_errors": 0,
+            "d3d12_infoqueue_messages": 0,
+            "d3d12_infoqueue_warnings": 0,
+            "d3d12_sdk_status": "exports_enabled; SetSDKVersion=ok",
             "dry_run": false,
             "exe_name": "bench_harness.exe",
             "failed": [],
@@ -9005,7 +9037,7 @@
                 "root_sig_source": "sidecar",
                 "stage": "vs_tier0",
                 "state": "ok",
-                "time_ms": 2,
+                "time_ms": 1,
                 "variant": "tier0"
               },
               {
@@ -9200,7 +9232,7 @@
                 "root_sig_source": "sidecar",
                 "stage": "vs_tier0",
                 "state": "ok",
-                "time_ms": 0,
+                "time_ms": 1,
                 "variant": "tier0"
               }
             ],
@@ -9286,8 +9318,8 @@
               "<user>\\Documents\\edgar\\build\\warm_sample\\rs"
             ],
             "threads": 16,
-            "timestamp_utc": "2026-12-22T19:39:12Z",
-            "total_time_ms": 212
+            "timestamp_utc": "2026-12-22T23:45:24Z",
+            "total_time_ms": 166
           }
         },
         "pso_count": 4,
@@ -9296,57 +9328,57 @@
           "pso_count": 4,
           "pso_create_ms": {
             "n": 5,
-            "median": 1.2831,
-            "mean": 2.09376,
-            "std": 1.267913,
-            "min": 1.0813,
-            "max": 3.5361
+            "median": 1.0929,
+            "mean": 1.18524,
+            "std": 0.138496,
+            "min": 1.0844,
+            "max": 1.3924
           },
           "pso_create_ms_per_pso": {
             "n": 5,
-            "median": 0.320775,
-            "mean": 0.52344,
-            "std": 0.316978,
-            "min": 0.270325,
-            "max": 0.884025
+            "median": 0.273225,
+            "mean": 0.29631,
+            "std": 0.034624,
+            "min": 0.2711,
+            "max": 0.3481
           },
           "record_ms": {
             "n": 5,
-            "median": 100.2557,
-            "mean": 88.0496,
-            "std": 21.639806,
-            "min": 64.3113,
-            "max": 107.4005
+            "median": 57.9355,
+            "mean": 64.88598,
+            "std": 15.514528,
+            "min": 57.2754,
+            "max": 92.6154
           },
           "first_frame_ms": {
             "n": 5,
-            "median": 0.7437,
-            "mean": 0.60546,
-            "std": 0.344789,
-            "min": 0.2392,
-            "max": 1.0202
+            "median": 0.5899,
+            "mean": 0.76862,
+            "std": 0.458301,
+            "min": 0.2374,
+            "max": 1.3825
           },
           "first_dispatch_gpu_ms": {
             "n": 5,
-            "median": 0.14308,
-            "mean": 0.098696,
-            "std": 0.061123,
-            "min": 0.03152,
-            "max": 0.1438
+            "median": 0.14248,
+            "mean": 0.120072,
+            "std": 0.048875,
+            "min": 0.03272,
+            "max": 0.14352
           },
           "delta_vs_meshemu_cold_pct": {
-            "pso_create_ms": -51.348,
-            "pso_create_ms_per_pso": -51.348,
-            "record_ms": 360.391,
-            "first_frame_ms": 46.254,
-            "first_dispatch_gpu_ms": 50.357
+            "pso_create_ms": -60.011,
+            "pso_create_ms_per_pso": -60.011,
+            "record_ms": 185.015,
+            "first_frame_ms": -25.376,
+            "first_dispatch_gpu_ms": 47.862
           },
           "delta_vs_mh_cold_pct": {
-            "pso_create_ms": -78.754,
-            "pso_create_ms_per_pso": -78.754,
-            "record_ms": 1.67,
-            "first_frame_ms": -20.127,
-            "first_dispatch_gpu_ms": 0.14
+            "pso_create_ms": -70.737,
+            "pso_create_ms_per_pso": -70.737,
+            "record_ms": -1.124,
+            "first_frame_ms": -41.087,
+            "first_dispatch_gpu_ms": -0.385
           }
         },
         "pixel_match": {
@@ -9379,7 +9411,7 @@
             "<repo>\\build\\bench\\logs\\mh_prewarmed_cold_rep5.compare.log"
           ]
         },
-        "rep1_pso_create_ms": 1.2831,
+        "rep1_pso_create_ms": 1.3924,
         "repeat_count": 5
       },
       "mh_cold": {
@@ -9392,9 +9424,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_prep\\logs\\warmup_fast\\capture.jsonl",
             "exists": true,
-            "events": 236,
+            "events": 238,
             "parse_errors": 0,
-            "log_events": 227,
+            "log_events": 229,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -9857,50 +9889,50 @@
           "pso_count": 4,
           "pso_create_ms": {
             "n": 5,
-            "median": 6.0393,
-            "mean": 8.03736,
-            "std": 6.976861,
-            "min": 3.6646,
-            "max": 20.3297
+            "median": 3.7348,
+            "mean": 6.62152,
+            "std": 5.863227,
+            "min": 3.6205,
+            "max": 17.0568
           },
           "pso_create_ms_per_pso": {
             "n": 5,
-            "median": 1.509825,
-            "mean": 2.00934,
-            "std": 1.744215,
-            "min": 0.91615,
-            "max": 5.082425
+            "median": 0.9337,
+            "mean": 1.65538,
+            "std": 1.465807,
+            "min": 0.905125,
+            "max": 4.2642
           },
           "record_ms": {
             "n": 5,
-            "median": 98.6092,
-            "mean": 90.24778,
-            "std": 27.304357,
-            "min": 61.8195,
-            "max": 126.273
+            "median": 58.5943,
+            "mean": 66.21814,
+            "std": 12.392998,
+            "min": 57.951,
+            "max": 86.6122
           },
           "first_frame_ms": {
             "n": 5,
-            "median": 0.9311,
-            "mean": 0.80688,
-            "std": 0.389635,
-            "min": 0.2688,
-            "max": 1.2575
+            "median": 1.0013,
+            "mean": 0.95926,
+            "std": 0.239966,
+            "min": 0.5766,
+            "max": 1.1635
           },
           "first_dispatch_gpu_ms": {
             "n": 5,
-            "median": 0.14288,
-            "mean": 0.120932,
-            "std": 0.049492,
-            "min": 0.0324,
-            "max": 0.1434
+            "median": 0.14303,
+            "mean": 0.169176,
+            "std": 0.059322,
+            "min": 0.14172,
+            "max": 0.27529
           },
           "delta_vs_meshemu_cold_pct": {
-            "pso_create_ms": 128.996,
-            "pso_create_ms_per_pso": 128.996,
-            "record_ms": 352.83,
-            "first_frame_ms": 83.107,
-            "first_dispatch_gpu_ms": 50.147
+            "pso_create_ms": 36.656,
+            "pso_create_ms_per_pso": 36.656,
+            "record_ms": 188.256,
+            "first_frame_ms": 26.667,
+            "first_dispatch_gpu_ms": 48.433
           },
           "delta_vs_mh_cold_pct": {
             "pso_create_ms": 0,
@@ -9940,7 +9972,7 @@
             "<repo>\\build\\bench\\logs\\mh_cold_cold_rep5.compare.log"
           ]
         },
-        "rep1_pso_create_ms": 20.3297,
+        "rep1_pso_create_ms": 17.0568,
         "repeat_count": 5
       }
     },
@@ -10368,7 +10400,7 @@
     "benchmark_mode": "ColdStartHeavy",
     "grid_x": 9,
     "grid_y": 9,
-    "generated_at_utc": "2026-12-22T19:39:47Z",
+    "generated_at_utc": "2026-12-22T23:46:00Z",
     "host": {
       "computer": "DESKTOP-LNCA7CT",
       "os_caption": "Microsoft Windows 10 IoT Enterprise LTSC",
@@ -10410,13 +10442,13 @@
         "sdk_version": 618
       },
       "meshemu_version": "0.3.1-beta",
-      "meshemu_proxy_sha256": "39f04aa49211edaf19a8767939159153ff3d4457a8a9bf9203a2940547469617",
+      "meshemu_proxy_sha256": "9967b1cef0a2f8fd5c538c6b1c25f373c9677f50cf41d4caa206f667229a03c2",
       "mesh_hybrid_dll": "<repo>\\build\\bin\\Release\\d3d12.dll",
-      "mesh_hybrid_dll_sha256": "92098a56c0158ea9bf085eed5beece2a47a8705319345091ccfd76227a6609c2",
+      "mesh_hybrid_dll_sha256": "697dede40b6625751a822f3132045dd472320c8bf8c53af136b77d987e4d5f80",
       "mesh_warmer": "<repo>\\build\\bin\\Release\\mesh_warmer.exe",
-      "mesh_warmer_sha256": "3e6f014ef74ad405a81baa0378ca72bd05e5e4b8243127f3dce43a859eb7ad9d",
+      "mesh_warmer_sha256": "be0cfbf6e53eae5c2e716dbaffc1f2715f8a28f03d3912aa2cacbe2e4ad42663",
       "bench_harness": "<repo>\\build\\bench\\work\\bin\\bench_harness.exe",
-      "bench_harness_sha256": "616c6b0ca18b4f61ace23226eaf75298716dfe06f08338c6b4877712af77e798",
+      "bench_harness_sha256": "beb8bf401e46787b6608da95ddcf6dddc5928268adf22c2345064b931469591f",
       "shader_ms_game_sha256": "79989c47276498ac96bde7cae73943452f4952e7386fa75388026137b7e0b9b5",
       "shader_ps_simple_sha256": "2049c0617af6035bc25650ad220046d7c458e50d99ab01c66070d817b9215652",
       "pso_cache": "<repo>\\build\\bench\\runs\\mh_prewarmed\\cache\\pso_cache.bin",
@@ -10494,43 +10526,43 @@
           "pso_count": 16,
           "pso_create_ms": {
             "n": 3,
-            "median": 9.3707,
-            "mean": 11.958433,
-            "std": 4.52563,
-            "min": 9.3205,
-            "max": 17.1841
+            "median": 9.5872,
+            "mean": 12.606267,
+            "std": 5.299741,
+            "min": 9.5059,
+            "max": 18.7257
           },
           "pso_create_ms_per_pso": {
             "n": 3,
-            "median": 0.585669,
-            "mean": 0.747402,
-            "std": 0.282852,
-            "min": 0.582531,
-            "max": 1.074006
+            "median": 0.5992,
+            "mean": 0.787892,
+            "std": 0.331234,
+            "min": 0.594119,
+            "max": 1.170356
           },
           "record_ms": {
             "n": 3,
-            "median": 22.2147,
-            "mean": 23.203033,
-            "std": 3.664462,
-            "min": 20.1341,
-            "max": 27.2603
+            "median": 20.4537,
+            "mean": 21.803067,
+            "std": 2.410721,
+            "min": 20.3692,
+            "max": 24.5863
           },
           "first_frame_ms": {
             "n": 3,
-            "median": 1.1415,
-            "mean": 0.9643,
-            "std": 0.372846,
-            "min": 0.5359,
-            "max": 1.2155
+            "median": 0.232,
+            "mean": 0.235067,
+            "std": 0.010734,
+            "min": 0.2262,
+            "max": 0.247
           },
           "first_dispatch_gpu_ms": {
             "n": 3,
-            "median": 0.09568,
-            "mean": 0.09582,
-            "std": 0.000524,
-            "min": 0.09538,
-            "max": 0.0964
+            "median": 0.02308,
+            "mean": 0.023973,
+            "std": 0.001688,
+            "min": 0.02292,
+            "max": 0.02592
           },
           "delta_vs_meshemu_cold_pct": {
             "pso_create_ms": 0,
@@ -10540,11 +10572,11 @@
             "first_dispatch_gpu_ms": 0
           },
           "delta_vs_mh_cold_pct": {
-            "pso_create_ms": -38.663,
-            "pso_create_ms_per_pso": -38.663,
-            "record_ms": -72.355,
-            "first_frame_ms": 16.515,
-            "first_dispatch_gpu_ms": -35.351
+            "pso_create_ms": -35.089,
+            "pso_create_ms_per_pso": -35.089,
+            "record_ms": -65.307,
+            "first_frame_ms": -79.204,
+            "first_dispatch_gpu_ms": -84.372
           }
         },
         "pixel_match": {
@@ -10573,7 +10605,7 @@
             "<repo>\\build\\bench\\logs\\meshemu_cold_rep3.compare.log"
           ]
         },
-        "rep1_pso_create_ms": 17.1841,
+        "rep1_pso_create_ms": 18.7257,
         "repeat_count": 3
       },
       "mh_prewarmed": {
@@ -10586,9 +10618,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_prep\\logs\\warmup_fast\\capture.jsonl",
             "exists": true,
-            "events": 308,
+            "events": 310,
             "parse_errors": 0,
-            "log_events": 287,
+            "log_events": 289,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -11489,6 +11521,16 @@
             "bundles_valid": 16,
             "cache_root": "<repo>\\build\\bench\\runs\\mh_prewarmed\\cache\\translated",
             "commit_status": "ok",
+            "d3d12_core_path": "<repo>\\build\\bin\\Release\\warmer_stage\\6312\\D3D12\\D3D12Core.dll",
+            "d3d12_core_version": "1.618.3.0",
+            "d3d12_debug": false,
+            "d3d12_debug_layer": false,
+            "d3d12_debug_messages": [],
+            "d3d12_debug_status": "not_requested",
+            "d3d12_infoqueue_errors": 0,
+            "d3d12_infoqueue_messages": 0,
+            "d3d12_infoqueue_warnings": 0,
+            "d3d12_sdk_status": "exports_enabled; SetSDKVersion=ok",
             "dry_run": false,
             "exe_name": "bench_harness.exe",
             "failed": [],
@@ -11985,7 +12027,7 @@
                 "root_sig_source": "sidecar",
                 "stage": "vs_fast",
                 "state": "ok",
-                "time_ms": 1,
+                "time_ms": 2,
                 "variant": "fast"
               },
               {
@@ -11998,7 +12040,7 @@
                 "root_sig_source": "sidecar",
                 "stage": "vs_fallback",
                 "state": "ok",
-                "time_ms": 1,
+                "time_ms": 2,
                 "variant": "fallback"
               },
               {
@@ -12011,7 +12053,7 @@
                 "root_sig_source": "sidecar",
                 "stage": "vs_tier0",
                 "state": "ok",
-                "time_ms": 0,
+                "time_ms": 2,
                 "variant": "tier0"
               },
               {
@@ -12388,7 +12430,7 @@
                 "root_sig_source": "sidecar",
                 "stage": "vs_fallback",
                 "state": "ok",
-                "time_ms": 1,
+                "time_ms": 0,
                 "variant": "fallback"
               },
               {
@@ -12518,7 +12560,7 @@
                 "root_sig_source": "sidecar",
                 "stage": "vs_fallback",
                 "state": "ok",
-                "time_ms": 0,
+                "time_ms": 1,
                 "variant": "fallback"
               },
               {
@@ -12531,7 +12573,7 @@
                 "root_sig_source": "sidecar",
                 "stage": "vs_tier0",
                 "state": "ok",
-                "time_ms": 0,
+                "time_ms": 1,
                 "variant": "tier0"
               }
             ],
@@ -12617,8 +12659,8 @@
               "<user>\\Documents\\edgar\\build\\warm_sample\\rs"
             ],
             "threads": 16,
-            "timestamp_utc": "2026-12-22T19:39:43Z",
-            "total_time_ms": 315
+            "timestamp_utc": "2026-12-22T23:45:56Z",
+            "total_time_ms": 279
           }
         },
         "pso_count": 16,
@@ -12627,57 +12669,57 @@
           "pso_count": 16,
           "pso_create_ms": {
             "n": 3,
-            "median": 3.7102,
-            "mean": 3.642867,
-            "std": 0.189781,
-            "min": 3.4286,
-            "max": 3.7898
+            "median": 3.7609,
+            "mean": 3.670467,
+            "std": 0.2253,
+            "min": 3.414,
+            "max": 3.8365
           },
           "pso_create_ms_per_pso": {
             "n": 3,
-            "median": 0.231887,
-            "mean": 0.227679,
-            "std": 0.011862,
-            "min": 0.214287,
-            "max": 0.236863
+            "median": 0.235056,
+            "mean": 0.229404,
+            "std": 0.014081,
+            "min": 0.213375,
+            "max": 0.239781
           },
           "record_ms": {
             "n": 3,
-            "median": 79.3453,
-            "mean": 76.612667,
-            "std": 17.41747,
-            "min": 57.9904,
-            "max": 92.5023
+            "median": 58.4648,
+            "mean": 68.117567,
+            "std": 18.619256,
+            "min": 56.3068,
+            "max": 89.5811
           },
           "first_frame_ms": {
             "n": 3,
-            "median": 1.0093,
-            "mean": 1.000967,
-            "std": 0.036716,
-            "min": 0.9608,
-            "max": 1.0328
+            "median": 1.058,
+            "mean": 1.0761,
+            "std": 0.041708,
+            "min": 1.0465,
+            "max": 1.1238
           },
           "first_dispatch_gpu_ms": {
             "n": 3,
-            "median": 0.1474,
-            "mean": 0.146747,
-            "std": 0.001716,
-            "min": 0.1448,
-            "max": 0.14804
+            "median": 0.14764,
+            "mean": 0.14672,
+            "std": 0.002023,
+            "min": 0.1444,
+            "max": 0.14812
           },
           "delta_vs_meshemu_cold_pct": {
-            "pso_create_ms": -60.406,
-            "pso_create_ms_per_pso": -60.406,
-            "record_ms": 257.175,
-            "first_frame_ms": -11.581,
-            "first_dispatch_gpu_ms": 54.055
+            "pso_create_ms": -60.772,
+            "pso_create_ms_per_pso": -60.772,
+            "record_ms": 185.84,
+            "first_frame_ms": 356.034,
+            "first_dispatch_gpu_ms": 539.688
           },
           "delta_vs_mh_cold_pct": {
-            "pso_create_ms": -75.714,
-            "pso_create_ms_per_pso": -75.715,
-            "record_ms": -1.26,
-            "first_frame_ms": 3.021,
-            "first_dispatch_gpu_ms": -0.405
+            "pso_create_ms": -74.537,
+            "pso_create_ms_per_pso": -74.537,
+            "record_ms": -0.834,
+            "first_frame_ms": -5.163,
+            "first_dispatch_gpu_ms": -0.027
           }
         },
         "pixel_match": {
@@ -12706,7 +12748,7 @@
             "<repo>\\build\\bench\\logs\\mh_prewarmed_cold_rep3.compare.log"
           ]
         },
-        "rep1_pso_create_ms": 3.7102,
+        "rep1_pso_create_ms": 3.8365,
         "repeat_count": 3
       },
       "mh_cold": {
@@ -12719,9 +12761,9 @@
           "warmup_capture": {
             "path": "<repo>\\build\\bench\\runs\\mh_prep\\logs\\warmup_fast\\capture.jsonl",
             "exists": true,
-            "events": 308,
+            "events": 310,
             "parse_errors": 0,
-            "log_events": 287,
+            "log_events": 289,
             "warning_events": 0,
             "error_events": 0,
             "dispatch_events": 1,
@@ -13626,50 +13668,50 @@
           "pso_count": 16,
           "pso_create_ms": {
             "n": 3,
-            "median": 15.2774,
-            "mean": 32.497833,
-            "std": 31.367705,
-            "min": 13.5123,
-            "max": 68.7038
+            "median": 14.7698,
+            "mean": 34.677867,
+            "std": 35.494783,
+            "min": 13.6056,
+            "max": 75.6582
           },
           "pso_create_ms_per_pso": {
             "n": 3,
-            "median": 0.954838,
-            "mean": 2.031115,
-            "std": 1.960482,
-            "min": 0.844519,
-            "max": 4.293988
+            "median": 0.923113,
+            "mean": 2.167367,
+            "std": 2.218424,
+            "min": 0.85035,
+            "max": 4.728637
           },
           "record_ms": {
             "n": 3,
-            "median": 80.358,
-            "mean": 81.469167,
-            "std": 5.898673,
-            "min": 76.2051,
-            "max": 87.8444
+            "median": 58.9564,
+            "mean": 69.487733,
+            "std": 18.866814,
+            "min": 58.2375,
+            "max": 91.2693
           },
           "first_frame_ms": {
             "n": 3,
-            "median": 0.9797,
-            "mean": 0.9696,
-            "std": 0.416942,
-            "min": 0.5477,
-            "max": 1.3814
+            "median": 1.1156,
+            "mean": 0.908933,
+            "std": 0.545497,
+            "min": 0.2903,
+            "max": 1.3209
           },
           "first_dispatch_gpu_ms": {
             "n": 3,
-            "median": 0.148,
-            "mean": 0.144937,
-            "std": 0.00548,
-            "min": 0.13861,
-            "max": 0.1482
+            "median": 0.14768,
+            "mean": 0.109813,
+            "std": 0.066699,
+            "min": 0.0328,
+            "max": 0.14896
           },
           "delta_vs_meshemu_cold_pct": {
-            "pso_create_ms": 63.034,
-            "pso_create_ms_per_pso": 63.034,
-            "record_ms": 261.733,
-            "first_frame_ms": -14.174,
-            "first_dispatch_gpu_ms": 54.682
+            "pso_create_ms": 54.057,
+            "pso_create_ms_per_pso": 54.058,
+            "record_ms": 188.243,
+            "first_frame_ms": 380.862,
+            "first_dispatch_gpu_ms": 539.861
           },
           "delta_vs_mh_cold_pct": {
             "pso_create_ms": 0,
@@ -13705,7 +13747,7 @@
             "<repo>\\build\\bench\\logs\\mh_cold_cold_rep3.compare.log"
           ]
         },
-        "rep1_pso_create_ms": 68.7038,
+        "rep1_pso_create_ms": 75.6582,
         "repeat_count": 3
       }
     },

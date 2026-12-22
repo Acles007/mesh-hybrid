@@ -2,7 +2,9 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
+#include <winver.h>
 
 #include <algorithm>
 #include <atomic>
@@ -30,12 +32,14 @@ using PFN_CreateDeviceDyn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFII
 using PFN_SerializeVrsDyn =
     HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
 using PFN_GetInterfaceDyn = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
+using PFN_GetDebugInterfaceDyn = HRESULT(WINAPI*)(REFIID, void**);
 
 struct D3D12RealApi {
     HMODULE mod = nullptr;
     PFN_CreateDeviceDyn createDevice = nullptr;
     PFN_SerializeVrsDyn serializeVrs = nullptr;
     PFN_GetInterfaceDyn getInterface = nullptr;
+    PFN_GetDebugInterfaceDyn getDebugInterface = nullptr;
 };
 
 const D3D12RealApi& RealD3D12() {
@@ -59,12 +63,111 @@ const D3D12RealApi& RealD3D12() {
         api.serializeVrs = reinterpret_cast<PFN_SerializeVrsDyn>(
             GetProcAddress(m, "D3D12SerializeVersionedRootSignature"));
         api.getInterface = reinterpret_cast<PFN_GetInterfaceDyn>(GetProcAddress(m, "D3D12GetInterface"));
+        api.getDebugInterface =
+            reinterpret_cast<PFN_GetDebugInterfaceDyn>(GetProcAddress(m, "D3D12GetDebugInterface"));
     });
     return api;
 }
 
 }  // namespace
 
+// Agility SDK cargado por el loader a partir de los exports del EXE (patron
+// scripts/bench_harness.cpp). Sin Developer Mode es la via fiable: el loader
+// lee D3D12SDKVersion/D3D12SDKPath y carga <exe>\D3D12\D3D12Core.dll.
+extern "C" {
+__declspec(dllexport) UINT D3D12SDKVersion = 618;
+__declspec(dllexport) const char* D3D12SDKPath = ".\\D3D12\\";
+}
+
+namespace mh::warmer {
+namespace {
+std::mutex g_agilityMu;
+AgilitySdkStatus g_agilityStatus;
+std::string g_agilityPathStorage;
+std::string g_agilityDiagnostic;
+
+void AppendAgilityDiagnostic(const std::string& d) noexcept {
+    if (d.empty()) return;
+    try {
+        std::lock_guard<std::mutex> lk(g_agilityMu);
+        if (!g_agilityDiagnostic.empty()) g_agilityDiagnostic += "; ";
+        g_agilityDiagnostic += d;
+    } catch (...) {
+    }
+}
+}  // namespace
+
+AgilitySdkStatus GetAgilitySdkStatus() noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(g_agilityMu);
+        AgilitySdkStatus st = g_agilityStatus;
+        if (!g_agilityDiagnostic.empty()) {
+            if (!st.status.empty()) st.status += "; ";
+            st.status += g_agilityDiagnostic;
+        }
+        return st;
+    } catch (...) {
+        return AgilitySdkStatus{};
+    }
+}
+
+void ConfigureAgilitySdkExports(const WarmerOptions& opts, const std::wstring& exeDir) noexcept {
+    try {
+        const bool requested = opts.sdkVersion != 0 || !opts.sdkPath.empty();
+        const uint32_t ver = opts.sdkVersion != 0 ? opts.sdkVersion : 618u;
+        const std::wstring relW = opts.sdkPath.empty() ? L".\\D3D12\\" : opts.sdkPath;
+        std::error_code ec;
+        const std::filesystem::path sdkDir = std::filesystem::path(exeDir) / std::filesystem::path(relW);
+        const std::filesystem::path core = sdkDir / L"D3D12Core.dll";
+        const bool corePresent = std::filesystem::is_regular_file(core, ec) && !ec;
+        auto toUtf8 = [](const std::wstring& w) {
+            if (w.empty()) return std::string();
+            const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0,
+                                              nullptr, nullptr);
+            if (n <= 0) return std::string();
+            std::string u(static_cast<size_t>(n), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), u.data(), n, nullptr, nullptr);
+            return u;
+        };
+        const std::string relUtf8 = toUtf8(relW);
+
+        AgilitySdkStatus st;
+        st.requested = requested;
+        st.corePresent = corePresent;
+        st.sdkPath = relUtf8;
+        std::lock_guard<std::mutex> lk(g_agilityMu);
+        g_agilityDiagnostic.clear();
+        if (requested && corePresent) {
+            g_agilityPathStorage = relUtf8;
+            D3D12SDKVersion = ver;
+            D3D12SDKPath = g_agilityPathStorage.c_str();
+            st.exportsEnabled = true;
+            st.status = "exports_enabled";
+        } else {
+            // Sin peticion explicita (o sin D3D12Core.dll) se neutralizan los
+            // exports para degradar al runtime inbox sin romper la ejecucion.
+            D3D12SDKVersion = 0;
+            D3D12SDKPath = "";
+            st.exportsEnabled = false;
+            if (requested) {
+                st.status = "core_missing:" + toUtf8(core.wstring());
+            } else {
+                st.status = "not_requested";
+            }
+        }
+        g_agilityStatus = st;
+    } catch (...) {
+        try {
+            D3D12SDKVersion = 0;
+            D3D12SDKPath = "";
+        } catch (...) {
+        }
+    }
+}
+
+}  // namespace mh::warmer
+
+#include "dxc_com.h"
 #include "meta_index.h"
 #include "pipeline_lib_cache.h"
 #include "pso_cache.h"
@@ -161,6 +264,184 @@ void EnsureDir(const std::wstring& dir) {
 
 std::string HrHex(HRESULT hr) {
     return "0x" + FormatHex32(static_cast<uint32_t>(hr));
+}
+
+// ---------------------------------------------------------------------------
+// Runtime/version Info + Debug Layer/InfoQueue (hotfix v0.10.3)
+// ---------------------------------------------------------------------------
+std::string FileVersionString(const std::wstring& path) {
+    if (path.empty()) return {};
+    static HMODULE ver = []() -> HMODULE {
+        HMODULE m = LoadLibraryExW(L"version.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!m) m = LoadLibraryW(L"version.dll");
+        return m;
+    }();
+    if (!ver) return {};
+    using FnSize = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
+    using FnGet = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPVOID);
+    using FnQuery = BOOL(WINAPI*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
+    auto fnSize = reinterpret_cast<FnSize>(GetProcAddress(ver, "GetFileVersionInfoSizeW"));
+    auto fnGet = reinterpret_cast<FnGet>(GetProcAddress(ver, "GetFileVersionInfoW"));
+    auto fnQuery = reinterpret_cast<FnQuery>(GetProcAddress(ver, "VerQueryValueW"));
+    if (!fnSize || !fnGet || !fnQuery) return {};
+    const DWORD sz = fnSize(path.c_str(), nullptr);
+    if (sz == 0) return {};
+    try {
+        std::vector<uint8_t> buf(sz);
+        if (!fnGet(path.c_str(), 0, sz, buf.data())) return {};
+        VS_FIXEDFILEINFO* fi = nullptr;
+        UINT fiLen = 0;
+        if (!fnQuery(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&fi), &fiLen) || !fi) return {};
+        char out[64];
+        std::snprintf(out, sizeof out, "%u.%u.%u.%u",
+                      static_cast<unsigned>(HIWORD(fi->dwFileVersionMS)),
+                      static_cast<unsigned>(LOWORD(fi->dwFileVersionMS)),
+                      static_cast<unsigned>(HIWORD(fi->dwFileVersionLS)),
+                      static_cast<unsigned>(LOWORD(fi->dwFileVersionLS)));
+        return std::string(out);
+    } catch (...) {
+        return {};
+    }
+}
+
+void QueryLoadedD3D12Core(std::string& pathOut, std::string& versionOut) noexcept {
+    pathOut.clear();
+    versionOut.clear();
+    try {
+        HMODULE core = GetModuleHandleW(L"D3D12Core.dll");
+        if (!core) return;
+        wchar_t buf[32768] = {};
+        const DWORD n = GetModuleFileNameW(core, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+        if (n == 0 || n >= sizeof(buf) / sizeof(buf[0])) return;
+        const std::wstring w(buf, n);
+        pathOut = WideToUtf8(w);
+        versionOut = FileVersionString(w);
+    } catch (...) {
+    }
+}
+
+struct DebugCapture {
+    bool requested = false;
+    bool layerAvailable = false;
+    std::string status = "not_requested";
+    Com<ID3D12Debug> debug;
+    Com<ID3D12InfoQueue> infoQueue;
+    std::mutex mu;
+    uint64_t errors = 0;
+    uint64_t warnings = 0;
+    uint64_t messages = 0;
+};
+
+const char* SeverityLabel(D3D12_MESSAGE_SEVERITY s) noexcept {
+    switch (static_cast<int>(s)) {
+        case D3D12_MESSAGE_SEVERITY_CORRUPTION: return "CORRUPTION";
+        case D3D12_MESSAGE_SEVERITY_ERROR: return "ERROR";
+        case D3D12_MESSAGE_SEVERITY_WARNING: return "WARNING";
+        case D3D12_MESSAGE_SEVERITY_INFO: return "INFO";
+        case D3D12_MESSAGE_SEVERITY_MESSAGE: return "MESSAGE";
+        default: return "UNKNOWN";
+    }
+}
+
+void InitDebugLayer(const D3D12RealApi& api, const WarmerOptions& opts, DebugCapture& dbg) noexcept {
+    dbg.requested = opts.d3d12Debug;
+    if (!opts.d3d12Debug) {
+        dbg.status = "not_requested";
+        return;
+    }
+    if (!api.getDebugInterface) {
+        dbg.status = "d3d12_get_debug_interface_unavailable";
+        if (!opts.quiet)
+            std::fprintf(stderr, "mesh_warmer: warning: D3D12 Debug Layer no disponible (export ausente); sin debug\n");
+        return;
+    }
+    try {
+        const HRESULT hr = api.getDebugInterface(__uuidof(ID3D12Debug),
+                                                 reinterpret_cast<void**>(dbg.debug.Put()));
+        if (FAILED(hr) || !dbg.debug) {
+            dbg.status = "get_debug_interface_failed_" + HrHex(hr);
+            if (!opts.quiet)
+                std::fprintf(stderr,
+                             "mesh_warmer: warning: D3D12GetDebugInterface fallo %s (Debug Layer ausente o "
+                             "D3D12SDKLayers.dll incompatible); se continua sin debug\n",
+                             HrHex(hr).c_str());
+            return;
+        }
+        dbg.debug->EnableDebugLayer();
+        dbg.layerAvailable = true;
+        dbg.status = "enabled";
+    } catch (...) {
+        dbg.status = "get_debug_interface_exception";
+    }
+}
+
+void AttachInfoQueue(ID3D12Device* dev, const WarmerOptions& opts, DebugCapture& dbg) noexcept {
+    if (!dbg.layerAvailable || !dev) return;
+    try {
+        const HRESULT hr = dev->QueryInterface(__uuidof(ID3D12InfoQueue),
+                                               reinterpret_cast<void**>(dbg.infoQueue.Put()));
+        if (FAILED(hr) || !dbg.infoQueue) {
+            dbg.layerAvailable = false;
+            if (!dbg.status.empty()) dbg.status += "; ";
+            dbg.status += "infoqueue_failed_" + HrHex(hr);
+            if (!opts.quiet)
+                std::fprintf(stderr, "mesh_warmer: warning: ID3D12InfoQueue no disponible (%s)\n",
+                             HrHex(hr).c_str());
+        } else if (!dbg.status.empty()) {
+            dbg.status += "; infoqueue_attached";
+        } else {
+            dbg.status = "infoqueue_attached";
+        }
+    } catch (...) {
+        dbg.layerAvailable = false;
+        dbg.status = "infoqueue_exception";
+    }
+}
+
+void CaptureDebugMessages(DebugCapture& dbg, const char* context, bool clear, std::vector<std::string>* out) {
+    if (!dbg.infoQueue) return;
+    std::lock_guard<std::mutex> lk(dbg.mu);
+    ID3D12InfoQueue* q = dbg.infoQueue.Get();
+    if (!q) return;
+    const UINT64 count = q->GetNumStoredMessages();
+    const UINT64 limit = count > 256ull ? 256ull : count;
+    for (UINT64 i = 0; i < limit; ++i) {
+        SIZE_T len = 0;
+        HRESULT hr = q->GetMessage(i, nullptr, &len);
+        if (FAILED(hr) || len == 0) continue;
+        try {
+            std::vector<uint8_t> buf(static_cast<size_t>(len));
+            auto* msg = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
+            hr = q->GetMessage(i, msg, &len);
+            if (FAILED(hr) || !msg) continue;
+            const int sev = static_cast<int>(msg->Severity);
+            ++dbg.messages;
+            if (sev <= static_cast<int>(D3D12_MESSAGE_SEVERITY_ERROR)) {
+                ++dbg.errors;
+            } else if (sev == static_cast<int>(D3D12_MESSAGE_SEVERITY_WARNING)) {
+                ++dbg.warnings;
+            }
+            std::string desc;
+            if (msg->pDescription && msg->DescriptionByteLength > 0) {
+                desc.assign(msg->pDescription, static_cast<size_t>(msg->DescriptionByteLength));
+                while (!desc.empty() && (desc.back() == '\0' || desc.back() == '\n' || desc.back() == '\r')) {
+                    desc.pop_back();
+                }
+            }
+            std::string line = std::string("severity=") + SeverityLabel(msg->Severity) +
+                               " id=" + std::to_string(static_cast<int>(msg->ID)) + " desc=" + desc;
+            if (context && *context) line = std::string(context) + ": " + line;
+            if (out) out->push_back(line);
+        } catch (...) {
+        }
+    }
+    if (clear) q->ClearStoredMessages();
+}
+
+void LogDebugMessages(const std::vector<std::string>& msgs) {
+    for (const std::string& m : msgs) {
+        std::fprintf(stderr, "mesh_warmer[d3d12-debug] %s\n", m.c_str());
+    }
 }
 
 // Mapeo JobStage -> stage del contrato pso_cache.bin (0..5).
@@ -416,13 +697,14 @@ std::string AdapterName(ID3D12Device* dev) {
     }
 }
 
-bool CreateHiddenDevice(const WarmerOptions& opts, DeviceInfo& out, std::string& err) {
+bool CreateHiddenDevice(const WarmerOptions& opts, DeviceInfo& out, DebugCapture& dbg, std::string& err) {
     const D3D12RealApi& api = RealD3D12();
     if (!api.createDevice) {
         err = "D3D12CreateDevice unavailable (System32 d3d12.dll)";
         return false;
     }
-    // Opcional Agility SDK (nunca fatal si no esta disponible).
+    // Agility SDK: primario via exports del EXE (ConfigureAgilitySdkExports).
+    // SetSDKVersion se mantiene solo como override/diagnostico y se comprueba HRESULT.
     if (opts.sdkVersion != 0 || !opts.sdkPath.empty()) {
         try {
             Com<ID3D12SDKConfiguration> cfg;
@@ -430,11 +712,26 @@ bool CreateHiddenDevice(const WarmerOptions& opts, DeviceInfo& out, std::string&
                 SUCCEEDED(api.getInterface(CLSID_D3D12SDKConfiguration, IID_PPV_ARGS(cfg.Put()))) && cfg) {
                 std::string path = WideToUtf8(opts.sdkPath);
                 if (path.empty()) path = ".\\D3D12\\";
-                (void)cfg->SetSDKVersion(opts.sdkVersion, path.c_str());
+                const UINT ver = opts.sdkVersion != 0 ? opts.sdkVersion : 618u;
+                const HRESULT shr = cfg->SetSDKVersion(ver, path.c_str());
+                if (SUCCEEDED(shr)) {
+                    AppendAgilityDiagnostic("SetSDKVersion=ok");
+                } else {
+                    AppendAgilityDiagnostic("SetSDKVersion=" + HrHex(shr));
+                    if (!opts.quiet)
+                        std::fprintf(stderr,
+                                     "mesh_warmer: warning: SetSDKVersion hr=%s; se usa el export "
+                                     "D3D12SDKVersion/Path del exe\n",
+                                     HrHex(shr).c_str());
+                }
+            } else {
+                AppendAgilityDiagnostic("SetSDKVersion=get_interface_failed");
             }
         } catch (...) {
+            AppendAgilityDiagnostic("SetSDKVersion=exception");
         }
     }
+    InitDebugLayer(api, opts, dbg);
     // Reintento descendente 12_2 -> 12_1 -> 12_0 (docs/HITO4_CONTRACT.md §3.1).
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0};
     HRESULT last = E_FAIL;
@@ -452,6 +749,7 @@ bool CreateHiddenDevice(const WarmerOptions& opts, DeviceInfo& out, std::string&
         err = "D3D12CreateDevice failed (tried 12_2/12_1/12_0), last hr=" + HrHex(last);
         return false;
     }
+    AttachInfoQueue(out.dev.Get(), opts, dbg);
     out.dev2.Attach([&]() -> ID3D12Device2* {
         ID3D12Device2* p = nullptr;
         if (FAILED(out.dev->QueryInterface(IID_PPV_ARGS(&p)))) return nullptr;
@@ -860,13 +1158,37 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
         devInfo.dev.Reset();
     };
     try {
+        DebugCapture debug;
+        std::mutex debugMsgsMu;
         std::string derr;
-        if (!CreateHiddenDevice(opts, devInfo, derr)) {
+        if (!CreateHiddenDevice(opts, devInfo, debug, derr)) {
             res.fatal = true;
             res.fatalError = derr;
+            res.sdkStatus = GetAgilitySdkStatus().status;
+            QueryLoadedD3D12Core(res.d3d12CorePath, res.d3d12CoreVersion);
+            res.debugRequested = debug.requested;
+            res.debugLayerAvailable = debug.layerAvailable;
+            res.debugStatus = debug.status;
             return res;
         }
         res.adapter = devInfo.adapter;
+        res.sdkStatus = GetAgilitySdkStatus().status;
+        QueryLoadedD3D12Core(res.d3d12CorePath, res.d3d12CoreVersion);
+        res.debugRequested = debug.requested;
+        res.debugLayerAvailable = debug.layerAvailable;
+        res.debugStatus = debug.status;
+
+        auto recordFailureDebug = [&](const std::string& context) {
+            try {
+                std::vector<std::string> msgs;
+                CaptureDebugMessages(debug, context.c_str(), true, &msgs);
+                if (msgs.empty()) return;
+                LogDebugMessages(msgs);
+                std::lock_guard<std::mutex> lk(debugMsgsMu);
+                res.debugMessages.insert(res.debugMessages.end(), msgs.begin(), msgs.end());
+            } catch (...) {
+            }
+        };
 
         // Identidad para pso_cache.bin (adapter_luid + driver_version). No fatal
         // si falla: el warm continua sin cache de blobs.
@@ -1168,6 +1490,9 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                                         gfxAuxHash);
                         }
                     }
+                    if (!o.ok) {
+                        recordFailureDebug(std::string("stage=") + StageName(job.stage) + " reason=" + o.reason);
+                    }
                     return o;
                 }
                 // Compute PSO.
@@ -1206,10 +1531,27 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                     o.ok = false;
                     o.hresult = static_cast<int32_t>(hr);
                     o.reason = "create_compute_pso_failed";
+                    recordFailureDebug(std::string("stage=") + StageName(job.stage) + " reason=" + o.reason +
+                                       " hr=" + HrHex(hr));
                 }
                 return o;
             },
             &res.schedulerTimeMs);
+
+        {
+            std::vector<std::string> remaining;
+            if (debug.infoQueue) CaptureDebugMessages(debug, nullptr, false, &remaining);
+            if (!remaining.empty()) {
+                std::lock_guard<std::mutex> lk(debugMsgsMu);
+                res.debugMessages.insert(res.debugMessages.end(), remaining.begin(), remaining.end());
+            }
+            res.debugRequested = debug.requested;
+            res.debugLayerAvailable = debug.layerAvailable;
+            res.debugStatus = debug.status;
+            res.infoQueueErrors = debug.errors;
+            res.infoQueueWarnings = debug.warnings;
+            res.infoQueueMessages = debug.messages;
+        }
 
         res.commitStatus = CommitDriverCache(devInfo.dev6.Get(), opts.commitTimeoutMs);
 
@@ -1387,6 +1729,116 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
         } catch (...) {
         }
         return res;
+    }
+}
+
+bool RunD3D12DebugSmoke(const WarmerOptions& opts, const std::wstring& exeDir, D3DSmokeResult& out) noexcept {
+    (void)exeDir;
+    out = D3DSmokeResult{};
+    try {
+        out.sdkStatus = GetAgilitySdkStatus().status;
+        if (GetAgilitySdkStatus().requested && !GetAgilitySdkStatus().corePresent) {
+            out.skipped = true;
+            out.skipReason = "agility_core_missing";
+            return true;
+        }
+        DeviceInfo devInfo;
+        DebugCapture debug;
+        std::string derr;
+        if (!CreateHiddenDevice(opts, devInfo, debug, derr)) {
+            out.skipped = true;
+            out.skipReason = "device_unavailable: " + derr;
+            out.sdkStatus = GetAgilitySdkStatus().status;
+            QueryLoadedD3D12Core(out.corePath, out.coreVersion);
+            out.debugRequested = debug.requested;
+            out.debugLayerAvailable = debug.layerAvailable;
+            out.debugStatus = debug.status;
+            return true;
+        }
+        out.adapter = devInfo.adapter;
+        out.sdkStatus = GetAgilitySdkStatus().status;
+        QueryLoadedD3D12Core(out.corePath, out.coreVersion);
+        out.debugRequested = debug.requested;
+        out.debugLayerAvailable = debug.layerAvailable;
+        out.debugStatus = debug.status;
+
+        auto finishDebug = [&]() {
+            std::vector<std::string> remaining;
+            if (debug.infoQueue) CaptureDebugMessages(debug, nullptr, false, &remaining);
+            if (!remaining.empty()) {
+                out.debugMessages.insert(out.debugMessages.end(), remaining.begin(), remaining.end());
+            }
+            out.debugRequested = debug.requested;
+            out.debugLayerAvailable = debug.layerAvailable;
+            out.debugStatus = debug.status;
+            out.infoQueueErrors = debug.errors;
+            out.infoQueueWarnings = debug.warnings;
+            out.infoQueueMessages = debug.messages;
+        };
+
+        if (opts.d3d12Debug && !debug.layerAvailable) {
+            out.skipped = true;
+            out.skipReason = "debug_layer_unavailable: " + debug.status;
+            finishDebug();
+            return true;
+        }
+
+        std::vector<uint8_t> cs;
+        std::string cerr;
+#ifdef MESH_HYBRID_WITH_DXC
+        const std::int32_t chr = mh::dxil::dxc::CompileHlsl(
+            "[numthreads(1,1,1)]\nvoid main() {}\n", L"cs_6_0", &cs, &cerr);
+#else
+        const std::int32_t chr = static_cast<std::int32_t>(0x80004005u);
+        cerr = "mesh_warmer sin DXC";
+#endif
+        if (chr != 0 || cs.empty()) {
+            out.skipped = true;
+            out.skipReason = "dxc_unavailable: " + cerr;
+            finishDebug();
+            return true;
+        }
+
+        std::vector<uint8_t> minimalBlob;
+        std::string rerr;
+        if (!SerializeMinimalRs(minimalBlob, rerr)) {
+            out.error = "minimal_root_signature_failed: " + rerr;
+            finishDebug();
+            return false;
+        }
+        ID3D12RootSignature* rs = nullptr;
+        HRESULT hr = devInfo.dev->CreateRootSignature(0, minimalBlob.data(), minimalBlob.size(), IID_PPV_ARGS(&rs));
+        if (FAILED(hr) || !rs) {
+            out.error = "create_root_signature_failed_" + HrHex(hr);
+            if (rs) rs->Release();
+            finishDebug();
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+        cd.pRootSignature = rs;
+        cd.CS.pShaderBytecode = cs.data();
+        cd.CS.BytecodeLength = cs.size();
+        ID3D12PipelineState* pso = nullptr;
+        hr = devInfo.dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pso));
+        if (FAILED(hr) || !pso) {
+            out.error = "create_compute_pso_failed_" + HrHex(hr);
+            if (pso) pso->Release();
+            pso = nullptr;
+        } else {
+            out.ok = true;
+            pso->Release();
+        }
+        rs->Release();
+        finishDebug();
+        if (debug.infoQueue && out.infoQueueErrors > 0) {
+            out.ok = false;
+            if (out.error.empty()) out.error = "infoqueue_errors";
+        }
+        if (!out.ok && !out.debugMessages.empty()) LogDebugMessages(out.debugMessages);
+        return out.ok;
+    } catch (...) {
+        out.error = "exception";
+        return false;
     }
 }
 

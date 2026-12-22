@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <cwchar>
@@ -797,6 +798,8 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
     report.psoCachePath = WideToUtf8(psoCachePath);
     report.priority = PriorityName(opts.priority);
     report.dryRun = opts.dryRun;
+    report.d3d12Debug = opts.d3d12Debug;
+    report.d3d12SdkStatus = mh::warmer::GetAgilitySdkStatus().status;
     report.threads = static_cast<uint32_t>(threads);
     report.commitStatus = "not_run";
     report.adapter = "unknown";
@@ -1066,6 +1069,16 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
         const D3DWarmResult wr =
             RunD3D12Warm(warmOpts, registryPath, logDir, cacheRoot, defaultExeDir, cwd, jobs, artifacts, threads);
         report.adapter = wr.adapter;
+        report.d3d12CorePath = wr.d3d12CorePath;
+        report.d3d12CoreVersion = wr.d3d12CoreVersion;
+        report.d3d12Debug = wr.debugRequested || opts.d3d12Debug;
+        report.d3d12DebugLayer = wr.debugLayerAvailable;
+        report.d3d12DebugStatus = wr.debugStatus;
+        report.d3d12DebugMessages = wr.debugMessages;
+        report.d3d12InfoQueueErrors = static_cast<uint32_t>(wr.infoQueueErrors);
+        report.d3d12InfoQueueWarnings = static_cast<uint32_t>(wr.infoQueueWarnings);
+        report.d3d12InfoQueueMessages = static_cast<uint32_t>(wr.infoQueueMessages);
+        if (!wr.sdkStatus.empty()) report.d3d12SdkStatus = wr.sdkStatus;
         report.commitStatus = wr.commitStatus;
         if (!wr.psoCachePath.empty()) report.psoCachePath = WideToUtf8(wr.psoCachePath);
         report.psoCacheWritten = wr.psoCacheWritten;
@@ -1178,6 +1191,65 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
     return finishReport(exitCode);
 }
 
+int RunDebugSmoke(const WarmerOptions& opts, const std::wstring& exePath, const std::wstring& exeDir) {
+    const auto tStart = std::chrono::steady_clock::now();
+    WarmerReport report;
+    report.timestampUtc = UtcTimestamp();
+    report.exeName = WideToUtf8(FileNameOfPathW(exePath));
+    report.priority = PriorityName(opts.priority);
+    report.dryRun = false;
+    report.threads = 1;
+    report.d3d12Debug = opts.d3d12Debug;
+
+    mh::warmer::D3DSmokeResult sr;
+    const bool callOk = mh::warmer::RunD3D12DebugSmoke(opts, exeDir, sr);
+    report.adapter = sr.adapter.empty() ? std::string("none") : sr.adapter;
+    report.d3d12CorePath = sr.corePath;
+    report.d3d12CoreVersion = sr.coreVersion;
+    report.d3d12Debug = opts.d3d12Debug;
+    report.d3d12DebugLayer = sr.debugLayerAvailable;
+    report.d3d12DebugStatus = sr.debugStatus;
+    report.d3d12DebugMessages = sr.debugMessages;
+    report.d3d12InfoQueueErrors = static_cast<uint32_t>(sr.infoQueueErrors);
+    report.d3d12InfoQueueWarnings = static_cast<uint32_t>(sr.infoQueueWarnings);
+    report.d3d12InfoQueueMessages = static_cast<uint32_t>(sr.infoQueueMessages);
+    report.d3d12SdkStatus = sr.sdkStatus;
+
+    if (sr.skipped) {
+        report.warning = "d3d12_debug_smoke_skipped: " + sr.skipReason;
+    } else {
+        report.psosTotal = 1;
+        if (!callOk || !sr.ok) {
+            report.psosFailed = 1;
+            report.fatalError = sr.error.empty() ? std::string("d3d12_debug_smoke_failed") : sr.error;
+        } else {
+            report.psosCompiled = 1;
+        }
+    }
+    const auto tEnd = std::chrono::steady_clock::now();
+    report.totalTimeMs =
+        static_cast<uint64_t>(std::max<long long>(0, std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - tStart).count()));
+
+    const std::string json = BuildReportJson(report);
+    std::fwrite(json.data(), 1, json.size(), stdout);
+    std::fflush(stdout);
+    if (!opts.report.empty()) {
+        const std::wstring reportPath = opts.report;
+        const std::wstring parent = ParentPathW(reportPath);
+        if (!parent.empty()) EnsureDirW(parent);
+        (void)WriteFileBytes(reportPath, json.data(), json.size());
+    }
+    if (!opts.quiet && !sr.skipped) {
+        if (sr.ok)
+            std::fprintf(stderr, "mesh_warmer: d3d12-debug-smoke OK (infoqueue_errors=%llu warnings=%llu)\n",
+                         static_cast<unsigned long long>(sr.infoQueueErrors),
+                         static_cast<unsigned long long>(sr.infoQueueWarnings));
+        else
+            std::fprintf(stderr, "mesh_warmer: d3d12-debug-smoke FAILED: %s\n", report.fatalError.c_str());
+    }
+    return (sr.skipped || (callOk && sr.ok)) ? 0 : 1;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1197,6 +1269,12 @@ int wmain(int argc, wchar_t** argv) {
             std::fprintf(stderr, "mesh_warmer: %s\n%s", err.c_str(), UsageText().c_str());
             return 2;
         }
+        const char* debugEnv = std::getenv("MESH_HYBRID_WARMER_DEBUG");
+        opts.d3d12Debug = ShouldEnableD3D12Debug(opts.d3d12Debug, debugEnv);
+        const std::wstring exePath = GetModulePath();
+        const std::wstring exeDir = ParentPathW(exePath);
+        ConfigureAgilitySdkExports(opts, exeDir);
+        if (opts.d3d12DebugSmoke) return RunDebugSmoke(opts, exePath, exeDir);
         return RunWarm(argc, argv, opts);
     } catch (...) {
         std::fprintf(stderr, "mesh_warmer: unexpected exception\n");

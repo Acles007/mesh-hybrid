@@ -51,12 +51,18 @@ struct WarmerOptions {
     bool prepare = false;        // --prepare
     bool emitSampleRs = false;   // --emit-sample-rs <dir>
     std::wstring emitSampleRsDir;
+    bool d3d12Debug = false;     // --d3d12-debug / MESH_HYBRID_WARMER_DEBUG=1
+    bool d3d12DebugSmoke = false;  // --d3d12-debug-smoke (smoke interno opt-in)
     bool help = false;           // --help/-h
     // Opcionales (contrato §3; no listados en §2 pero tolerados):
     uint32_t sdkVersion = 0;
     std::wstring sdkPath;
     bool keepStage = false;      // --keep-stage (extra; script -KeepStage)
 };
+
+// Variable de entorno MESH_HYBRID_WARMER_DEBUG: solo "1" activa el opt-in.
+bool ParseDebugEnvValue(const char* value) noexcept;
+bool ShouldEnableD3D12Debug(bool flag, const char* envValue) noexcept;
 
 enum class CliResult { Ok = 0, Error = 1, Help = 2 };
 
@@ -308,6 +314,17 @@ struct WarmerReport {
     uint32_t metaIndexBlobs = 0;
     uint64_t metaIndexBytes = 0;
     std::string metaIndexError;
+    // Hotfix v0.10.3 (Issue #2): runtime Agility/InfoQueue/Debug Layer.
+    std::string d3d12CorePath;
+    std::string d3d12CoreVersion;
+    bool d3d12Debug = false;
+    bool d3d12DebugLayer = false;
+    std::string d3d12DebugStatus;
+    std::vector<std::string> d3d12DebugMessages;
+    uint32_t d3d12InfoQueueErrors = 0;
+    uint32_t d3d12InfoQueueWarnings = 0;
+    uint32_t d3d12InfoQueueMessages = 0;
+    std::string d3d12SdkStatus;
     uint64_t totalTimeMs = 0;
     std::vector<ReportFailedEntry> failed;
     std::vector<ReportJobEntry> jobs;

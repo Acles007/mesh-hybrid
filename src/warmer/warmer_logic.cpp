@@ -186,7 +186,17 @@ std::string UsageText() {
            "                [--staged] [--shaders-dir <dir>] [--rs-dir <dir>]\n"
            "                [--ps-dir <dir>] [--pso-cache <path>] [--pipeline-lib <path>]\n"
            "                [--commit-timeout-ms N] [--dry-run] [--quiet] [--prepare]\n"
-           "                [--emit-sample-rs <dir>] [--target-exe <game.exe>]\n";
+           "                [--emit-sample-rs <dir>] [--target-exe <game.exe>]\n"
+           "                [--sdk-version N] [--sdk-path <dir>] [--d3d12-debug]\n"
+           "                [--d3d12-debug-smoke]\n";
+}
+
+bool ParseDebugEnvValue(const char* value) noexcept {
+    return value && value[0] == '1' && value[1] == '\0';
+}
+
+bool ShouldEnableD3D12Debug(bool flag, const char* envValue) noexcept {
+    return flag || ParseDebugEnvValue(envValue);
 }
 
 CliResult ParseCli(const std::vector<std::wstring>& args, WarmerOptions& out, std::string& err) {
@@ -269,6 +279,10 @@ CliResult ParseCli(const std::vector<std::wstring>& args, WarmerOptions& out, st
         } else if (a == L"--emit-sample-rs") {
             if (!needValue(out.emitSampleRsDir, "--emit-sample-rs")) return CliResult::Error;
             out.emitSampleRs = true;
+        } else if (a == L"--d3d12-debug") {
+            out.d3d12Debug = true;
+        } else if (a == L"--d3d12-debug-smoke") {
+            out.d3d12DebugSmoke = true;
         } else if (a == L"--sdk-version") {
             std::wstring v;
             if (!needValue(v, "--sdk-version")) return CliResult::Error;
@@ -723,6 +737,24 @@ std::string BuildReportJson(const WarmerReport& r) {
     AddField(s, first, "bundles_valid", JNum(r.bundlesValid));
     AddField(s, first, "cache_root", JStr(r.cacheRoot));
     AddField(s, first, "commit_status", JStr(r.commitStatus));
+    AddField(s, first, "d3d12_core_path", JStr(r.d3d12CorePath));
+    AddField(s, first, "d3d12_core_version", JStr(r.d3d12CoreVersion));
+    AddField(s, first, "d3d12_debug", JBool(r.d3d12Debug));
+    AddField(s, first, "d3d12_debug_layer", JBool(r.d3d12DebugLayer));
+    {
+        std::string arr = "[";
+        for (size_t i = 0; i < r.d3d12DebugMessages.size(); ++i) {
+            if (i) arr += ',';
+            arr += JStr(r.d3d12DebugMessages[i]);
+        }
+        arr += ']';
+        AddField(s, first, "d3d12_debug_messages", arr);
+    }
+    AddField(s, first, "d3d12_debug_status", JStr(r.d3d12DebugStatus));
+    AddField(s, first, "d3d12_infoqueue_errors", JNum(r.d3d12InfoQueueErrors));
+    AddField(s, first, "d3d12_infoqueue_messages", JNum(r.d3d12InfoQueueMessages));
+    AddField(s, first, "d3d12_infoqueue_warnings", JNum(r.d3d12InfoQueueWarnings));
+    AddField(s, first, "d3d12_sdk_status", JStr(r.d3d12SdkStatus));
     AddField(s, first, "dry_run", JBool(r.dryRun));
     AddField(s, first, "exe_name", JStr(r.exeName));
     {

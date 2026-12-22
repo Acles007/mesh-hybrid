@@ -68,6 +68,9 @@ $runDispatchMode = $(if ($isIndirectMode) { 'indirect' } else { 'direct' })
 $sceneDesc = $(if ($isLargeScene) { '27x30 mesh groups (810; ~10x vs 9x9) / 256x256 RGBA8' } else { '9x9 mesh groups / 256x256 RGBA8' })
 $workloadSummary = $(if ($isLargeScene) { '27x30 groups (810; ~10x vs 9x9) / 256x256 RGBA8' } else { '9x9 groups / 256x256 RGBA8' })
 $cpuRefName = $(if ($isLargeScene) { 'cpu_reference_large.rgba' } else { 'cpu_reference.rgba' })
+# Indirect/IndirectLarge: hash directo de referencia obtenido del warmup direct
+# de la misma sesion/GPU (mh_fallback + mh_fast directos, mismo grid).
+$directReferenceHash = $null
 
 $script:CommandHistory = New-Object System.Collections.ArrayList
 
@@ -1998,6 +2001,22 @@ $mhFastWarmCmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" -
 $mhFastWarmCmp = Get-JsonFromLine -Text $mhFastWarmCmpRes.StdOut -What 'mh_fast warmup compare'
 Assert-True ([bool]$mhFastWarmCmp.pass) ("mesh-hybrid fast warmup no coincide con referencia: big={0} cov={1}/{2}" -f $mhFastWarmCmp.big_pixels_gt2, $mhFastWarmCmp.coverage_test, $mhFastWarmCmp.coverage_reference)
 
+if ($isIndirectMode) {
+    # Referencia de hash agnostica de GPU: warmups directos de la misma sesion
+    # y mismo grid (mh_fallback y mh_fast); ambos deben existir y coincidir.
+    $directFbHash = [string]$mhFbWarm.Json.pixel_hash
+    $directFastHash = [string]$mhFastWarm.Json.pixel_hash
+    Assert-True ([string]$mhFbWarm.Json.mode -eq 'direct') "Indirect: warmup mh_fallback no fue direct (mode=$($mhFbWarm.Json.mode))"
+    Assert-True ([string]$mhFastWarm.Json.mode -eq 'direct') "Indirect: warmup mh_fast no fue direct (mode=$($mhFastWarm.Json.mode))"
+    Assert-True ([int]$mhFbWarm.Json.grid_x -eq $gridX -and [int]$mhFbWarm.Json.grid_y -eq $gridY) ("Indirect: warmup directo mh_fallback grid={0}x{1} != {2}x{3}" -f $mhFbWarm.Json.grid_x, $mhFbWarm.Json.grid_y, $gridX, $gridY)
+    Assert-True ([int]$mhFastWarm.Json.grid_x -eq $gridX -and [int]$mhFastWarm.Json.grid_y -eq $gridY) ("Indirect: warmup directo mh_fast grid={0}x{1} != {2}x{3}" -f $mhFastWarm.Json.grid_x, $mhFastWarm.Json.grid_y, $gridX, $gridY)
+    Assert-True ([string]$mhFbWarm.Json.adapter_name -eq [string]$mhFastWarm.Json.adapter_name) ("Indirect: warmups directos en GPUs distintas: mh_fallback={0} mh_fast={1}" -f $mhFbWarm.Json.adapter_name, $mhFastWarm.Json.adapter_name)
+    Assert-True ($directFbHash -match '^0x[0-9a-fA-F]{16}$') "Indirect: warmup directo mh_fallback sin pixel_hash valido: '$directFbHash'"
+    Assert-True ($directFastHash -match '^0x[0-9a-fA-F]{16}$') "Indirect: warmup directo mh_fast sin pixel_hash valido: '$directFastHash'"
+    Assert-True ($directFbHash -eq $directFastHash) ("Indirect: warmups directos no coinciden (mh_fallback={0}, mh_fast={1}); no hay hash directo de referencia fiable" -f $directFbHash, $directFastHash)
+    $directReferenceHash = $directFbHash
+}
+
 # --- mh_fast_dynamic (Hito 9): mismo bundle+registry que mh_fast, TopologyCache=off ---
 # Captura de warmup propia para verificar la ruta dinamica (log antiguo FAST R16) y
 # que no se toca TopologyCache.
@@ -2150,8 +2169,9 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
         Assert-True ([int]$hj.covered_pixels -eq $refCovered) "harness $name rep$rep covered=$($hj.covered_pixels) != ref=$refCovered"
         if ($isIndirectMode) {
             Assert-True ([string]$hj.dispatch_mode -eq 'indirect') "harness $name rep$rep dispatch_mode=$($hj.dispatch_mode) != indirect"
-            $expIndRepHash = $(if ($isLargeScene) { '0x46d12c32f7bd7fad' } else { '0xc8ac65937b9d7649' })
-            Assert-True ([string]$hj.pixel_hash -eq $expIndRepHash) ("mesh-hybrid {0} {1} rep{2}: pixel_hash={3} != {4}" -f $Mode, $name, $rep, $hj.pixel_hash, $expIndRepHash)
+            $expectedIndRepHash = [string]$directReferenceHash
+            Assert-True ($expectedIndRepHash -match '^0x[0-9a-fA-F]{16}$') "Indirect: sin direct_reference_hash valido para comparar pixel_hash"
+            Assert-True ([string]$hj.pixel_hash -eq $expectedIndRepHash) ("mesh-hybrid {0} {1} rep{2}: pixel_hash={3} != direct_reference_hash={4}" -f $Mode, $name, $rep, $hj.pixel_hash, $expectedIndRepHash)
         }
 
         # Compare pixels against selected reference.
@@ -2164,12 +2184,18 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
         if (-not [bool]$cmp.identical) {
             Write-Host ("      AVISO: {0} rep{1} difiere de la referencia solo en precision (diff={2}, max_delta={3}/255, big>2=0)" -f $name, $rep, $cmp.differing_pixels, $cmp.max_channel_delta)
         }
-        if ($isIndirectMode -and $refKind -ne 'cpu_reference') {
-            # Indirect exige PASS explicito contra la referencia CPU determinista.
-            $cpuCmpLog = Join-Path $LogsDir ("{0}_rep{1}.cpu_compare.log" -f $name, $rep)
-            $cpuCmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptReference, $cpuRefRgba, $outRgba) -WorkingDirectory $RepoRoot -LogPath $cpuCmpLog -Name ("{0} rep{1} cpu compare" -f $name, $rep)
-            $cpuCmp = Get-JsonFromLine -Text $cpuCmpRes.StdOut -What ("{0} rep{1} cpu compare" -f $name, $rep)
-            Assert-True ([bool]$cpuCmp.pass) ("mesh-hybrid Indirect {0} rep{1} no PASS contra referencia CPU: big={2} diff={3} (raw={4}, log={5})" -f $name, $rep, $cpuCmp.big_pixels_gt2, $cpuCmp.differing_pixels, $outRgba, $cpuCmpLog)
+        if ($isIndirectMode) {
+            # Indirect exige PASS explicito contra la referencia CPU determinista
+            # en cada repeticion (si la referencia seleccionada ya es CPU, el
+            # compare anterior es el de CPU; si es WARP, se compara ademas CPU).
+            $cpuCmp = $cmp
+            $cpuCmpLog = $cmpLog
+            if ($refKind -ne 'cpu_reference') {
+                $cpuCmpLog = Join-Path $LogsDir ("{0}_rep{1}.cpu_compare.log" -f $name, $rep)
+                $cpuCmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptReference, $cpuRefRgba, $outRgba) -WorkingDirectory $RepoRoot -LogPath $cpuCmpLog -Name ("{0} rep{1} cpu compare" -f $name, $rep)
+                $cpuCmp = Get-JsonFromLine -Text $cpuCmpRes.StdOut -What ("{0} rep{1} cpu compare" -f $name, $rep)
+            }
+            Assert-True ([bool]$cpuCmp.pass -and [int]$cpuCmp.big_pixels_gt2 -eq 0 -and [int]$cpuCmp.coverage_test -eq [int]$cpuCmp.coverage_reference) ("mesh-hybrid Indirect {0} rep{1} no PASS contra referencia CPU: big={2} diff={3} cov={4}/{5} (raw={6}, log={7})" -f $name, $rep, $cpuCmp.big_pixels_gt2, $cpuCmp.differing_pixels, $cpuCmp.coverage_test, $cpuCmp.coverage_reference, $outRgba, $cpuCmpLog)
         }
 
         # Variant evidence per rep.
@@ -2492,6 +2518,21 @@ $results = [ordered]@{
     commands = @($script:CommandHistory)
 }
 
+if ($isIndirectMode) {
+    Assert-True ($null -ne $directReferenceHash -and ([string]$directReferenceHash) -match '^0x[0-9a-fA-F]{16}$') "Indirect: direct_reference_hash invalido antes de serializar results.json"
+    $results['reference']['direct_reference_hash'] = [string]$directReferenceHash
+    $results['reference']['direct_reference_source'] = 'warmup_direct_same_session_gpu'
+    foreach ($n in @('mh_fallback', 'mh_fast')) {
+        $pmOut = $results['configs'][$n]['pixel_match']
+        $pmOut['direct_reference_hash'] = [string]$directReferenceHash
+        $directMatchAll = $true
+        foreach ($rp in @($results['configs'][$n]['repeats'])) {
+            if ([string]$rp['pixel_hash'] -ne [string]$directReferenceHash) { $directMatchAll = $false }
+        }
+        $pmOut['direct_reference_match'] = $directMatchAll
+    }
+}
+
 $resultsJson = $results | ConvertTo-Json -Depth 20
 Write-LogFile -Path $ResultsPath -Text $resultsJson
 
@@ -2502,6 +2543,9 @@ $summaryLines.Add(("GPU: {0} | real MeshShaderTier={1} | HighestShaderModel={2} 
 $dispatchSummary = $(if ($isIndirectMode) { 'indirect ExecuteIndirect(DISPATCH_MESH)' } else { 'direct' })
 $summaryLines.Add(("Mode: {0} | Workload: {1} | ms_game.hlsl (HARNESS_MS_GAME=1) + ps_simple.hlsl | {2} | N={3} | warmup={4} | repeats={5}" -f $Mode, $workloadSummary, $dispatchSummary, $Frames, $Warmup, $Repeats))
 $summaryLines.Add(("Reference pixels: {0} (hash={1}, covered={2})" -f $refKind, $refHash, $refCovered))
+if ($isIndirectMode) {
+    $summaryLines.Add(("Direct warmup reference: hash={0} (warmups directos misma sesion/GPU: mh_fallback + mh_fast)" -f $directReferenceHash))
+}
 if (-not $warpAvailable) { $summaryLines.Add(("NOTE: WARP reference unavailable -> {0}" -f $warpRef.reason)) }
 if ($refKind -eq 'cpu_reference') { $summaryLines.Add('NOTE: CPU reference is a deterministic rasterizer; accepted tolerance is big>2/255 == 0 (same as MeshEmu tests/compare.py).') }
 $summaryLines.Add('')
@@ -2592,12 +2636,21 @@ if ($isIndirectMode) {
     Assert-True ([string]$parsed.dispatch_mode -eq 'indirect') "results.json sin dispatch_mode=indirect (dispatch_mode=$($parsed.dispatch_mode))"
     Assert-True ($null -ne $parsed.configs.mh_fallback) "results.json $Mode sin config mh_fallback"
     Assert-True ($null -ne $parsed.configs.mh_fast) "results.json $Mode sin config mh_fast"
-    $expectedIndHash = $(if ($isLargeScene) { '0x46d12c32f7bd7fad' } else { '0xc8ac65937b9d7649' })
+    $expectedIndHash = [string]$directReferenceHash
+    Assert-True ($expectedIndHash -match '^0x[0-9a-fA-F]{16}$') "results.json Indirect sin direct_reference_hash valido"
+    Assert-True ([string]$parsed.reference.direct_reference_hash -eq $expectedIndHash) "results.json Indirect reference.direct_reference_hash=$($parsed.reference.direct_reference_hash) != $expectedIndHash"
     foreach ($n in @('mh_fallback', 'mh_fast')) {
         $cfgI = $parsed.configs.$n
         Assert-True ([bool]$cfgI.pixel_match.pass_all) "results.json $Mode $n pixel_match.pass_all != true"
         $hs = @($cfgI.pixel_match.test_hashes)
-        Assert-True (($hs.Count -eq 1) -and ([string]$hs[0] -eq $expectedIndHash)) "results.json $Mode $n pixel_hash=$($hs -join ',') != $expectedIndHash"
+        Assert-True (($hs.Count -eq 1) -and ([string]$hs[0] -eq $expectedIndHash)) "results.json $Mode $n pixel_hash=$($hs -join ',') != direct_reference_hash=$expectedIndHash"
+        Assert-True ([string]$cfgI.pixel_match.direct_reference_hash -eq $expectedIndHash) "results.json $Mode $n pixel_match.direct_reference_hash != $expectedIndHash"
+        Assert-True ([bool]$cfgI.pixel_match.direct_reference_match) "results.json $Mode $n pixel_match.direct_reference_match != true"
+        $allDirectReps = $true
+        foreach ($rp in @($cfgI.repeats)) {
+            if ([string]$rp.pixel_hash -ne $expectedIndHash) { $allDirectReps = $false }
+        }
+        Assert-True $allDirectReps "results.json $Mode $n con repeticiones pixel_hash != direct_reference_hash=$expectedIndHash"
         $indEv = $false
         foreach ($rp in @($cfgI.repeats)) {
             if ([int]$rp.evidence.execute_indirect_mesh_events -gt 0) { $indEv = $true }
