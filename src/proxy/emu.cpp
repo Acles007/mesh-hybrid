@@ -138,14 +138,21 @@ struct RsEmuInfo {
     uint32_t nodeMask = 0;
     int emuUav = -1;
     int emuSrv = -1;
-    int emuArgs = -1;
-    int emuOff = -1;
+    int emuArgsGfx = -1;
+    int emuArgsCompute = -1;
+    int emuOffGfx = -1;
+    int emuOffCompute = -1;
+    bool offIsCbv = false;
+    std::vector<int32_t> gfxParamMap;
+    std::vector<int32_t> computeParamMap;
     bool mesh = false;           // root sig con visibilidad MESH/AMP reescrita
     bool variantsBuilt = false;  // gfxVariantRs + computeRs + params listos
+    bool variantsDisabled = false;  // aux ausente: no reconstruir perezosamente
     std::vector<uint8_t> originalBlob;  // para construir variantes perezosas (sample ALL)
     std::vector<RsParamLayout> params;
     ComPtr<ID3D12RootSignature> gfxVariantRs;  // variante gfx (propia o game rs reescrita)
     ComPtr<ID3D12RootSignature> computeRs;     // variante compute (propia)
+    ComPtr<ID3D12RootSignature> gameRsRetained;  // ref extra del RS original del juego
 };
 
 struct RsState {
@@ -160,8 +167,14 @@ PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER g_createDeser = nullptr;
 
 constexpr UINT kEmuSpace = 999;
 constexpr UINT kEmuOffDwords = 6;
+constexpr UINT kRootSigBudget = 64;
+constexpr UINT kOverheadFull = 3u * 2u + kEmuOffDwords;  // 12
+constexpr UINT kOverheadCompact = 3u * 2u + 2u;          // 8
 constexpr UINT kTier0MaxGroups = 65535;
-constexpr UINT kPlaceholderSpace = 10000;
+
+inline uint32_t SatAddU32(uint32_t a, uint32_t b) noexcept {
+    return (a > 0xFFFFFFFFu - b) ? 0xFFFFFFFFu : (a + b);
+}
 
 UINT RootCost(const D3D12_ROOT_PARAMETER1& p) {
     switch (p.ParameterType) {
@@ -171,15 +184,9 @@ UINT RootCost(const D3D12_ROOT_PARAMETER1& p) {
     }
 }
 
-D3D12_SHADER_VISIBILITY RemapVis(D3D12_SHADER_VISIBILITY v, bool& changed) {
-    if (v == D3D12_SHADER_VISIBILITY_MESH) {
-        changed = true;
-        return D3D12_SHADER_VISIBILITY_VERTEX;
-    }
-    if (v == D3D12_SHADER_VISIBILITY_AMPLIFICATION) {
-        changed = true;
-        return D3D12_SHADER_VISIBILITY_HULL;
-    }
+D3D12_SHADER_VISIBILITY RemapVis(D3D12_SHADER_VISIBILITY v) {
+    if (v == D3D12_SHADER_VISIBILITY_MESH) return D3D12_SHADER_VISIBILITY_VERTEX;
+    if (v == D3D12_SHADER_VISIBILITY_AMPLIFICATION) return D3D12_SHADER_VISIBILITY_HULL;
     return v;
 }
 
@@ -331,8 +338,13 @@ struct EmuPso {
     ID3D12RootSignature* computeRs = nullptr;
     int emuUav = -1;
     int emuSrv = -1;
-    int emuArgs = -1;
-    int emuOff = -1;
+    int emuArgsGfx = -1;
+    int emuArgsCompute = -1;
+    int emuOffGfx = -1;
+    int emuOffCompute = -1;
+    bool offIsCbv = false;
+    std::shared_ptr<const std::vector<int32_t>> gfxParamMap;
+    std::shared_ptr<const std::vector<int32_t>> computeParamMap;
     std::string buildNote;
     // Hito 9 (Hito 6 Rust): bytes MS DXBC para analisis perezoso static_topo
     // en el primer DispatchMesh (cero parseo DXIL en CreatePipelineState).
@@ -340,14 +352,18 @@ struct EmuPso {
     bool hasMsDxbcForTopo = false;
     std::optional<TopoDeps> topoDeps;
     mutable std::mutex topoMu;  // protege topoDeps/msDxbcForTopo entre CLs
+    // Hito 10 (v0.10.2, paridad Rust extra_stand_pso): PSO real retenido por el
+    // proxy cuando el handle visible del juego es un dummy compute PSO o el
+    // fallback null_vs construido desde el stream original.
+    ComPtr<ID3D12PipelineState> extraStandPso;
 };
 
 // C4/R1: ownership retenida en estado heap process-lifetime (sin destructor
 // estatico). g_psoOwnership conserva los PSOs emulados (y RS variantes) para
 // que una command list ya grabada nunca use un PSO liberado; al salir el
 // proceso no se llama Release desde estaticos (evita crash de driver teardown).
-// Hito 5A: generacion del mapa EmuPso; se incrementa en RegisterEmuPso para
-// invalidar caches por ClState que referencian un EmuPso.
+// Hito 5A: generacion del mapa EmuPso; se incrementa en RegisterPsoPointer
+// para invalidar caches por ClState que referencian un EmuPso.
 std::atomic<uint64_t> g_emuPsoGen{0};
 
 struct PsoState {
@@ -373,13 +389,29 @@ std::shared_ptr<EmuPso> FindEmuPso(void* pso) {
     return it == st.map.end() ? nullptr : it->second;
 }
 
-void RegisterEmuPso(void* key, const std::shared_ptr<EmuPso>& pso) {
-    if (!key || !pso) return;
+bool RegisterPsoPointer(void* key, const std::shared_ptr<EmuPso>& pso) {
+    if (!key || !pso) return false;
     PsoState& st = PsoS();
     std::unique_lock<std::shared_mutex> lk(st.mu);
-    if (!st.map.count(key) && st.map.size() >= 65536) st.map.erase(st.map.begin());
+    auto it = st.map.find(key);
+    if (it != st.map.end()) return it->second.get() == pso.get();
+    if (st.map.size() >= 65536) st.map.erase(st.map.begin());
     st.map[key] = pso;
     g_emuPsoGen.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+// Hito 10 (v0.10.2): colision de puntero contra el mapa PSO->EmuPso. Solo hay
+// colision si el puntero pertenece a OTRO EmuPso (paridad Rust).
+bool IsPsoPointerCollision(void* pso, const EmuPso* emu) noexcept {
+    if (!pso) return true;
+    try {
+        std::shared_ptr<EmuPso> found = FindEmuPso(pso);
+        if (!found) return false;
+        return found.get() != emu;
+    } catch (...) {
+        return true;
+    }
 }
 
 void UnregisterEmuPso(void* key) noexcept {
@@ -528,10 +560,19 @@ std::string HexHr(HRESULT hr) {
     return std::string(b);
 }
 
-// Hito 9 (Hito 6 Rust): cada slot del upload ring ocupa 32 B:
-// [nx, ny, nz, 0, udiv_magic(nx), udiv_magic(ny), 0, 0].
-inline void WriteUploadDims(UINT* uploadPtr, uint32_t slot, uint32_t nx, uint32_t ny, uint32_t nz) noexcept {
-    UINT* dims = uploadPtr + static_cast<size_t>(slot) * 8u;
+// Hito 9/v0.10.2: cada slot del upload ring ocupa 256 B:
+//  - +0   : datos de off `[ox, oy, oz, nx, ny, nz]` (CBV en modo compact)
+//  - +128 : dims `[nx, ny, nz, 0, udiv_magic(nx), udiv_magic(ny), 0, 0]`
+constexpr uint32_t kUploadSlotBytes = 256;
+constexpr uint32_t kUploadDimsOffset = 128;
+constexpr uint32_t kUploadDimsU32Offset = kUploadDimsOffset / 4;
+constexpr uint32_t kUploadSlotU32s = kUploadSlotBytes / 4;
+
+inline void WriteUploadDims(UINT* uploadPtr, uint32_t slot, const UINT off[6], uint32_t nx, uint32_t ny,
+                            uint32_t nz) noexcept {
+    UINT* base = uploadPtr + static_cast<size_t>(slot) * kUploadSlotU32s;
+    for (size_t j = 0; j < 6; ++j) base[j] = off[j];
+    UINT* dims = base + kUploadDimsU32Offset;
     dims[0] = nx;
     dims[1] = ny;
     dims[2] = nz;
@@ -543,7 +584,7 @@ inline void WriteUploadDims(UINT* uploadPtr, uint32_t slot, uint32_t nx, uint32_
 }
 
 inline uint64_t UploadSlotVa(D3D12_GPU_VIRTUAL_ADDRESS uploadVA, uint32_t slot) noexcept {
-    return static_cast<uint64_t>(uploadVA) + static_cast<uint64_t>(slot) * 32ull;
+    return static_cast<uint64_t>(uploadVA) + static_cast<uint64_t>(slot) * kUploadSlotBytes;
 }
 
 struct GpuProfiler {
@@ -714,9 +755,10 @@ struct EmuDevice {
     // Hito 5B: firmas internas {DISPATCH} stride 12 y {DRAW_INDEXED} stride 20.
     ComPtr<ID3D12CommandSignature> dispatchSig;
     ComPtr<ID3D12CommandSignature> drawIndexedSig;
-    // M1 (auditoria): 64 B en upload heap con ceros para resetear GPU-side el
-    // contador kIndirectCountOffset antes de cada CS compacted indirecto.
+    // M1 (auditoria): 256 B en upload heap con ceros para resetear GPU-side el
+    // contador kIndirectCountOffset y servir de CBV cero en modo compact.
     ComPtr<ID3D12Resource> zeroBlob;
+    D3D12_GPU_VIRTUAL_ADDRESS zeroVA = 0;
     // Hito 7 Fase 3: buffer de 256 B en default heap para copiar dispatchArgs
     // {x,y,z} desde scratch (UAV -> COPY_SOURCE) hacia INDIRECT_ARGUMENT sin
     // conflicto de estados simultaneos en el mismo recurso.
@@ -954,48 +996,94 @@ bool AutoFastEnabled() noexcept {
     return cached.load(std::memory_order_acquire) != 0;
 }
 
+// Hito 10 (v0.10.2): MESH_HYBRID_SYNTHETIC_STANDIN=1 reactiva el wrapper
+// sintetico EmuStandInPso (opt-in estricto; default OFF, siempre PSO real).
+bool SyntheticStandinEnabled() noexcept {
+    static const bool enabled = []() noexcept {
+        char buf[64] = {};
+        const DWORD n = GetEnvironmentVariableA("MESH_HYBRID_SYNTHETIC_STANDIN", buf,
+                                                static_cast<DWORD>(sizeof buf));
+        if (n == 0 || static_cast<size_t>(n) >= sizeof buf) return false;
+        buf[n] = '\0';
+        return ParseSyntheticStandin(buf);
+    }();
+    return enabled;
+}
+
 // ---------------------------------------------------------------------------
 // Command list ops helpers
 // ---------------------------------------------------------------------------
-void BindRootArgsImpl(ID3D12GraphicsCommandList* cl, const EmuClOps& ops, const track::BindState& b, bool graphics) {
-    for (UINT i = 0; i < b.args.size(); ++i) {
+void BindRootArgsImpl(ID3D12GraphicsCommandList* cl, const EmuClOps& ops, const track::BindState& b, bool graphics,
+                      const std::vector<int32_t>* map = nullptr) {
+    for (size_t i = 0; i < b.args.size(); ++i) {
+        UINT idx = static_cast<UINT>(i);
+        if (map) {
+            if (i >= map->size() || (*map)[i] < 0) continue;
+            idx = static_cast<UINT>((*map)[i]);
+        }
         const track::RootArg& a = b.args[i];
         switch (a.kind) {
         case track::RootArg::Table:
             if (graphics)
-                ops.setGraphicsRootDescriptorTable(cl, i, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
+                ops.setGraphicsRootDescriptorTable(cl, idx, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
             else
-                ops.setComputeRootDescriptorTable(cl, i, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
+                ops.setComputeRootDescriptorTable(cl, idx, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
             break;
         case track::RootArg::Consts:
             if (!a.consts.empty() && a.consts.size() <= 64) {
                 if (graphics)
-                    ops.setGraphicsRoot32BitConstants(cl, i, static_cast<UINT>(a.consts.size()), a.consts.data(), 0);
+                    ops.setGraphicsRoot32BitConstants(cl, idx, static_cast<UINT>(a.consts.size()), a.consts.data(), 0);
                 else
-                    ops.setComputeRoot32BitConstants(cl, i, static_cast<UINT>(a.consts.size()), a.consts.data(), 0);
+                    ops.setComputeRoot32BitConstants(cl, idx, static_cast<UINT>(a.consts.size()), a.consts.data(), 0);
             }
             break;
         case track::RootArg::Cbv:
             if (graphics)
-                ops.setGraphicsRootConstantBufferView(cl, i, a.value);
+                ops.setGraphicsRootConstantBufferView(cl, idx, a.value);
             else
-                ops.setComputeRootConstantBufferView(cl, i, a.value);
+                ops.setComputeRootConstantBufferView(cl, idx, a.value);
             break;
         case track::RootArg::Srv:
             if (graphics)
-                ops.setGraphicsRootShaderResourceView(cl, i, a.value);
+                ops.setGraphicsRootShaderResourceView(cl, idx, a.value);
             else
-                ops.setComputeRootShaderResourceView(cl, i, a.value);
+                ops.setComputeRootShaderResourceView(cl, idx, a.value);
             break;
         case track::RootArg::Uav:
             if (graphics)
-                ops.setGraphicsRootUnorderedAccessView(cl, i, a.value);
+                ops.setGraphicsRootUnorderedAccessView(cl, idx, a.value);
             else
-                ops.setComputeRootUnorderedAccessView(cl, i, a.value);
+                ops.setComputeRootUnorderedAccessView(cl, idx, a.value);
             break;
         default: break;
         }
     }
+}
+
+bool BindComputeOffImpl(ID3D12GraphicsCommandList* cl, const EmuClOps& ops, UINT idx, const UINT off[6],
+                        uint64_t offVa, bool offIsCbv) {
+    if (idx == 0xFFFFFFFFu || !off) return false;
+    if (offIsCbv) {
+        if (!ops.setComputeRootConstantBufferView) return false;
+        ops.setComputeRootConstantBufferView(cl, idx, offVa);
+        return true;
+    }
+    if (!ops.setComputeRoot32BitConstants) return false;
+    ops.setComputeRoot32BitConstants(cl, idx, kEmuOffDwords, off, 0);
+    return true;
+}
+
+bool BindGraphicsOffImpl(ID3D12GraphicsCommandList* cl, const EmuClOps& ops, UINT idx, const UINT off[6],
+                         uint64_t offVa, bool offIsCbv) {
+    if (idx == 0xFFFFFFFFu || !off) return false;
+    if (offIsCbv) {
+        if (!ops.setGraphicsRootConstantBufferView) return false;
+        ops.setGraphicsRootConstantBufferView(cl, idx, offVa);
+        return true;
+    }
+    if (!ops.setGraphicsRoot32BitConstants) return false;
+    ops.setGraphicsRoot32BitConstants(cl, idx, kEmuOffDwords, off, 0);
+    return true;
 }
 
 D3D12_RESOURCE_BARRIER MakeTransition(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
@@ -1072,12 +1160,59 @@ D3D12_PIPELINE_STATE_STREAM_DESC MakeStreamDesc(std::vector<char>& buf, size_t s
     return d;
 }
 
+}  // namespace
+
+// Hito 10 (v0.10.2): descomposicion del stream mesh en base/emu/pod con
+// paridad exacta con Rust `engine.rs` (mismas exclusiones y preservacion raw
+// de todos los subobjetos, incluido FLAGS/DS2/RASTERIZER1/2/VIEW_INSTANCING).
+bool SplitMeshPipelineStream(const StreamView& sv, MeshStreamParts& out) noexcept {
+    out = MeshStreamParts{};
+    if (!sv.ok) return false;
+    try {
+        out.baseStream.reserve(sv.total);
+        out.emuBaseStream.reserve(sv.total);
+        out.podBaseStream.reserve(sv.total);
+        for (const StreamItem& it : sv.items) {
+            if (!it.ptr) continue;
+            switch (it.type) {
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
+                break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
+                AppendRaw(out.baseStream, it.ptr, it.size);
+                break;
+            default:
+                AppendRaw(out.baseStream, it.ptr, it.size);
+                AppendRaw(out.emuBaseStream, it.ptr, it.size);
+                if (mh::pso_cache::IsSafePodGfxSubobject(static_cast<uint32_t>(it.type))) {
+                    AppendRaw(out.podBaseStream, it.ptr, it.size);
+                } else {
+                    out.podGfxStreamSafe = false;
+                }
+                break;
+            }
+        }
+        if (out.podBaseStream.empty() || (out.podBaseStream.size() & 7u) != 0u) out.podGfxStreamSafe = false;
+        return true;
+    } catch (...) {
+        out = MeshStreamParts{};
+        return false;
+    }
+}
+
+namespace {
+
 // ---------------------------------------------------------------------------
 // Native 18 lowering del PS (si el dispositivo no soporta ops nativas 16-bit)
 // ---------------------------------------------------------------------------
 void LowerPsIfNeeded(ID3D12Device* dev, const D3D12_SHADER_BYTECODE* ps, std::vector<uint8_t>& outUsed,
-                     bool& lowered) {
+                     bool& lowered, bool& failed) {
     lowered = false;
+    failed = false;
     outUsed.clear();
     if (!ps || !ps->pShaderBytecode || !ps->BytecodeLength) return;
     const uint8_t* p = static_cast<const uint8_t*>(ps->pShaderBytecode);
@@ -1085,20 +1220,27 @@ void LowerPsIfNeeded(ID3D12Device* dev, const D3D12_SHADER_BYTECODE* ps, std::ve
     if (!ShaderNeedsNative16(p, ps->BytecodeLength)) return;
     if (GetDeviceNative16(dev)) return;
 #ifdef MESH_HYBRID_WITH_DXIL
+    const size_t origBytes = outUsed.size();
     int32_t hr = 0;
     std::string err;
     const std::vector<uint8_t> low = mh::dxil::Lower16Bytecode(outUsed, &hr, &err);
     if (!low.empty() && SUCCEEDED(static_cast<HRESULT>(hr))) {
         outUsed = low;
         lowered = true;
-        Diag("info", "emu: PS lower16 aplicado tamano=" + std::to_string(outUsed.size()));
+        Diag("info", "emu: PS lower16 aplicado bytes=" + std::to_string(origBytes) + " -> " +
+                         std::to_string(outUsed.size()));
     } else {
+        failed = true;
         char hrb[24];
         std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hr)));
-        Diag("warn", std::string("emu: Lower16Bytecode(PS) fallo hr=") + hrb + " " + err);
+        const std::string why = err.empty() ? std::string("desconocido") : err;
+        Diag("warn", std::string("emu: Lower16Bytecode(PS) fallo hr=") + hrb + " bytes=" +
+                         std::to_string(origBytes) + " motivo=" + why +
+                         " (Native16=0; se omite el PSO gfx emulado y se degrada al fallback real del stream)");
     }
 #else
     (void)dev;
+    failed = true;
 #endif
 }
 
@@ -1835,6 +1977,232 @@ ID3D12PipelineState* CreateGfxPso(ID3D12Device2* dev, const std::vector<char>& b
 }
 #endif  // MESH_HYBRID_WITH_DXIL
 
+#ifdef MESH_HYBRID_WITH_DXIL
+// ---------------------------------------------------------------------------
+// Hito 10 (v0.10.2, paridad Rust): seleccion del PSO visible para el juego.
+// Por defecto SIEMPRE un ID3D12PipelineState* real del driver (variante
+// existente, dummy compute PSO o fallback null_vs del stream). El wrapper
+// sintetico EmuStandInPso queda opt-in via MESH_HYBRID_SYNTHETIC_STANDIN=1.
+// ---------------------------------------------------------------------------
+void* ComAddRefUnknown(void* p) noexcept {
+    if (!p) return nullptr;
+    static_cast<IUnknown*>(p)->AddRef();
+    return p;
+}
+
+ULONG ComReleaseUnknown(void* p) noexcept {
+    if (!p) return 0;
+    return static_cast<IUnknown*>(p)->Release();
+}
+
+#ifdef MESH_HYBRID_WITH_DXC
+const std::vector<uint8_t>& MinimalDummyCs() noexcept {
+    static const std::vector<uint8_t> blob = []() noexcept {
+        std::vector<uint8_t> out;
+        try {
+            std::string err;
+            if (mh::dxil::dxc::CompileHlsl("[numthreads(1,1,1)]\nvoid main() {}\n", L"cs_6_0", &out, &err) != 0) {
+                out.clear();
+            }
+        } catch (...) {
+            out.clear();
+        }
+        return out;
+    }();
+    return blob;
+}
+#endif
+
+ID3D12PipelineState* CreateDummyComputePso(ID3D12Device* dev, ID3D12RootSignature* computeRs,
+                                          const std::vector<uint8_t>* csHint,
+                                          const EmuDeviceOps& ops) noexcept {
+    if (!dev || !computeRs || !ops.createComputePso) return nullptr;
+    auto tryOne = [&](const std::vector<uint8_t>& cs) -> ID3D12PipelineState* {
+        if (cs.empty()) return nullptr;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+        cd.pRootSignature = computeRs;
+        cd.CS.pShaderBytecode = cs.data();
+        cd.CS.BytecodeLength = cs.size();
+        ID3D12PipelineState* pso = nullptr;
+        const HRESULT hr = ops.createComputePso(dev, &cd, IID_PPV_ARGS(&pso));
+        if (FAILED(hr) || !pso) {
+            if (pso) pso->Release();
+            return nullptr;
+        }
+        return pso;
+    };
+    if (csHint) {
+        if (ID3D12PipelineState* p = tryOne(*csHint)) return p;
+    }
+#ifdef MESH_HYBRID_WITH_DXC
+    try {
+        if (ID3D12PipelineState* p = tryOne(MinimalDummyCs())) return p;
+    } catch (...) {
+    }
+#endif
+    return nullptr;
+}
+
+struct StandinCollisionCtx {
+    const EmuPso* emu = nullptr;
+};
+
+bool StandinCollides(uintptr_t addr, void* ctx) noexcept {
+    const auto* c = static_cast<const StandinCollisionCtx*>(ctx);
+    return IsPsoPointerCollision(reinterpret_cast<void*>(addr), c ? c->emu : nullptr);
+}
+
+void* AcquireStandinHandle(const std::shared_ptr<EmuPso>& emu, ID3D12Device2* dev,
+                           ID3D12RootSignature* computeRs, ID3D12RootSignature* gfxRs, bool riidSupported,
+                           bool isLine, const std::vector<uint8_t>* csHint, const EmuDeviceOps& ops) {
+    if (!emu) return nullptr;
+
+    if (SyntheticStandinEnabled() && riidSupported && gfxRs) {
+        auto* si =
+            new (std::nothrow) EmuStandInPso(static_cast<ID3D12Device*>(dev), gfxRs, ops.createGfxPso, isLine);
+        if (!si) return nullptr;
+        void* raw = static_cast<ID3D12PipelineState*>(si);
+        if (RegisterPsoPointer(raw, emu)) return raw;
+        ComReleaseUnknown(raw);
+        return nullptr;
+    }
+
+    StandinCandidateEntry cands[6];
+    size_t nc = 0;
+    auto add = [&](StandInCandidate kind, ID3D12PipelineState* p) {
+        if (!p) return;
+        StandinCandidateEntry e;
+        e.kind = kind;
+        e.addr = reinterpret_cast<uintptr_t>(p);
+        cands[nc++] = e;
+    };
+    add(StandInCandidate::kFastGfx, emu->fast.gfx.Get());
+    add(StandInCandidate::kFastCs, emu->fast.cs.Get());
+    add(StandInCandidate::kFallbackGfx, emu->fallback.gfx.Get());
+    add(StandInCandidate::kFallbackCs, emu->fallback.cs.Get());
+    add(StandInCandidate::kAsCs, emu->asCsPso.Get());
+    add(StandInCandidate::kTier0Gfx, emu->tier0.gfx.Get());
+
+    StandinCollisionCtx cctx{emu.get()};
+    const bool dummyAvailable = computeRs != nullptr && ops.createComputePso != nullptr;
+    const StandinPolicyResult pol =
+        ChooseStandinPolicyExt(cands, nc, &StandinCollides, &cctx, riidSupported, dummyAvailable);
+    switch (pol.choice) {
+    case StandinPolicyChoice::kReal: {
+        void* p = reinterpret_cast<void*>(pol.addr);
+        if (!p) return nullptr;
+        ComAddRefUnknown(p);
+        if (!RegisterPsoPointer(p, emu)) {
+            ComReleaseUnknown(p);
+            return nullptr;
+        }
+        return p;
+    }
+    case StandinPolicyChoice::kDummy: {
+        ComPtr<ID3D12PipelineState> dummy;
+        dummy.Attach(CreateDummyComputePso(static_cast<ID3D12Device*>(dev), computeRs, csHint, ops));
+        if (!dummy) return nullptr;
+        ID3D12PipelineState* p = dummy.Get();
+        if (IsPsoPointerCollision(static_cast<void*>(p), emu.get())) return nullptr;
+        ComAddRefUnknown(static_cast<void*>(p));
+        emu->extraStandPso = std::move(dummy);
+        if (!RegisterPsoPointer(static_cast<void*>(p), emu)) {
+            ComReleaseUnknown(static_cast<void*>(p));
+            return nullptr;
+        }
+        return static_cast<void*>(p);
+    }
+    case StandinPolicyChoice::kFallbackStream:
+    default: return nullptr;
+    }
+}
+
+HRESULT TryCreateStreamFallback(const std::shared_ptr<EmuPso>& emu, ID3D12Device2* dev,
+                                const std::vector<char>& baseStream, REFIID riid, void** out, bool isLine,
+                                const EmuDeviceOps& ops) {
+    if (!emu || !dev || !out || !ops.createGfxPso) return E_FAIL;
+    const std::vector<uint8_t> nullVs = mh::dxil::NullVsBytecode();
+    if (nullVs.empty()) return E_FAIL;
+    std::vector<char> standBuf = baseStream;
+    {
+        D3D12_SHADER_BYTECODE vs{};
+        vs.pShaderBytecode = nullVs.data();
+        vs.BytecodeLength = nullVs.size();
+        AppendSubobj(standBuf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vs);
+        AppendSubobj(standBuf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                     isLine ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    }
+    const uint64_t standKey = HashStandInKey(baseStream.data(), baseStream.size()) ^ (isLine ? 0x101ull : 0ull);
+    HRESULT hr = E_FAIL;
+    bool usedCache = false;
+    if (PsoCacheDeviceState* pst = GetPsoCacheDeviceState(dev)) {
+        std::vector<uint8_t> standBlobCopy;
+        {
+            std::lock_guard<std::mutex> plk(pst->mu);
+            auto it = pst->standInBlobs.find(standKey);
+            if (it != pst->standInBlobs.end() && !it->second.empty()) standBlobCopy = it->second;
+        }
+        if (!standBlobCopy.empty()) {
+            std::vector<char> standCachedBuf = standBuf;
+            D3D12_CACHED_PIPELINE_STATE cps{};
+            cps.pCachedBlob = standBlobCopy.data();
+            cps.CachedBlobSizeInBytes = standBlobCopy.size();
+            AppendSubobj(standCachedBuf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cps);
+            const D3D12_PIPELINE_STATE_STREAM_DESC cd = MakeStreamDesc(standCachedBuf, standCachedBuf.size());
+            hr = ops.createGfxPso(dev, &cd, riid, out);
+            if (SUCCEEDED(hr) && out && *out) {
+                usedCache = true;
+            } else if (out && *out) {
+                ComReleaseUnknown(*out);
+                *out = nullptr;
+            }
+        }
+    }
+    if (!usedCache) {
+        const D3D12_PIPELINE_STATE_STREAM_DESC standDesc = MakeStreamDesc(standBuf, standBuf.size());
+        hr = ops.createGfxPso(dev, &standDesc, riid, out);
+        if (SUCCEEDED(hr) && out && *out) {
+            if (PsoCacheDeviceState* pst = GetPsoCacheDeviceState(dev)) {
+                ID3D12PipelineState* standPsoPtr = nullptr;
+                if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&standPsoPtr))) &&
+                    standPsoPtr) {
+                    ID3DBlob* cb = nullptr;
+                    if (SUCCEEDED(standPsoPtr->GetCachedBlob(&cb)) && cb && cb->GetBufferSize() > 0) {
+                        const uint8_t* p = static_cast<const uint8_t*>(cb->GetBufferPointer());
+                        std::lock_guard<std::mutex> plk(pst->mu);
+                        if (pst->standInBlobs.size() < 256 &&
+                            pst->standInBlobs.find(standKey) == pst->standInBlobs.end()) {
+                            pst->standInBlobs.emplace(standKey,
+                                                      std::vector<uint8_t>(p, p + cb->GetBufferSize()));
+                        }
+                    }
+                    if (cb) cb->Release();
+                    standPsoPtr->Release();
+                }
+            }
+        }
+    }
+    if (FAILED(hr) || !out || !*out) {
+        if (out && *out) {
+            ComReleaseUnknown(*out);
+            *out = nullptr;
+        }
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    void* raw = *out;
+    ComAddRefUnknown(raw);
+    ComPtr<ID3D12PipelineState> retained;
+    retained.Attach(static_cast<ID3D12PipelineState*>(raw));
+    emu->extraStandPso = std::move(retained);
+    if (IsPsoPointerCollision(raw, emu.get()) || !RegisterPsoPointer(raw, emu)) {
+        ComReleaseUnknown(raw);
+        *out = nullptr;
+        return E_FAIL;
+    }
+    return S_OK;
+}
+#endif  // MESH_HYBRID_WITH_DXIL
+
 // Hito 6: crea bajo demanda la variante FALLBACK (CS+GFX) si se difirio en
 // CreatePipelineState. Se invoca con EmuDevice::recordMu tomado (serializa por
 // dispositivo); el mutex del propio DeferredFallback evita carreras residuo.
@@ -1860,12 +2228,11 @@ static bool EnsureFallbackVariant(EmuPso& e, const EmuDeviceOps& ops) noexcept {
         cs.Attach(CreateCsPso(df->dev, df->computeRs, df->csBytes, hrCs, ops, df->layoutHash, df->bundleCrc,
                               mh::pso_cache::PsoStage::CsFallback, 0));
         if (!cs) {
-            QueueFailure(df->msHashHex, df->psHashHex, df->asHashHex, static_cast<int32_t>(hrCs),
-                         "CreatePipelineState(emu_cs_fallback)", df->layoutHashHex, df->rootSigHashHex,
-                         df->entryFlags | static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED), true,
-                         df->meshGroupId, df->hasMgid, "emu_cs_fallback_failed");
-            DumpFailed(df->msHashHex, "ms", df->msBytes.data(), df->msBytes.size());
-            Diag("warn", "emu: fallback diferido fallo stage=cs layout=" + layoutStr + " deferred=1");
+            char hrb[24];
+            std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hrCs)));
+            Diag("warn", std::string("emu: CreatePipelineState(emu_cs_fallback) hr=") + hrb +
+                             " reason=emu_cs_fallback_failed layout=" + layoutStr +
+                             " (no fatal; fallback diferido descartado)");
             e.deferredFallback.reset();
             return false;
         }
@@ -1875,18 +2242,11 @@ static bool EnsureFallbackVariant(EmuPso& e, const EmuDeviceOps& ops) noexcept {
                                 df->layoutHash, df->bundleCrc, mh::pso_cache::PsoStage::GfxFallback,
                                 df->gfxAuxHash, df->podGfxStreamSafe, df->isLine));
         if (!gfx) {
-            QueueFailure(df->msHashHex, df->psHashHex, df->asHashHex, static_cast<int32_t>(hrGfx),
-                         "CreatePipelineState(emu_gfx_fallback)", df->layoutHashHex, df->rootSigHashHex,
-                         df->entryFlags | static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED), true,
-                         df->meshGroupId, df->hasMgid, "emu_gfx_fallback_failed");
-            DumpFailed(df->msHashHex, "ms", df->msBytes.data(), df->msBytes.size());
-            if (!df->csBytes.empty())
-                DumpFailed(mh::Sha256Hex(df->csBytes.data(), df->csBytes.size()), "cs", df->csBytes.data(),
-                           df->csBytes.size());
-            if (!df->vsBytes.empty())
-                DumpFailed(mh::Sha256Hex(df->vsBytes.data(), df->vsBytes.size()), "vs", df->vsBytes.data(),
-                           df->vsBytes.size());
-            Diag("warn", "emu: fallback diferido fallo stage=gfx layout=" + layoutStr + " deferred=1");
+            char hrb[24];
+            std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hrGfx)));
+            Diag("warn", std::string("emu: CreatePipelineState(emu_gfx_fallback) hr=") + hrb +
+                             " reason=emu_gfx_fallback_failed layout=" + layoutStr +
+                             " (no fatal; fallback diferido descartado)");
             e.deferredFallback.reset();
             return false;
         }
@@ -2001,8 +2361,57 @@ bool IsEmuPso(void* pso) noexcept {
     }
 }
 
+static bool ChooseAuxMode(uint32_t computeCost, uint32_t gfxCost, bool& offIsCbv) noexcept {
+    if (static_cast<uint64_t>(computeCost) + kOverheadFull <= kRootSigBudget &&
+        static_cast<uint64_t>(gfxCost) + kOverheadFull <= kRootSigBudget) {
+        offIsCbv = false;
+        return true;
+    }
+    if (static_cast<uint64_t>(computeCost) + kOverheadCompact <= kRootSigBudget &&
+        static_cast<uint64_t>(gfxCost) + kOverheadCompact <= kRootSigBudget) {
+        offIsCbv = true;
+        return true;
+    }
+    return false;
+}
+
+static void MakeGfxVariantAttempt(const std::vector<D3D12_ROOT_PARAMETER1>& params,
+                                  const std::vector<D3D12_STATIC_SAMPLER_DESC>& samplers, bool includeMesh,
+                                  std::vector<D3D12_ROOT_PARAMETER1>& outParams, std::vector<int32_t>& outMap,
+                                  uint32_t& outCost, std::vector<D3D12_STATIC_SAMPLER_DESC>& outSamplers) {
+    auto keeps = [includeMesh](D3D12_SHADER_VISIBILITY vis) {
+        if (includeMesh) {
+            return vis == D3D12_SHADER_VISIBILITY_ALL || vis == D3D12_SHADER_VISIBILITY_PIXEL ||
+                   vis == D3D12_SHADER_VISIBILITY_MESH || vis == D3D12_SHADER_VISIBILITY_AMPLIFICATION;
+        }
+        return vis == D3D12_SHADER_VISIBILITY_ALL || vis == D3D12_SHADER_VISIBILITY_PIXEL;
+    };
+    outParams.clear();
+    outParams.reserve(params.size());
+    outMap.assign(params.size(), -1);
+    outCost = 0;
+    for (size_t i = 0; i < params.size(); ++i) {
+        const D3D12_ROOT_PARAMETER1& p = params[i];
+        const D3D12_SHADER_VISIBILITY vis = p.ShaderVisibility;
+        if (!keeps(vis)) continue;
+        D3D12_ROOT_PARAMETER1 q = p;
+        q.ShaderVisibility = RemapVis(vis);
+        outMap[i] = static_cast<int32_t>(outParams.size());
+        outParams.push_back(q);
+        outCost = SatAddU32(outCost, RootCost(p));
+    }
+    outSamplers.clear();
+    for (const D3D12_STATIC_SAMPLER_DESC& s : samplers) {
+        const D3D12_SHADER_VISIBILITY vis = s.ShaderVisibility;
+        if (!keeps(vis)) continue;
+        D3D12_STATIC_SAMPLER_DESC q = s;
+        q.ShaderVisibility = RemapVis(vis);
+        outSamplers.push_back(q);
+    }
+}
+
 static bool BuildRootSignatureVariantsInternal(const void* blob, SIZE_T len, bool requireMeshVisibility,
-                                                RootSigRewrite& out) noexcept {
+                                               RootSigRewrite& out) noexcept {
     try {
         out = RootSigRewrite{};
         PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serialize = nullptr;
@@ -2030,13 +2439,14 @@ static bool BuildRootSignatureVariantsInternal(const void* blob, SIZE_T len, boo
             (d.NumStaticSamplers && !d.pStaticSamplers))
             return false;
 
-        std::vector<D3D12_ROOT_PARAMETER1> params(d.pParameters, d.pParameters + d.NumParameters);
-        std::vector<D3D12_STATIC_SAMPLER_DESC> samplers(d.pStaticSamplers, d.pStaticSamplers + d.NumStaticSamplers);
+        std::vector<D3D12_ROOT_PARAMETER1> params;
+        if (d.NumParameters) params.assign(d.pParameters, d.pParameters + d.NumParameters);
+        std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
+        if (d.NumStaticSamplers) samplers.assign(d.pStaticSamplers, d.pStaticSamplers + d.NumStaticSamplers);
 
         // M5: solo se reescriben en caliente root signatures con visibilidad
-        // MESH/AMPLIFICATION real (patron MeshEmu). Las RS mixtas ALL (p.ej. el
-        // sample) se dejan intactas y sus variantes se crean perezosamente y
-        // aparte cuando un PSO mesh las usa (EnsureRsVariants).
+        // MESH/AMPLIFICATION real (patron MeshEmu). Las RS mixtas ALL se dejan
+        // intactas salvo en la ruta perezosa (requireMeshVisibility=false).
         bool hasMeshVisibility = false;
         for (const D3D12_ROOT_PARAMETER1& p : params) {
             if (p.ShaderVisibility == D3D12_SHADER_VISIBILITY_MESH ||
@@ -2050,8 +2460,8 @@ static bool BuildRootSignatureVariantsInternal(const void* blob, SIZE_T len, boo
         }
         if (requireMeshVisibility && !hasMeshVisibility) return false;
 
-        out.numParams = d.NumParameters;
-        out.params.reserve(params.size());
+        std::vector<RsParamLayout> origLayouts;
+        origLayouts.reserve(params.size());
         for (const D3D12_ROOT_PARAMETER1& p : params) {
             RsParamLayout pl;
             pl.type = static_cast<uint32_t>(p.ParameterType);
@@ -2068,119 +2478,114 @@ static bool BuildRootSignatureVariantsInternal(const void* blob, SIZE_T len, boo
                 pl.shaderRegister = p.Descriptor.ShaderRegister;
                 pl.space = p.Descriptor.RegisterSpace;
             }
-            out.params.push_back(pl);
+            origLayouts.push_back(pl);
         }
 
-        // Variante compute: mismos indices; parametros no visibles a compute se
-        // sustituyen por placeholders en space 10000+i.
-        std::vector<D3D12_ROOT_PARAMETER1> cparams(params);
-        std::vector<D3D12_DESCRIPTOR_RANGE1> placeholderRanges(params.size());
-        std::vector<D3D12_STATIC_SAMPLER_DESC> csamplers;
-        for (size_t i = 0; i < cparams.size(); ++i) {
-            D3D12_ROOT_PARAMETER1& p = cparams[i];
-            if (p.ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL ||
-                p.ShaderVisibility == D3D12_SHADER_VISIBILITY_MESH ||
-                p.ShaderVisibility == D3D12_SHADER_VISIBILITY_AMPLIFICATION) {
-                p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-                continue;
-            }
-            p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            switch (p.ParameterType) {
-            case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
-                D3D12_DESCRIPTOR_RANGE1& r = placeholderRanges[i];
-                r = p.DescriptorTable.NumDescriptorRanges ? p.DescriptorTable.pDescriptorRanges[0]
-                                                          : D3D12_DESCRIPTOR_RANGE1{};
-                r.NumDescriptors = 1;
-                r.BaseShaderRegister = 0;
-                r.RegisterSpace = kPlaceholderSpace + static_cast<UINT>(i);
-                r.OffsetInDescriptorsFromTableStart = 0;
-                p.DescriptorTable.NumDescriptorRanges = 1;
-                p.DescriptorTable.pDescriptorRanges = &r;
-                break;
-            }
-            case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
-                p.Constants.ShaderRegister = 0;
-                p.Constants.RegisterSpace = kPlaceholderSpace + static_cast<UINT>(i);
-                break;
-            default:
-                p.Descriptor.ShaderRegister = 0;
-                p.Descriptor.RegisterSpace = kPlaceholderSpace + static_cast<UINT>(i);
-                break;
+        // Variante compute: conserva ALL|MESH|AMP y los remapea a ALL.
+        std::vector<int32_t> computeParamMap(params.size(), -1);
+        std::vector<D3D12_ROOT_PARAMETER1> computeParams;
+        computeParams.reserve(params.size());
+        uint32_t computeCost = 0;
+        for (size_t i = 0; i < params.size(); ++i) {
+            const D3D12_ROOT_PARAMETER1& p = params[i];
+            const D3D12_SHADER_VISIBILITY vis = p.ShaderVisibility;
+            if (vis == D3D12_SHADER_VISIBILITY_ALL || vis == D3D12_SHADER_VISIBILITY_MESH ||
+                vis == D3D12_SHADER_VISIBILITY_AMPLIFICATION) {
+                D3D12_ROOT_PARAMETER1 q = p;
+                q.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                computeParamMap[i] = static_cast<int32_t>(computeParams.size());
+                computeParams.push_back(q);
+                computeCost = SatAddU32(computeCost, RootCost(p));
             }
         }
+        std::vector<D3D12_STATIC_SAMPLER_DESC> computeSamplers;
         for (const D3D12_STATIC_SAMPLER_DESC& s : samplers) {
             if (s.ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL ||
                 s.ShaderVisibility == D3D12_SHADER_VISIBILITY_MESH ||
                 s.ShaderVisibility == D3D12_SHADER_VISIBILITY_AMPLIFICATION) {
-                csamplers.push_back(s);
-                csamplers.back().ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                D3D12_STATIC_SAMPLER_DESC cs = s;
+                cs.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                computeSamplers.push_back(cs);
             }
         }
 
-        bool visChanged = false;
-        UINT cost = 0;
-        for (D3D12_ROOT_PARAMETER1& p : params) {
-            p.ShaderVisibility = RemapVis(p.ShaderVisibility, visChanged);
-            cost += RootCost(p);
+        // GFX intento 1: ALL+PIXEL+MESH/AMP (remapeando MESH->VERTEX, AMP->HULL).
+        // Si compute/gfx no caben, intento 2 sin MESH/AMP (solo ALL+PIXEL).
+        std::vector<D3D12_ROOT_PARAMETER1> gfxParams;
+        std::vector<int32_t> gfxParamMap;
+        uint32_t gfxCost = 0;
+        std::vector<D3D12_STATIC_SAMPLER_DESC> gfxSamplers;
+        MakeGfxVariantAttempt(params, samplers, true, gfxParams, gfxParamMap, gfxCost, gfxSamplers);
+        bool offIsCbv = false;
+        if (!ChooseAuxMode(computeCost, gfxCost, offIsCbv)) {
+            MakeGfxVariantAttempt(params, samplers, false, gfxParams, gfxParamMap, gfxCost, gfxSamplers);
+            if (!ChooseAuxMode(computeCost, gfxCost, offIsCbv)) {
+                out = RootSigRewrite{};
+                return false;
+            }
         }
-        for (D3D12_STATIC_SAMPLER_DESC& s : samplers) s.ShaderVisibility = RemapVis(s.ShaderVisibility, visChanged);
-        // requireMeshVisibility garantiza hasMeshVisibility; en la ruta perezosa
-        // (require=false) no se toca visibilidad si no habia MESH/AMP.
-        (void)visChanged;
 
-        if (cost + 3u * 2u + kEmuOffDwords > 64u) {
-            Diag("warn", "emu: root signature demasiado grande para params emu (" + std::to_string(cost) + " dwords)");
-            return false;
-        }
-        const D3D12_ROOT_SIGNATURE_FLAGS flags =
-            static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(d.Flags & ~(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |
-                                                                D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS));
+        // Bloque auxiliar comun: u0 UAV, t0 SRV (reg 0), t1 SRV (reg 1), b0
+        // (6 root constants en modo full; root CBV en modo compact).
         D3D12_ROOT_PARAMETER1 uav{};
         uav.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         uav.Descriptor = {0, kEmuSpace, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
         uav.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        out.emuUav = static_cast<int>(params.size());
-        params.push_back(uav);
-        cparams.push_back(uav);
         D3D12_ROOT_PARAMETER1 srv = uav;
         srv.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-        out.emuSrv = static_cast<int>(params.size());
-        params.push_back(srv);
-        cparams.push_back(srv);
         D3D12_ROOT_PARAMETER1 argsSrv = srv;
         argsSrv.Descriptor.ShaderRegister = 1;
-        out.emuArgs = static_cast<int>(params.size());
-        params.push_back(argsSrv);
-        cparams.push_back(argsSrv);
         D3D12_ROOT_PARAMETER1 off{};
-        off.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        off.Constants = {0, kEmuSpace, kEmuOffDwords};
+        if (offIsCbv) {
+            off.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            off.Descriptor = {0, kEmuSpace, D3D12_ROOT_DESCRIPTOR_FLAG_NONE};
+        } else {
+            off.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            off.Constants = {0, kEmuSpace, kEmuOffDwords};
+        }
         off.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        out.emuOff = static_cast<int>(params.size());
-        params.push_back(off);
-        cparams.push_back(off);
+
+        out.emuUav = static_cast<int>(computeParams.size());
+        computeParams.push_back(uav);
+        computeParams.push_back(srv);
+        out.emuArgsCompute = static_cast<int>(computeParams.size());
+        computeParams.push_back(argsSrv);
+        out.emuOffCompute = static_cast<int>(computeParams.size());
+        computeParams.push_back(off);
+
+        gfxParams.push_back(uav);
+        out.emuSrv = static_cast<int>(gfxParams.size());
+        gfxParams.push_back(srv);
+        out.emuArgsGfx = static_cast<int>(gfxParams.size());
+        gfxParams.push_back(argsSrv);
+        out.emuOffGfx = static_cast<int>(gfxParams.size());
+        gfxParams.push_back(off);
 
         const D3D12_ROOT_SIGNATURE_FLAGS cflags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
-            d.Flags & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
-                       D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED));
+            static_cast<UINT>(d.Flags) & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+                                          D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED));
         D3D12_ROOT_SIGNATURE_DESC1 cd{};
-        cd.NumParameters = static_cast<UINT>(cparams.size());
-        cd.pParameters = cparams.data();
-        cd.NumStaticSamplers = static_cast<UINT>(csamplers.size());
-        cd.pStaticSamplers = csamplers.empty() ? nullptr : csamplers.data();
+        cd.NumParameters = static_cast<UINT>(computeParams.size());
+        cd.pParameters = computeParams.data();
+        cd.NumStaticSamplers = static_cast<UINT>(computeSamplers.size());
+        cd.pStaticSamplers = computeSamplers.empty() ? nullptr : computeSamplers.data();
         cd.Flags = cflags;
         std::string cerr;
         if (!SerializeDesc1(serialize, cd, out.computeBlob, &cerr)) {
-            out.computeBlob.clear();
             Diag("warn", "emu: root signature compute variant fallo: " + cerr);
+            out = RootSigRewrite{};
+            return false;
         }
 
+        const D3D12_ROOT_SIGNATURE_FLAGS gflags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
+            static_cast<UINT>(d.Flags) & ~static_cast<UINT>(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |
+                                                              D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS));
         D3D12_ROOT_SIGNATURE_DESC1 gd{};
-        gd.NumParameters = static_cast<UINT>(params.size());
-        gd.pParameters = params.data();
-        gd.NumStaticSamplers = static_cast<UINT>(samplers.size());
-        gd.pStaticSamplers = samplers.empty() ? nullptr : samplers.data();
-        gd.Flags = flags;
+        gd.NumParameters = static_cast<UINT>(gfxParams.size());
+        gd.pParameters = gfxParams.data();
+        gd.NumStaticSamplers = static_cast<UINT>(gfxSamplers.size());
+        gd.pStaticSamplers = gfxSamplers.empty() ? nullptr : gfxSamplers.data();
+        gd.Flags = gflags;
         std::string gerr;
         if (!SerializeDesc1(serialize, gd, out.gfxBlob, &gerr)) {
             Diag("warn", "emu: root signature gfx variant fallo: " + gerr);
@@ -2188,6 +2593,11 @@ static bool BuildRootSignatureVariantsInternal(const void* blob, SIZE_T len, boo
             return false;
         }
         out.rewriteGfx = true;
+        out.numParams = d.NumParameters;
+        out.offIsCbv = offIsCbv;
+        out.gfxParamMap = std::move(gfxParamMap);
+        out.computeParamMap = std::move(computeParamMap);
+        out.params = std::move(origLayouts);
         return true;
     } catch (...) {
         out = RootSigRewrite{};
@@ -2195,8 +2605,61 @@ static bool BuildRootSignatureVariantsInternal(const void* blob, SIZE_T len, boo
     }
 }
 
-bool BuildRootSignatureVariants(const void* blob, SIZE_T len, RootSigRewrite& out) noexcept {
-    return BuildRootSignatureVariantsInternal(blob, len, /*requireMeshVisibility=*/true, out);
+bool BuildRootSignatureVariants(const void* blob, SIZE_T len, RootSigRewrite& out,
+                                bool requireMeshVisibility) noexcept {
+    return BuildRootSignatureVariantsInternal(blob, len, requireMeshVisibility, out);
+}
+
+bool BuildHostRootSignatureBlob(const void* blob, SIZE_T len, std::vector<uint8_t>& out) noexcept {
+    try {
+        out.clear();
+        PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serialize = nullptr;
+        PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER createDeser = nullptr;
+        {
+            std::shared_lock<std::shared_mutex> lk(g_apiMu);
+            serialize = g_serializeVRS;
+            createDeser = g_createDeser;
+        }
+        if (!serialize || !createDeser || !blob || len < 16) return false;
+        ID3D12VersionedRootSignatureDeserializer* rawDes = nullptr;
+        HRESULT hr = createDeser(blob, len, IID_PPV_ARGS(&rawDes));
+        ComPtr<ID3D12VersionedRootSignatureDeserializer> des;
+        des.Attach(rawDes);
+        if (FAILED(hr) || !des) return false;
+        const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* vd = nullptr;
+        hr = des->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &vd);
+        if (FAILED(hr) || !vd) return false;
+        const D3D12_ROOT_SIGNATURE_DESC1& d = vd->Desc_1_1;
+        if ((d.Flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE) != 0) return false;
+        if (d.NumParameters > 64 || (d.NumParameters && !d.pParameters) || d.NumStaticSamplers > 64 ||
+            (d.NumStaticSamplers && !d.pStaticSamplers))
+            return false;
+
+        std::vector<D3D12_ROOT_PARAMETER1> params;
+        if (d.NumParameters) params.assign(d.pParameters, d.pParameters + d.NumParameters);
+        std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
+        if (d.NumStaticSamplers) samplers.assign(d.pStaticSamplers, d.pStaticSamplers + d.NumStaticSamplers);
+        for (D3D12_ROOT_PARAMETER1& p : params) p.ShaderVisibility = RemapVis(p.ShaderVisibility);
+        for (D3D12_STATIC_SAMPLER_DESC& s : samplers) s.ShaderVisibility = RemapVis(s.ShaderVisibility);
+        const D3D12_ROOT_SIGNATURE_FLAGS flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
+            static_cast<UINT>(d.Flags) & ~static_cast<UINT>(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |
+                                                              D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS));
+        D3D12_ROOT_SIGNATURE_DESC1 hd{};
+        hd.NumParameters = static_cast<UINT>(params.size());
+        hd.pParameters = params.empty() ? nullptr : params.data();
+        hd.NumStaticSamplers = static_cast<UINT>(samplers.size());
+        hd.pStaticSamplers = samplers.empty() ? nullptr : samplers.data();
+        hd.Flags = flags;
+        std::string herr;
+        if (!SerializeDesc1(serialize, hd, out, &herr)) {
+            out.clear();
+            return false;
+        }
+        return !out.empty();
+    } catch (...) {
+        out.clear();
+        return false;
+    }
 }
 
 // Hito 4.1: identidad canonica de root signature. El sample (y otros juegos)
@@ -2246,6 +2709,44 @@ bool CanonicalizeRootSignature(const void* blob, SIZE_T len, std::vector<uint8_t
     return CanonicalRootSigBlob(blob, len, out);
 }
 
+static void FillRsOriginalIdentity(RsEmuInfo& info, const void* originalBlob, SIZE_T originalLen,
+                                   const RootSigRewrite& rw) {
+    if (!originalBlob || !originalLen) return;
+    std::vector<uint8_t> canonical;
+    const bool haveCanonical = CanonicalRootSigBlob(originalBlob, originalLen, canonical);
+    const void* idPtr = haveCanonical ? static_cast<const void*>(canonical.data()) : originalBlob;
+    const SIZE_T idLen = haveCanonical ? static_cast<SIZE_T>(canonical.size()) : originalLen;
+    info.originalHashHex = mh::Sha256Hex(idPtr, idLen);
+    info.originalHash64 = mh::Sha256First8Le(idPtr, idLen);
+    if (idLen <= (4u << 20)) {
+        const uint8_t* p = static_cast<const uint8_t*>(idPtr);
+        info.originalBlob.assign(p, p + idLen);
+    }
+    if (mh::DumpIsEnabled()) {
+        // Hito 4 opt-in: sidecar <hash16>.orig.bin para mesh_warmer.
+        mh::QueueRsSidecar(info.originalHash64, "orig", idPtr, idLen);
+        if (!rw.gfxBlob.empty())
+            mh::QueueRsSidecar(info.originalHash64, "gfx", rw.gfxBlob.data(), rw.gfxBlob.size());
+        if (!rw.computeBlob.empty())
+            mh::QueueRsSidecar(info.originalHash64, "compute", rw.computeBlob.data(), rw.computeBlob.size());
+    }
+}
+
+static void ApplyRsRewriteFields(RsEmuInfo& info, uint32_t nodeMask, const RootSigRewrite& rw) {
+    info.nodeMask = nodeMask;
+    info.numParams = rw.numParams;
+    info.emuUav = rw.emuUav;
+    info.emuSrv = rw.emuSrv;
+    info.emuArgsGfx = rw.emuArgsGfx;
+    info.emuArgsCompute = rw.emuArgsCompute;
+    info.emuOffGfx = rw.emuOffGfx;
+    info.emuOffCompute = rw.emuOffCompute;
+    info.offIsCbv = rw.offIsCbv;
+    info.gfxParamMap = rw.gfxParamMap;
+    info.computeParamMap = rw.computeParamMap;
+    info.params = rw.params;
+}
+
 void RegisterRootSignature(void* rs, UINT nodeMask, const void* originalBlob, SIZE_T originalLen,
                            const RootSigRewrite& rw, ID3D12RootSignature* computeRs) noexcept {
     // RAII: la referencia de computeRs se libera si ocurre una excepcion antes
@@ -2264,33 +2765,8 @@ void RegisterRootSignature(void* rs, UINT nodeMask, const void* originalBlob, SI
     } computeGuard(computeRs);
     try {
         auto info = std::make_shared<RsEmuInfo>();
-        if (originalBlob && originalLen) {
-            std::vector<uint8_t> canonical;
-            const bool haveCanonical = CanonicalRootSigBlob(originalBlob, originalLen, canonical);
-            const void* idPtr = haveCanonical ? static_cast<const void*>(canonical.data()) : originalBlob;
-            const SIZE_T idLen = haveCanonical ? static_cast<SIZE_T>(canonical.size()) : originalLen;
-            info->originalHashHex = mh::Sha256Hex(idPtr, idLen);
-            info->originalHash64 = mh::Sha256First8Le(idPtr, idLen);
-            if (idLen <= (4u << 20)) {
-                const uint8_t* p = static_cast<const uint8_t*>(idPtr);
-                info->originalBlob.assign(p, p + idLen);
-            }
-            if (mh::DumpIsEnabled()) {
-                // Hito 4 opt-in: sidecar <hash16>.orig.bin para mesh_warmer.
-                mh::QueueRsSidecar(info->originalHash64, "orig", idPtr, idLen);
-                if (!rw.gfxBlob.empty())
-                    mh::QueueRsSidecar(info->originalHash64, "gfx", rw.gfxBlob.data(), rw.gfxBlob.size());
-                if (!rw.computeBlob.empty())
-                    mh::QueueRsSidecar(info->originalHash64, "compute", rw.computeBlob.data(), rw.computeBlob.size());
-            }
-        }
-        info->nodeMask = nodeMask;
-        info->numParams = rw.numParams;
-        info->emuUav = rw.emuUav;
-        info->emuSrv = rw.emuSrv;
-        info->emuArgs = rw.emuArgs;
-        info->emuOff = rw.emuOff;
-        info->params = rw.params;
+        FillRsOriginalIdentity(*info, originalBlob, originalLen, rw);
+        ApplyRsRewriteFields(*info, nodeMask, rw);
         info->mesh = rw.rewriteGfx && rw.emuUav >= 0;
         if (rw.rewriteGfx && rw.emuUav >= 0 && rs) {
             // El juego es dueno de rs; el proxy retiene una referencia propia.
@@ -2302,6 +2778,55 @@ void RegisterRootSignature(void* rs, UINT nodeMask, const void* originalBlob, SI
         std::unique_lock<std::shared_mutex> lk(st.mu);
         if (!st.map.count(rs) && st.map.size() >= 8192) st.map.erase(st.map.begin());
         st.map[rs] = std::move(info);
+    } catch (...) {
+    }
+}
+
+void RegisterRootSignatureExt(void* rsOriginal, UINT nodeMask, const void* originalBlob, SIZE_T originalLen,
+                              const RootSigRewrite& rw, ID3D12RootSignature* gfxAuxRs,
+                              ID3D12RootSignature* computeAuxRs) noexcept {
+    // RAII: adopta una referencia de cada aux (o null) y la libera si hay
+    // excepcion o si el registro se degrada a variantes deshabilitadas.
+    struct AuxGuard {
+        ID3D12RootSignature* p = nullptr;
+        explicit AuxGuard(ID3D12RootSignature* x) noexcept : p(x) {}
+        ~AuxGuard() {
+            if (p) p->Release();
+        }
+        ID3D12RootSignature* Release() noexcept {
+            ID3D12RootSignature* x = p;
+            p = nullptr;
+            return x;
+        }
+    } gfxGuard(gfxAuxRs), compGuard(computeAuxRs);
+    try {
+        if (!rsOriginal) return;  // los guards liberan los aux recibidos
+        auto info = std::make_shared<RsEmuInfo>();
+        FillRsOriginalIdentity(*info, originalBlob, originalLen, rw);
+        ApplyRsRewriteFields(*info, nodeMask, rw);
+        // El juego es dueno de rsOriginal; el proxy retiene una referencia para
+        // que la direccion del registro no se recicle durante la vida del proceso.
+        info->gameRsRetained.AttachAddRef(static_cast<ID3D12RootSignature*>(rsOriginal));
+        const bool auxOk = rw.rewriteGfx && rw.emuUav >= 0 && rw.emuSrv >= 0 && rw.emuArgsGfx >= 0 &&
+                           rw.emuArgsCompute >= 0 && rw.emuOffGfx >= 0 && rw.emuOffCompute >= 0 &&
+                           gfxGuard.p != nullptr && compGuard.p != nullptr;
+        if (auxOk) {
+            info->gfxVariantRs.Attach(gfxGuard.Release());
+            info->computeRs.Attach(compGuard.Release());
+            info->mesh = true;
+            info->variantsBuilt = true;
+            info->variantsDisabled = false;
+        } else {
+            // Variantes no disponibles: emulacion deshabilitada sin fallar la
+            // creacion del juego; los guards liberan cualquier aux parcial.
+            info->mesh = false;
+            info->variantsBuilt = false;
+            info->variantsDisabled = true;
+        }
+        RsState& st = RsS();
+        std::unique_lock<std::shared_mutex> lk(st.mu);
+        if (!st.map.count(rsOriginal) && st.map.size() >= 8192) st.map.erase(st.map.begin());
+        st.map[rsOriginal] = std::move(info);
     } catch (...) {
     }
 }
@@ -2321,13 +2846,19 @@ static bool EnsureRsVariants(ID3D12Device* dev, const std::shared_ptr<RsEmuInfo>
                              const EmuDeviceOps& ops) {
     if (!info) return false;
     std::lock_guard<std::mutex> lk(info->mu);
-    if (info->variantsBuilt && info->gfxVariantRs && info->computeRs && info->emuUav >= 0) return true;
+    if (info->variantsDisabled) return false;
+    if (info->variantsBuilt && info->gfxVariantRs && info->computeRs && info->emuUav >= 0 &&
+        info->emuSrv >= 0 && info->emuArgsGfx >= 0 && info->emuArgsCompute >= 0 && info->emuOffGfx >= 0 &&
+        info->emuOffCompute >= 0)
+        return true;
     if (info->originalBlob.empty() || !ops.createRootSignature || !dev) return false;
     RootSigRewrite rw;
     if (!BuildRootSignatureVariantsInternal(info->originalBlob.data(), info->originalBlob.size(),
                                             /*requireMeshVisibility=*/false, rw))
         return false;
-    if (!rw.rewriteGfx || rw.gfxBlob.empty() || rw.emuUav < 0 || rw.computeBlob.empty()) return false;
+    if (!rw.rewriteGfx || rw.gfxBlob.empty() || rw.computeBlob.empty() || rw.emuUav < 0 || rw.emuSrv < 0 ||
+        rw.emuArgsGfx < 0 || rw.emuArgsCompute < 0 || rw.emuOffGfx < 0 || rw.emuOffCompute < 0)
+        return false;
     // Hito 7 Fase 2: deduplicar RS auxiliares por (device, originalHash64).
     ID3D12RootSignature* gfx = nullptr;
     ID3D12RootSignature* comp = nullptr;
@@ -2379,8 +2910,13 @@ static bool EnsureRsVariants(ID3D12Device* dev, const std::shared_ptr<RsEmuInfo>
     info->numParams = rw.numParams;
     info->emuUav = rw.emuUav;
     info->emuSrv = rw.emuSrv;
-    info->emuArgs = rw.emuArgs;
-    info->emuOff = rw.emuOff;
+    info->emuArgsGfx = rw.emuArgsGfx;
+    info->emuArgsCompute = rw.emuArgsCompute;
+    info->emuOffGfx = rw.emuOffGfx;
+    info->emuOffCompute = rw.emuOffCompute;
+    info->offIsCbv = rw.offIsCbv;
+    info->gfxParamMap = rw.gfxParamMap;
+    info->computeParamMap = rw.computeParamMap;
     info->params = rw.params;
     info->mesh = true;
     info->variantsBuilt = true;
@@ -2399,6 +2935,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
 #ifdef MESH_HYBRID_WITH_DXIL
     bool standInCreated = false;
     try {
+        if (!out) return E_POINTER;
         constexpr SIZE_T kMaxBytecodeBytes = 64u << 20;  // 64 MiB (M2)
         const D3D12_SHADER_BYTECODE* ms = sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS);
         const D3D12_SHADER_BYTECODE* ps = sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS);
@@ -2410,7 +2947,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
             // M2: MS nulo o longitud fuera de limite => fallo seguro con log.
             QueueFailure(std::string(), std::string(), std::string(), static_cast<int32_t>(E_INVALIDARG),
                          "CreatePipelineState(invalid_ms_bytecode)", std::string(), std::string(),
-                         static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED), true, 0, false,
+                         BuildPsoFailureFlags(0u, true), true, 0, false,
                          "invalid_ms_bytecode");
             track::OnPsoCreated(nullptr, desc, E_INVALIDARG);
             return E_INVALIDARG;
@@ -2420,7 +2957,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
             const std::string mh = mh::Sha256Hex(mp, ms->BytecodeLength);
             QueueFailure(mh, std::string(), std::string(), static_cast<int32_t>(E_INVALIDARG),
                          "CreatePipelineState(invalid_ps_as_bytecode)", std::string(), std::string(),
-                         static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED), true, 0, false,
+                         BuildPsoFailureFlags(0u, true), true, 0, false,
                          !bcOk(ps) ? "invalid_ps_bytecode" : "invalid_as_bytecode");
             track::OnPsoCreated(nullptr, desc, E_INVALIDARG);
             return E_INVALIDARG;
@@ -2455,8 +2992,19 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
         ID3D12RootSignature* computeVariantRs = rsReady && rsInfo ? rsInfo->computeRs.Get() : nullptr;
         const int emuUav = rsReady && rsInfo ? rsInfo->emuUav : -1;
         const int emuSrv = rsReady && rsInfo ? rsInfo->emuSrv : -1;
-        const int emuArgs = rsReady && rsInfo ? rsInfo->emuArgs : -1;
-        const int emuOff = rsReady && rsInfo ? rsInfo->emuOff : -1;
+        const int emuArgsGfx = rsReady && rsInfo ? rsInfo->emuArgsGfx : -1;
+        const int emuArgsCompute = rsReady && rsInfo ? rsInfo->emuArgsCompute : -1;
+        const int emuOffGfx = rsReady && rsInfo ? rsInfo->emuOffGfx : -1;
+        const int emuOffCompute = rsReady && rsInfo ? rsInfo->emuOffCompute : -1;
+        const bool offIsCbv = rsReady && rsInfo ? rsInfo->offIsCbv : false;
+        auto gfxMapCopy = [&]() {
+            return rsReady && rsInfo ? std::make_shared<const std::vector<int32_t>>(rsInfo->gfxParamMap)
+                                     : std::shared_ptr<const std::vector<int32_t>>();
+        };
+        auto computeMapCopy = [&]() {
+            return rsReady && rsInfo ? std::make_shared<const std::vector<int32_t>>(rsInfo->computeParamMap)
+                                     : std::shared_ptr<const std::vector<int32_t>>();
+        };
 
         std::wstring cacheRootSnapshot;
         {
@@ -2466,37 +3014,12 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
 
         // Stream base para stand-in (conserva la RS del juego) y para el PSO
         // gfx emulado (sustituye ROOT_SIGNATURE por la variante gfx del proxy).
-        std::vector<char> baseStream;
-        std::vector<char> emuBaseStream;
-        std::vector<char> podBaseStream;
-        bool podGfxStreamSafe = true;
-        baseStream.reserve(desc ? desc->SizeInBytes : sv.total);
-        emuBaseStream.reserve(desc ? desc->SizeInBytes : sv.total);
-        podBaseStream.reserve(desc ? desc->SizeInBytes : sv.total);
-        for (const StreamItem& it : sv.items) {
-            switch (it.type) {
-            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
-            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
-            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
-            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
-            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
-            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
-                break;
-            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
-                AppendRaw(baseStream, it.ptr, it.size);
-                break;
-            default:
-                AppendRaw(baseStream, it.ptr, it.size);
-                AppendRaw(emuBaseStream, it.ptr, it.size);
-                if (mh::pso_cache::IsSafePodGfxSubobject(static_cast<uint32_t>(it.type))) {
-                    AppendRaw(podBaseStream, it.ptr, it.size);
-                } else {
-                    podGfxStreamSafe = false;
-                }
-                break;
-            }
-        }
-        if (podBaseStream.empty() || (podBaseStream.size() & 7u) != 0u) podGfxStreamSafe = false;
+        MeshStreamParts streamParts;
+        SplitMeshPipelineStream(sv, streamParts);
+        std::vector<char>& baseStream = streamParts.baseStream;
+        std::vector<char>& emuBaseStream = streamParts.emuBaseStream;
+        const std::vector<char>& podBaseStream = streamParts.podBaseStream;
+        const bool podGfxStreamSafe = streamParts.podGfxStreamSafe;
         if (gfxVariantRs) {
             AppendSubobj(emuBaseStream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, gfxVariantRs);
         }
@@ -2669,8 +3192,6 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                         }
 
                         if (csPso && gfxPso) {
-                            auto* standIn = new EmuStandInPso(dev, gfxVariantRs, ops.createGfxPso, false);
-                            void* standInPtr = static_cast<ID3D12PipelineState*>(standIn);
                             auto emu = std::make_shared<EmuPso>();
                             emu->layoutHash = mi->layout_hash;
                             emu->layoutHashHex = Hex64(mi->layout_hash);
@@ -2695,8 +3216,13 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                             emu->computeRs = computeVariantRs;
                             emu->emuUav = emuUav;
                             emu->emuSrv = emuSrv;
-                            emu->emuArgs = emuArgs;
-                            emu->emuOff = emuOff;
+                            emu->emuArgsGfx = emuArgsGfx;
+                            emu->emuArgsCompute = emuArgsCompute;
+                            emu->emuOffGfx = emuOffGfx;
+                            emu->emuOffCompute = emuOffCompute;
+                            emu->offIsCbv = offIsCbv;
+                            emu->gfxParamMap = gfxMapCopy();
+                            emu->computeParamMap = computeMapCopy();
                             emu->fast.available = true;
                             emu->fast.cs = std::move(csPso);
                             emu->fast.gfx = std::move(gfxPso);
@@ -2745,8 +3271,29 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                 emu->deferredFallback = std::move(df);
                             }
                             RetainEmuPso(emu);
-                            RegisterEmuPso(standInPtr, emu);
-                            if (out) *out = standInPtr;
+                            void* standInPtr = AcquireStandinHandle(emu, dev, emu->computeRs, emu->gfxRs, true,
+                                                                    false, fastCs, ops);
+                            if (!standInPtr) {
+                                QueueFailure(std::string(), std::string(), std::string(),
+                                             static_cast<int32_t>(E_FAIL), "CreatePipelineState(stand_in)",
+                                             emu->layoutHashHex, rootSigHex,
+                                             BuildPsoFailureFlags(0u, true), true,
+                                             mi->mesh_group_id, mi->mesh_group_id != 0u, "stand_in_failed");
+                                track::OnPsoCreated(nullptr, desc, E_FAIL);
+                                return E_FAIL;
+                            }
+                            *out = standInPtr;
+                            standInCreated = true;
+                            {
+                                ID3D12PipelineState* qPso = nullptr;
+                                if (SUCCEEDED(static_cast<IUnknown*>(standInPtr)
+                                                  ->QueryInterface(IID_PPV_ARGS(&qPso))) &&
+                                    qPso) {
+                                    if (static_cast<void*>(qPso) != standInPtr)
+                                        RegisterPsoPointer(static_cast<void*>(qPso), emu);
+                                    qPso->Release();
+                                }
+                            }
                             Diag("info", "emu: pipeline_lib hit stage=cs_fast layout=" + emu->layoutHashHex +
                                              (csFromRamDedup ? " ram_dedup=1" : ""));
                             Diag("info", "emu: pipeline_lib hit stage=gfx_fast layout=" + emu->layoutHashHex);
@@ -2847,104 +3394,15 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
             }
         }
         if (metaMismatch) {
-            const uint32_t fl = (entry ? entry->classify.flags : 0u) |
-                                static_cast<uint32_t>(registry::MregFlags::LAYOUT_MISMATCH);
-            QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(E_INVALIDARG),
-                         "CreatePipelineState(metadata_mismatch)", layoutHex, rootSigHex, fl, true, mgid, hasMgid,
-                         "metadata_mismatch");
+            // Rust v0.10.2: mismatch no es fatal ni escribe pso_failed; FALLBACK
+            // cubre la discrepancia. Solo diagnostico.
+            Diag("warn", "emu: metadata MS no coincide con registro layout=" + layoutHex +
+                             " (no fatal; se degrada a FALLBACK)");
         }
 
-        // 1) PSO stand-in para el juego (Hito 8A: EmuStandInPso ligero sin llamada
-        // al driver cuando el riid es estandar; fallback a stand-in real si no).
+        // 1) El PSO visible para el juego se selecciona al final, cuando ya
+        // existen todas las variantes (v0.10.2: PSO real del driver por defecto).
         const bool isLine = metaOk && meta.outputTopology == 2u;
-        HRESULT hrStand = E_FAIL;
-        bool usedLightweightStandIn = false;
-        if (riidSupported) {
-            auto* si = new EmuStandInPso(dev, gfxVariantRs ? gfxVariantRs : gameRs, ops.createGfxPso, isLine);
-            if (out) *out = static_cast<ID3D12PipelineState*>(si);
-            hrStand = S_OK;
-            usedLightweightStandIn = true;
-        }
-        if (!usedLightweightStandIn) {
-            const std::vector<uint8_t> nullVs = mh::dxil::NullVsBytecode();
-            if (nullVs.empty()) {
-                QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(E_FAIL), "CreatePipelineState(null_vs)",
-                             layoutHex, rootSigHex,
-                             (entry ? entry->classify.flags : 0u) |
-                                 static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED),
-                             true, mgid, hasMgid, "null_vs_empty");
-                return E_FAIL;
-            }
-            const uint64_t standKey = HashStandInKey(baseStream.data(), baseStream.size()) ^ (isLine ? 0x101ull : 0ull);
-            std::vector<char> standBuf = baseStream;
-            {
-                D3D12_SHADER_BYTECODE vs{};
-                vs.pShaderBytecode = nullVs.data();
-                vs.BytecodeLength = nullVs.size();
-                AppendSubobj(standBuf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vs);
-                AppendSubobj(standBuf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
-                             isLine ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
-            }
-            bool standUsedCache = false;
-            if (PsoCacheDeviceState* pst = GetPsoCacheDeviceState(dev)) {
-                std::vector<uint8_t> standBlobCopy;
-                {
-                    std::lock_guard<std::mutex> plk(pst->mu);
-                    auto it = pst->standInBlobs.find(standKey);
-                    if (it != pst->standInBlobs.end() && !it->second.empty()) {
-                        standBlobCopy = it->second;
-                    }
-                }
-                if (!standBlobCopy.empty()) {
-                    std::vector<char> standCachedBuf = standBuf;
-                    D3D12_CACHED_PIPELINE_STATE cps{};
-                    cps.pCachedBlob = standBlobCopy.data();
-                    cps.CachedBlobSizeInBytes = standBlobCopy.size();
-                    AppendSubobj(standCachedBuf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cps);
-                    const D3D12_PIPELINE_STATE_STREAM_DESC cd = MakeStreamDesc(standCachedBuf, standCachedBuf.size());
-                    hrStand = ops.createGfxPso(dev, &cd, riid, out);
-                    if (SUCCEEDED(hrStand) && out && *out) {
-                        standUsedCache = true;
-                    }
-                }
-            }
-            if (!standUsedCache) {
-                const D3D12_PIPELINE_STATE_STREAM_DESC standDesc = MakeStreamDesc(standBuf, standBuf.size());
-                hrStand = ops.createGfxPso(dev, &standDesc, riid, out);
-                if (SUCCEEDED(hrStand) && out && *out) {
-                    if (PsoCacheDeviceState* pst = GetPsoCacheDeviceState(dev)) {
-                        ID3D12PipelineState* standPsoPtr = nullptr;
-                        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&standPsoPtr))) && standPsoPtr) {
-                            ID3DBlob* cb = nullptr;
-                            if (SUCCEEDED(standPsoPtr->GetCachedBlob(&cb)) && cb && cb->GetBufferSize() > 0) {
-                                const uint8_t* p = static_cast<const uint8_t*>(cb->GetBufferPointer());
-                                std::lock_guard<std::mutex> plk(pst->mu);
-                                if (pst->standInBlobs.size() < 256 &&
-                                    pst->standInBlobs.find(standKey) == pst->standInBlobs.end()) {
-                                    pst->standInBlobs.emplace(
-                                        standKey, std::vector<uint8_t>(p, p + cb->GetBufferSize()));
-                                }
-                            }
-                            if (cb) cb->Release();
-                            standPsoPtr->Release();
-                        }
-                    }
-                }
-            }
-        }
-        void* gamePso = (SUCCEEDED(hrStand) && out) ? *out : nullptr;
-        if (FAILED(hrStand) || !gamePso) {
-            QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(hrStand), "CreatePipelineState(stand_in)",
-                         layoutHex, rootSigHex,
-                         (entry ? entry->classify.flags : 0u) |
-                             static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED),
-                         true, mgid, hasMgid, "stand_in_failed");
-            track::OnPsoCreated(nullptr, desc, hrStand);
-            return hrStand;
-        }
-        standInCreated = true;
-        const double ptStandIn = prof ? QpcNowMs() : 0.0;
-        const double ptRs = ptStandIn;
 
         auto emu = std::make_shared<EmuPso>();
         emu->layoutHash = layoutHash;
@@ -2979,14 +3437,21 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
         emu->computeRs = computeVariantRs;
         emu->emuUav = emuUav;
         emu->emuSrv = emuSrv;
-        emu->emuArgs = emuArgs;
-        emu->emuOff = emuOff;
+        emu->emuArgsGfx = emuArgsGfx;
+        emu->emuArgsCompute = emuArgsCompute;
+        emu->emuOffGfx = emuOffGfx;
+        emu->emuOffCompute = emuOffCompute;
+        emu->offIsCbv = offIsCbv;
+        emu->gfxParamMap = gfxMapCopy();
+        emu->computeParamMap = computeMapCopy();
 
-        if (!rsReady || !gfxVariantRs || !computeVariantRs || emuUav < 0 || emuSrv < 0 || emuArgs < 0 ||
-            emuOff < 0) {
+        if (!rsReady || !gfxVariantRs || !computeVariantRs || emuUav < 0 || emuSrv < 0 || emuArgsGfx < 0 ||
+            emuArgsCompute < 0 || emuOffGfx < 0 || emuOffCompute < 0) {
             emu->buildNote = "root_signature_not_rewritten";
-            QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(E_FAIL), "CreatePipelineState(root_signature)",
-                         layoutHex, rootSigHex, emu->entryFlags, true, mgid, hasMgid, emu->buildNote);
+            // Rust v0.10.2: no escribe failure JSON; se sigue al fallback real
+            // del stream (null_vs con la root signature original del juego).
+            Diag("warn", "emu: root signature sin variantes emu layout=" + layoutHex +
+                             " (no fatal; PSO real via stream fallback)");
         }
 
         // 2) Conversion DXIL (sincronica, cacheada en cache/translated).
@@ -3178,30 +3643,44 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
             f.fastNanSanitized = (conv.meta.fast.flags & mh::dxil::kVariantFlagNanSanitized) != 0u;
             f.trustAssetFinite = trustAssetFinite;
 
-            FastReject frej = FastReject::kNone;
-            if (res.found) {
-                frej = ValidateFastVariant(f);
+            // Hito 10 (v0.10.2, paridad Rust): PS nulo (depth-only) o FAST sin
+            // NAN_SANITIZED/no disponible => no se intenta auto-FAST; se degrada
+            // limpiamente a FALLBACK sin pso_failed. Rechazos de validacion son
+            // diagnostico, nunca fallo de PSO.
+            const bool fastAvailable = (conv.meta.fast.flags & mh::dxil::kVariantFlagAvailable) != 0;
+            const bool fastNanSan = (conv.meta.fast.flags & mh::dxil::kVariantFlagNanSanitized) != 0;
+            const VariantValidationPlan vplan =
+                PlanVariantValidation(psPtr != nullptr, res.found, autoFastEligible, fastAvailable, fastNanSan);
+            if (vplan.validateFast) {
+                const FastReject frej = ValidateFastVariant(f);
                 fastValid = (frej == FastReject::kNone) && !hasAs && !emu->rejected;
                 if (fastCandidate && frej != FastReject::kNone) {
-                    QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(E_FAIL),
-                                 "CreatePipelineState(fast_validation)", layoutHex, rootSigHex, emu->entryFlags,
-                                 true, mgid, hasMgid, FastRejectName(frej));
+                    Diag("warn", std::string("emu: CreatePipelineState(fast_validation) rechazado reason=") +
+                                     FastRejectName(frej) + " layout=" + layoutHex +
+                                     " (no fatal; se continua sin FAST)");
                 }
-            } else if (autoFastEligible) {
+            } else if (vplan.validateAutoFast) {
                 // Grupo ausente: validacion pura auto-FAST sin fingir entrada de
-                // registro. Cualquier rechazo se registra en logs/failed con
-                // mesh_group_id ausente/0 pero se mantiene FALLBACK.
-                frej = ValidateAutoFastVariant(f);
+                // registro. Cualquier rechazo se registra solo en Diag y se
+                // mantiene FALLBACK (Rust v0.10.2 no escribe failure JSON).
+                const FastReject frej = ValidateAutoFastVariant(f);
                 fastValid = (frej == FastReject::kNone) && !hasAs && !emu->rejected;
                 if (frej != FastReject::kNone) {
-                    QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(E_FAIL),
-                                 "CreatePipelineState(auto_fast_validation)", layoutHex, rootSigHex,
-                                 emu->entryFlags, true, 0, false, FastRejectName(frej));
+                    Diag("warn", std::string("emu: CreatePipelineState(auto_fast_validation) rechazado reason=") +
+                                     FastRejectName(frej) + " layout=" + layoutHex +
+                                     " (no fatal; se usa FALLBACK)");
                 }
             } else {
                 fastValid = false;
+                if (autoFastEligible && !res.found) {
+                    const char* why = (psPtr == nullptr)
+                                          ? "ps_null_depth_only"
+                                          : (!fastAvailable ? "fast_not_available" : "fast_nan_sanitized_missing");
+                    Diag("info", std::string("emu: auto-FAST omitido reason=") + why + " layout=" + layoutHex +
+                                     " (se usa FALLBACK)");
+                }
             }
-            emu->autoFast = autoFastEligible && fastValid;
+            emu->autoFast = autoFastEligible && vplan.validateAutoFast && fastValid;
             // Validacion FALLBACK.
             FallbackCheckInput fb;
             fb.convertOk = conv.ok && metaAbiOk;
@@ -3252,9 +3731,9 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
             const FastReject brej = ValidateFallbackVariant(fb);
             fallbackValid = (brej == FastReject::kNone);
             if (brej != FastReject::kNone) {
-                QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(E_FAIL),
-                             "CreatePipelineState(fallback_validation)", layoutHex, rootSigHex, emu->entryFlags, true,
-                             mgid, hasMgid, FastRejectName(brej));
+                Diag("warn", std::string("emu: CreatePipelineState(fallback_validation) rechazado reason=") +
+                                 FastRejectName(brej) + " layout=" + layoutHex +
+                                 " (no fatal; se intenta stream fallback)");
             }
             if (conv.meta.fallback.flags & mh::dxil::kVariantFlagNanSanitized) {
                 Diag("info", "emu: NaN sanitization activa layout=" + layoutHex);
@@ -3264,9 +3743,19 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
         // 4) Crear PSOs emulados (CS + gfx) por variante.
         std::vector<uint8_t> psUsed;
         bool psLowered = false;
-        LowerPsIfNeeded(dev, ps, psUsed, psLowered);
+        bool psLowerFailed = false;
+        LowerPsIfNeeded(dev, ps, psUsed, psLowered, psLowerFailed);
         if (psLowered) {
             // el bytecode del PS bajo no cambia layout_hash (calculado sobre el original)
+        }
+        if (psLowerFailed) {
+            // El PS exige Native16 y el dispositivo no lo soporta (lower16 fallo):
+            // ningun PSO gfx emulado con ese PS seria valido. Se degrada sin
+            // pso_failed al fallback real del stream (null_vs) y S_OK.
+            emu->buildNote = "ps_lower16_failed";
+            fastValid = false;
+            fallbackValid = false;
+            emu->autoFast = false;
         }
         // Hito 6.1: persistir gfx_state.bin (solo subobjetos POD sin punteros)
         // para que mesh_warmer.exe reproduzca el stream grafico exacto y emita
@@ -3293,11 +3782,11 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                   mh::pso_cache::PsoStage::CsFast, 0));
             if (prof) dtCsFast = QpcNowMs() - tCs0;
             if (!cs) {
-                QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(hrCs),
-                             "CreatePipelineState(emu_cs_fast)", layoutHex, rootSigHex,
-                             emu->entryFlags | static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED), true, mgid,
-                             hasMgid, "emu_cs_fast_failed");
-                DumpFailed(msHex, "ms", msPtr, ms->BytecodeLength);
+                char hrb[24];
+                std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hrCs)));
+                Diag("warn", std::string("emu: CreatePipelineState(emu_cs_fast) hr=") + hrb +
+                                 " reason=emu_cs_fast_failed layout=" + layoutHex +
+                                 " (no fatal; se continua sin FAST)");
                 fastValid = false;
                 emu->autoFast = false;
             } else {
@@ -3309,15 +3798,13 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                         gfxAuxHash, podGfxStreamSafe));
                 if (prof) dtGfxFast = QpcNowMs() - tGfx0;
                 if (!gfx) {
-                    QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(hrGfx),
-                                 "CreatePipelineState(emu_gfx_fast)", layoutHex, rootSigHex,
-                                 emu->entryFlags | static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED), true,
-                                 mgid, hasMgid, "emu_gfx_fast_failed");
-                    DumpFailed(msHex, "ms", msPtr, ms->BytecodeLength);
-                    if (!conv.fast_cs.empty()) DumpFailed(mh::Sha256Hex(conv.fast_cs.data(), conv.fast_cs.size()), "cs",
-                                                          conv.fast_cs.data(), conv.fast_cs.size());
-                    if (!conv.fast_vs.empty()) DumpFailed(mh::Sha256Hex(conv.fast_vs.data(), conv.fast_vs.size()), "vs",
-                                                          conv.fast_vs.data(), conv.fast_vs.size());
+                    char hrb[24];
+                    std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hrGfx)));
+                    Diag("warn", std::string("emu: CreatePipelineState(emu_gfx_fast) hr=") + hrb +
+                                 " reason=emu_gfx_fast_failed layout=" + layoutHex +
+                                 " ps_bytes=" + std::to_string(psUsed.size()) +
+                                 " ps_lowered=" + (psLowered ? "1" : "0") +
+                                 " (no fatal; se continua sin FAST)");
                     fastValid = false;
                     emu->autoFast = false;
                 } else {
@@ -3354,7 +3841,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
             if (conv.as_cs.empty()) {
                 QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(E_FAIL),
                              "CreatePipelineState(emu_as_cs)", layoutHex, rootSigHex,
-                             emu->entryFlags | static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED), true,
+                             BuildPsoFailureFlags(emu->entryFlags, true), true,
                              mgid, hasMgid, "as_cs_empty");
                 fallbackValid = false;
             } else {
@@ -3365,7 +3852,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                 if (!asPso) {
                     QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(hrAs),
                                  "CreatePipelineState(emu_as_cs)", layoutHex, rootSigHex,
-                                 emu->entryFlags | static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED), true,
+                                 BuildPsoFailureFlags(emu->entryFlags, true), true,
                                  mgid, hasMgid, "emu_as_cs_failed");
                     DumpFailed(asHex, "as", asRaw.data(), asRaw.size());
                     DumpFailed(mh::Sha256Hex(conv.as_cs.data(), conv.as_cs.size()), "as_cs",
@@ -3419,11 +3906,11 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                 cs.Attach(CreateCsPso(dev, computeVariantRs, conv.fallback_cs, hrCs, ops, layoutHash, psoBundleCrc,
                                       mh::pso_cache::PsoStage::CsFallback, 0));
                 if (!cs) {
-                    QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(hrCs),
-                                 "CreatePipelineState(emu_cs_fallback)", layoutHex, rootSigHex,
-                                 emu->entryFlags | static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED), true,
-                                 mgid, hasMgid, "emu_cs_fallback_failed");
-                    DumpFailed(msHex, "ms", msPtr, ms->BytecodeLength);
+                    char hrb[24];
+                    std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hrCs)));
+                    Diag("warn", std::string("emu: CreatePipelineState(emu_cs_fallback) hr=") + hrb +
+                                     " reason=emu_cs_fallback_failed layout=" + layoutHex +
+                                     " (no fatal; se usara stream fallback)");
                     fallbackValid = false;
                 } else {
                     HRESULT hrGfx = E_FAIL;
@@ -3432,17 +3919,14 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                             layoutHash, psoBundleCrc, mh::pso_cache::PsoStage::GfxFallback,
                                             gfxAuxHash, podGfxStreamSafe, emu->isLine));
                     if (!gfx) {
-                        QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(hrGfx),
-                                     "CreatePipelineState(emu_gfx_fallback)", layoutHex, rootSigHex,
-                                     emu->entryFlags | static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED),
-                                     true, mgid, hasMgid, "emu_gfx_fallback_failed");
-                        DumpFailed(msHex, "ms", msPtr, ms->BytecodeLength);
-                        if (!conv.fallback_cs.empty())
-                            DumpFailed(mh::Sha256Hex(conv.fallback_cs.data(), conv.fallback_cs.size()), "cs",
-                                       conv.fallback_cs.data(), conv.fallback_cs.size());
-                        if (!conv.fallback_vs.empty())
-                            DumpFailed(mh::Sha256Hex(conv.fallback_vs.data(), conv.fallback_vs.size()), "vs",
-                                       conv.fallback_vs.data(), conv.fallback_vs.size());
+                        char hrb[24];
+                        std::snprintf(hrb, sizeof hrb, "0x%08x",
+                                      static_cast<unsigned>(static_cast<uint32_t>(hrGfx)));
+                        Diag("warn", std::string("emu: CreatePipelineState(emu_gfx_fallback) hr=") + hrb +
+                                         " reason=emu_gfx_fallback_failed layout=" + layoutHex +
+                                         " ps_bytes=" + std::to_string(psUsed.size()) +
+                                         " ps_lowered=" + (psLowered ? "1" : "0") +
+                                         " (no fatal; se usara stream fallback)");
                         fallbackValid = false;
                     } else {
                         emu->fallback.cs = std::move(cs);
@@ -3467,20 +3951,67 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
         if (!emu->fast.available && !emu->fallback.available && emu->buildNote.empty()) {
             emu->buildNote = emu->rejected ? "rejected" : (!conv.ok ? "convert_failed" : "psos_not_ready");
             if (emu->rejected || res.rejected) {
-                QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(E_INVALIDARG), "CreatePipelineState(rejected)",
-                             layoutHex, rootSigHex, emu->entryFlags, true, mgid, hasMgid, "rejected_by_registry");
+                // Rust v0.10.2: rechazo de registro no escribe failure JSON; el
+                // PSO sigue siendo S_OK via handle real del driver.
+                Diag("info", "emu: PSO rechazado por registro layout=" + layoutHex +
+                                 " (no fatal; handle real via fallback)");
             }
         }
 
-        // 5) Registrar stand-in -> EmuPso en O(1). Ownership retenida hasta el
-        // final del proceso (C4) para no liberar PSOs en uso por command lists.
+        // 5) Seleccionar el PSO visible real del driver (v0.10.2, paridad Rust)
+        // y registrar su puntero -> EmuPso en O(1). Ownership retenida hasta
+        // el final del proceso (C4).
         RetainEmuPso(emu);
-        RegisterEmuPso(gamePso, emu);
+        const std::vector<uint8_t>* dummyHint =
+            !conv.fast_cs.empty() ? &conv.fast_cs : (!conv.fallback_cs.empty() ? &conv.fallback_cs : nullptr);
+        const double tStand0 = prof ? QpcNowMs() : 0.0;
+        void* acquired = nullptr;
+        HRESULT streamFallbackHr = E_FAIL;
+        bool streamFallbackAttempted = false;
+        if (riidSupported) {
+            // Si no hay ninguna variante emulada (p.ej. PS rechazado por el
+            // driver o lower16 fallido), preferir el PSO real null_vs del
+            // stream (Bloque 1) antes que un dummy compute PSO: es un PSO
+            // grafico valido con la root signature original del juego.
+            const bool haveVariant = emu->fast.gfx || emu->fast.cs || emu->fallback.gfx || emu->fallback.cs ||
+                                     emu->asCsPso || emu->tier0.gfx;
+            if (ChooseStandinSelectionMode(haveVariant) == StandinSelectionMode::kStreamFallbackFirst) {
+                streamFallbackAttempted = true;
+                streamFallbackHr = TryCreateStreamFallback(emu, dev, baseStream, riid, out, emu->isLine, ops);
+                if (SUCCEEDED(streamFallbackHr) && out && *out) acquired = *out;
+            }
+            if (!acquired) {
+                acquired = AcquireStandinHandle(emu, dev, computeVariantRs, gfxVariantRs, riidSupported, emu->isLine,
+                                                dummyHint, ops);
+            }
+        }
+        HRESULT hrStand = S_OK;
+        if (acquired) {
+            *out = acquired;
+        } else {
+            if (!streamFallbackAttempted) {
+                hrStand = TryCreateStreamFallback(emu, dev, baseStream, riid, out, emu->isLine, ops);
+            } else {
+                hrStand = streamFallbackHr;
+            }
+            if (FAILED(hrStand) || !*out) {
+                QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(hrStand), "CreatePipelineState(stand_in)",
+                             layoutHex, rootSigHex,
+                             BuildPsoFailureFlags(entry ? entry->classify.flags : 0u, true),
+                             true, mgid, hasMgid, "stand_in_failed");
+                track::OnPsoCreated(nullptr, desc, hrStand);
+                return hrStand;
+            }
+            acquired = *out;
+        }
+        standInCreated = true;
+        const double ptStandIn = prof ? QpcNowMs() : 0.0;
+        void* gamePso = acquired;
         {
-            ID3D12PipelineState* q = nullptr;
-            if (SUCCEEDED(static_cast<IUnknown*>(gamePso)->QueryInterface(IID_PPV_ARGS(&q))) && q) {
-                if (static_cast<void*>(q) != gamePso) RegisterEmuPso(static_cast<void*>(q), emu);
-                q->Release();
+            ID3D12PipelineState* qPso = nullptr;
+            if (SUCCEEDED(static_cast<IUnknown*>(gamePso)->QueryInterface(IID_PPV_ARGS(&qPso))) && qPso) {
+                if (static_cast<void*>(qPso) != gamePso) RegisterPsoPointer(static_cast<void*>(qPso), emu);
+                qPso->Release();
             }
         }
         Diag("info", "emu: mesh PSO ms=" + msHex.substr(0, 16) + " layout=" + layoutHex +
@@ -3488,6 +4019,8 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                          " fallback=" + (emu->fallback.available ? "1" : "0") +
                          " fallback_deferred=" + (emu->deferredFallback ? "1" : "0") +
                          " auto_fast=" + (emu->autoFast ? "1" : "0") +
+                         " ps_lowered=" + (psLowered ? "1" : "0") +
+                         " ps_lower_failed=" + (psLowerFailed ? "1" : "0") +
                          " nan_free=" + (emu->fast.available && emu->fast.nanFree ? "1" : "0") +
                          " fast_flags=" + Hex32(emu->fast.available ? emu->fast.flags : 0u) +
                          (emu->buildNote.empty() ? std::string() : " note=" + emu->buildNote));
@@ -3501,8 +4034,8 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                 "standin_ms=%.3f rs_ms=%.3f conv_ms=%.3f val_ps_ms=%.3f cs_fast_ms=%.3f "
                 "gfx_fast_ms=%.3f fb_ms=%.3f reg_ms=%.3f",
                 layoutHex.c_str(), conv.from_cache ? 1 : 0, ptEnd - pt0, ptHash - pt0, ptMeta - ptHash,
-                ptStandIn - ptMeta, ptRs - ptStandIn, ptConv - ptRs, ptPrePso - ptConv, dtCsFast, dtGfxFast,
-                dtFb, ptEnd - (ptPrePso + dtCsFast + dtGfxFast + dtFb));
+                ptStandIn - tStand0, 0.0, ptConv - ptMeta, ptPrePso - ptConv, dtCsFast, dtGfxFast, dtFb,
+                ptEnd - ptStandIn);
             Diag("info", pb);
             std::fprintf(stderr, "[profile] %s\n", pb);
         }
@@ -3660,8 +4193,9 @@ static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const 
     d->scratch->SetName(L"mesh_hybrid scratch");
     d->scratchVA = d->scratch->GetGPUVirtualAddress();
     ID3D12Resource* rawUpload = nullptr;
-    // Hito 9 (Hito 6 Rust): 32 B por slot (dims + magia udiv para VS FAST).
-    hr = ops.createBuffer(dev, D3D12_HEAP_TYPE_UPLOAD, static_cast<UINT64>(kUploadSlots) * 32ull,
+    // Hito 9/v0.10.2: 256 B por slot (off en +0, dims/magia en +128).
+    hr = ops.createBuffer(dev, D3D12_HEAP_TYPE_UPLOAD,
+                          static_cast<UINT64>(kUploadSlots) * static_cast<UINT64>(kUploadSlotBytes),
                           D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, &rawUpload);
     d->upload.Attach(rawUpload);
     if (FAILED(hr) || !d->upload) {
@@ -3760,11 +4294,12 @@ static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const 
                      std::string(), std::string(), 0, false, 0, false, "draw_sig_create_failed", false);
         return nullptr;
     }
-    // M1: buffer de ceros (64 B upload) para CopyBufferRegion de 4 B al
-    // contador indirecto compacted. Si falla, init fail-safe del dispositivo.
+    // M1/v0.10.2: buffer de ceros (256 B upload) para CopyBufferRegion de 4 B
+    // al contador indirecto compacted y CBV cero en modo compact. Si falla,
+    // init fail-safe del dispositivo.
     {
         ID3D12Resource* rawZero = nullptr;
-        hr = ops.createBuffer(dev, D3D12_HEAP_TYPE_UPLOAD, 64ull, D3D12_RESOURCE_FLAG_NONE,
+        hr = ops.createBuffer(dev, D3D12_HEAP_TYPE_UPLOAD, 256ull, D3D12_RESOURCE_FLAG_NONE,
                               D3D12_RESOURCE_STATE_GENERIC_READ, &rawZero);
         d->zeroBlob.Attach(rawZero);
         bool zeroOk = false;
@@ -3774,9 +4309,10 @@ static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const 
             void* zmap = nullptr;
             hr = d->zeroBlob->Map(0, &noneRange, &zmap);
             if (SUCCEEDED(hr) && zmap) {
-                std::memset(zmap, 0, 64);
-                D3D12_RANGE wroteRange{0, 64};
+                std::memset(zmap, 0, 256);
+                D3D12_RANGE wroteRange{0, 256};
                 d->zeroBlob->Unmap(0, &wroteRange);
+                d->zeroVA = d->zeroBlob->GetGPUVirtualAddress();
                 zeroOk = true;
             }
         }
@@ -3851,6 +4387,19 @@ void FlushPendingDispatchesLocked(ID3D12GraphicsCommandList* cl, track::ClState&
     s.pendingAllocs.clear();
     s.pendingLastStateVer = 0;
     track::SetHasPendingDispatches(s, false);
+
+    bool anyOffCbv = false;
+    for (const auto& it : batch) {
+        if (it.offIsCbv) {
+            anyOffCbv = true;
+            break;
+        }
+    }
+    if (anyOffCbv && (!ops.setComputeRootConstantBufferView || !ops.setGraphicsRootConstantBufferView)) {
+        batch.clear();
+        s.pendingDispatches.swap(batch);
+        return;
+    }
 
     bool uniformBs = true;
     for (size_t i = 1; i < batch.size(); ++i) {
@@ -3936,7 +4485,7 @@ void FlushPendingDispatchesLocked(ID3D12GraphicsCommandList* cl, track::ClState&
         if (boundCmpArgsVer != it.stateVer) {
             const size_t bsIdx = uniformBs ? 0u : activeBs[idx];
             if (batch[bsIdx].hasGfxArgsOverride) {
-                BindRootArgsImpl(cl, ops, batch[bsIdx].gfxArgsOverride, false);
+                BindRootArgsImpl(cl, ops, batch[bsIdx].gfxArgsOverride, false, it.computeParamMap.get());
                 boundCmpArgsVer = it.stateVer;
             }
         }
@@ -3945,12 +4494,12 @@ void FlushPendingDispatchesLocked(ID3D12GraphicsCommandList* cl, track::ClState&
             boundCmpPso = it.csPso;
         }
         ops.setComputeRootUnorderedAccessView(cl, it.emuUav, it.scratchSlotVa);
-        ops.setComputeRootShaderResourceView(cl, it.emuArgs, it.dimsVa);
+        ops.setComputeRootShaderResourceView(cl, it.emuArgsCompute, it.dimsVa);
         if (!boundCmpOffValid || boundCmpOff[0] != it.ox || boundCmpOff[1] != it.oy ||
             boundCmpOff[2] != it.oz || boundCmpOff[3] != it.nx || boundCmpOff[4] != it.ny ||
             boundCmpOff[5] != it.nz) {
             const UINT off[6] = {it.ox, it.oy, it.oz, it.nx, it.ny, it.nz};
-            ops.setComputeRoot32BitConstants(cl, it.emuOff, kEmuOffDwords, off, 0);
+            (void)BindComputeOffImpl(cl, ops, it.emuOffCompute, off, it.offVa, it.offIsCbv);
             boundCmpOffValid = true;
             std::memcpy(boundCmpOff, off, sizeof(off));
         }
@@ -3996,7 +4545,7 @@ void FlushPendingDispatchesLocked(ID3D12GraphicsCommandList* cl, track::ClState&
         if (boundGfxArgsVer != it.stateVer) {
             const size_t bsIdx = uniformBs ? 0u : activeBs[idx];
             if (batch[bsIdx].hasGfxArgsOverride) {
-                BindRootArgsImpl(cl, ops, batch[bsIdx].gfxArgsOverride, true);
+                BindRootArgsImpl(cl, ops, batch[bsIdx].gfxArgsOverride, true, it.gfxParamMap.get());
                 boundGfxArgsVer = it.stateVer;
             }
         }
@@ -4029,12 +4578,12 @@ void FlushPendingDispatchesLocked(ID3D12GraphicsCommandList* cl, track::ClState&
             boundIbSize = it.idxRegion;
             boundIbFmt = it.ibFmt;
         }
-        ops.setGraphicsRootShaderResourceView(cl, it.emuArgs, it.dimsVa);
+        ops.setGraphicsRootShaderResourceView(cl, it.emuArgsGfx, it.dimsVa);
         if (!boundGfxOffValid || boundGfxOff[0] != it.ox || boundGfxOff[1] != it.oy ||
             boundGfxOff[2] != it.oz || boundGfxOff[3] != it.nx || boundGfxOff[4] != it.ny ||
             boundGfxOff[5] != it.nz) {
             const UINT off[6] = {it.ox, it.oy, it.oz, it.nx, it.ny, it.nz};
-            ops.setGraphicsRoot32BitConstants(cl, it.emuOff, kEmuOffDwords, off, 0);
+            (void)BindGraphicsOffImpl(cl, ops, it.emuOffGfx, off, it.offVa, it.offIsCbv);
             boundGfxOffValid = true;
             std::memcpy(boundGfxOff, off, sizeof(off));
         }
@@ -4705,9 +5254,15 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                 Diag("warn", "emu: DispatchMesh root signature activa distinta a la del PSO; draw saltado");
             return false;
         }
-        if (e->emuUav < 0 || e->emuSrv < 0 || e->emuArgs < 0 || e->emuOff < 0 || !e->computeRs || !e->gfxRs) {
+        if (e->emuUav < 0 || e->emuSrv < 0 || e->emuArgsGfx < 0 || e->emuArgsCompute < 0 || e->emuOffGfx < 0 ||
+            e->emuOffCompute < 0 || !e->computeRs || !e->gfxRs) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipNoVariantLog.Allow()) Diag("warn", "emu: indices/root signatures emu invalidos; draw saltado");
+            return false;
+        }
+        if (e->offIsCbv && (!ops.setComputeRootConstantBufferView || !ops.setGraphicsRootConstantBufferView)) {
+            g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
+            if (g_skipNoVariantLog.Allow()) Diag("warn", "emu: off_is_cbv sin setters CBV; draw saltado");
             return false;
         }
 
@@ -4831,60 +5386,124 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                 uint32_t tcx = 0, tcy = 0, tcz = 0;
                 ComputeChunkDims(x, y, z, kTier0MaxGroups, tcx, tcy, tcz);
                 if (tcx > 0 && tcy > 0 && tcz > 0) {
-                    ID3D12GraphicsCommandList* cl = static_cast<ID3D12GraphicsCommandList*>(self);
-                    ID3D12PipelineState* t0Pso = e->tier0.gfx.Get();
-                    bool emitOk = true;
-                    for (UINT oz = 0; oz < z && emitOk; oz += tcz) {
-                        for (UINT oy = 0; oy < y && emitOk; oy += tcy) {
-                            for (UINT ox = 0; ox < x; ox += tcx) {
-                                const UINT nx = (std::min)(tcx, x - ox);
-                                const UINT ny = (std::min)(tcy, y - oy);
-                                const UINT nz = (std::min)(tcz, z - oz);
-                                const uint64_t groups64 = static_cast<uint64_t>(nx) * ny * nz;
-                                if (groups64 == 0ull || groups64 > 0xFFFFFFFFull) {
-                                    emitOk = false;
-                                    break;
+                    const bool offIsCbv = e->offIsCbv;
+                    const size_t slotBase = s->emuUploadSlots.size();
+                    bool slotsOk = true;
+                    if (offIsCbv) {
+                        const uint64_t fx = (static_cast<uint64_t>(x) + tcx - 1u) / tcx;
+                        const uint64_t fy = (static_cast<uint64_t>(y) + tcy - 1u) / tcy;
+                        const uint64_t fz = (static_cast<uint64_t>(z) + tcz - 1u) / tcz;
+                        uint64_t totalChunks = 0;
+                        if (fx != 0 && fy != 0 && fz != 0 && fx <= UINT64_MAX / fy) {
+                            const uint64_t fxy = fx * fy;
+                            if (fxy <= UINT64_MAX / fz) totalChunks = fxy * fz;
+                        }
+                        if (totalChunks == 0 || totalChunks > kUploadSlots) {
+                            slotsOk = false;
+                        } else {
+                            uint64_t accepted = 0;
+                            {
+                                std::lock_guard<std::mutex> ulk(dp->uploadMu);
+                                const bool ringReady = dp->slotPending.size() == kUploadSlots &&
+                                                       dp->slotReservaId.size() == kUploadSlots;
+                                uint32_t idx = dp->cursor;
+                                uint32_t examined = 0;
+                                uint64_t completed = 0;
+                                bool fresh = false;
+                                while (ringReady && accepted < totalChunks && examined < kUploadSlots) {
+                                    ++examined;
+                                    const uint32_t slot = idx;
+                                    idx = (slot + 1u) % kUploadSlots;
+                                    const uint64_t pending = dp->slotPending[slot];
+                                    if (pending != 0ull) {
+                                        if (!fresh) {
+                                            completed = dp->fence ? dp->fence->GetCompletedValue() : 0ull;
+                                            fresh = true;
+                                        }
+                                        if (!UploadSlotFreeForReserve(pending, completed)) continue;
+                                    }
+                                    const uint64_t rid = NextUploadReservationId(dp->reservaIdNext);
+                                    ReserveUploadSlot(slot, rid, dp->slotPending, dp->slotReservaId);
+                                    dp->cursor = (slot + 1u) % kUploadSlots;
+                                    s->emuUploadSlots.push_back(UploadSlotRef{slot, rid});
+                                    ++accepted;
                                 }
-                                if (!s->pendingDispatches.empty()) {
-                                    FlushPendingDispatchesLocked(cl, *s, *dp, ops);
+                            }
+                            if (accepted < totalChunks) {
+                                std::lock_guard<std::mutex> ulk(dp->uploadMu);
+                                for (size_t i = slotBase; i < s->emuUploadSlots.size(); ++i) {
+                                    const UploadSlotRef& ref = s->emuUploadSlots[i];
+                                    (void)ReleaseReservedUploadSlot(ref.slot, ref.reservaId, dp->slotPending,
+                                                                    dp->slotReservaId);
                                 }
-                                const bool needRsArgs = !s->emuActive ||
-                                                        s->emuBoundComputeRs != e->computeRs ||
-                                                        s->emuBoundGfxRs != e->gfxRs ||
-                                                        s->emuBoundArgsVer != s->stateVer;
-                                track::SetEmuActive(*s, true);
-                                if (needRsArgs) {
-                                    ops.setComputeRootSignature(cl, e->computeRs);
-                                    BindRootArgsImpl(cl, ops, s->gfx, false);
-                                    ops.setGraphicsRootSignature(cl, e->gfxRs);
-                                    BindRootArgsImpl(cl, ops, s->gfx, true);
-                                    s->emuBoundComputeRs = e->computeRs;
-                                    s->emuBoundGfxRs = e->gfxRs;
-                                    s->emuBoundArgsVer = s->stateVer;
-                                    s->emuBoundOffValid = false;
-                                }
-                                if (!s->emuBoundTopoTri) {
-                                    ops.iasetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                                    s->emuBoundTopoTri = true;
-                                }
-                                ops.setPipelineState(cl, t0Pso);
-                                const UINT off6[6] = {ox, oy, oz, nx, ny, nz};
-                                if (!s->emuBoundOffValid ||
-                                    std::memcmp(s->emuBoundOff, off6, sizeof(off6)) != 0) {
-                                    ops.setGraphicsRoot32BitConstants(
-                                        cl, static_cast<UINT>(e->emuOff), kEmuOffDwords, off6, 0);
-                                    s->emuBoundOffValid = true;
-                                    std::memcpy(s->emuBoundOff, off6, sizeof(off6));
-                                }
-                                s->emuBoundScratchVA = 0u;
-                                s->emuBoundIbSize = 0u;
-                                s->emuBoundIbFmt = 0u;
-                                ops.drawInstanced(cl, static_cast<UINT>(drawVerts64),
-                                                  static_cast<UINT>(groups64), 0u, 0u);
+                                s->emuUploadSlots.resize(slotBase);
+                                slotsOk = false;
                             }
                         }
                     }
-                    if (emitOk) {
+                    if (slotsOk) {
+                        ID3D12GraphicsCommandList* cl = static_cast<ID3D12GraphicsCommandList*>(self);
+                        ID3D12PipelineState* t0Pso = e->tier0.gfx.Get();
+                        bool emitOk = true;
+                        size_t tier0ChunkIdx = 0;
+                        for (UINT oz = 0; oz < z && emitOk; oz += tcz) {
+                            for (UINT oy = 0; oy < y && emitOk; oy += tcy) {
+                                for (UINT ox = 0; ox < x; ox += tcx) {
+                                    const UINT nx = (std::min)(tcx, x - ox);
+                                    const UINT ny = (std::min)(tcy, y - oy);
+                                    const UINT nz = (std::min)(tcz, z - oz);
+                                    const uint64_t groups64 = static_cast<uint64_t>(nx) * ny * nz;
+                                    if (groups64 == 0ull || groups64 > 0xFFFFFFFFull) {
+                                        emitOk = false;
+                                        break;
+                                    }
+                                    if (!s->pendingDispatches.empty()) {
+                                        FlushPendingDispatchesLocked(cl, *s, *dp, ops);
+                                    }
+                                    const bool needRsArgs = !s->emuActive ||
+                                                            s->emuBoundComputeRs != e->computeRs ||
+                                                            s->emuBoundGfxRs != e->gfxRs ||
+                                                            s->emuBoundArgsVer != s->stateVer;
+                                    const UINT off6[6] = {ox, oy, oz, nx, ny, nz};
+                                    uint64_t offVa = 0;
+                                    if (offIsCbv) {
+                                        const uint32_t slotId = s->emuUploadSlots[slotBase + tier0ChunkIdx].slot;
+                                        ++tier0ChunkIdx;
+                                        WriteUploadDims(dp->uploadPtr, slotId, off6, nx, ny, nz);
+                                        offVa = UploadSlotVa(dp->uploadVA, slotId);
+                                    }
+                                    track::SetEmuActive(*s, true);
+                                    if (needRsArgs) {
+                                        ops.setComputeRootSignature(cl, e->computeRs);
+                                        BindRootArgsImpl(cl, ops, s->gfx, false, e->computeParamMap.get());
+                                        ops.setGraphicsRootSignature(cl, e->gfxRs);
+                                        BindRootArgsImpl(cl, ops, s->gfx, true, e->gfxParamMap.get());
+                                        s->emuBoundComputeRs = e->computeRs;
+                                        s->emuBoundGfxRs = e->gfxRs;
+                                        s->emuBoundArgsVer = s->stateVer;
+                                        s->emuBoundOffValid = false;
+                                    }
+                                    if (!s->emuBoundTopoTri) {
+                                        ops.iasetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                                        s->emuBoundTopoTri = true;
+                                    }
+                                    ops.setPipelineState(cl, t0Pso);
+                                    if (!s->emuBoundOffValid ||
+                                        std::memcmp(s->emuBoundOff, off6, sizeof(off6)) != 0) {
+                                        (void)BindGraphicsOffImpl(cl, ops, static_cast<UINT>(e->emuOffGfx), off6,
+                                                                  offVa, offIsCbv);
+                                        s->emuBoundOffValid = true;
+                                        std::memcpy(s->emuBoundOff, off6, sizeof(off6));
+                                    }
+                                    s->emuBoundScratchVA = 0u;
+                                    s->emuBoundIbSize = 0u;
+                                    s->emuBoundIbFmt = 0u;
+                                    ops.drawInstanced(cl, static_cast<UINT>(drawVerts64),
+                                                      static_cast<UINT>(groups64), 0u, 0u);
+                                }
+                            }
+                        }
+                        if (!emitOk) return false;
                         if (g_dispatchVariantLog.Allow()) {
                             Diag("info", "emu: DispatchMesh emulado variant=TIER0 has_as=0 is_line=0 tier0=1");
                         }
@@ -4981,6 +5600,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         const uint32_t ibSize = hitEntry->ibSizeBytes;
                                         const uint32_t ibFmt = hitEntry->ibFmt;
                                         const uint64_t dimsVa = hitEntry->dimsVa;
+                                        const uint64_t offVa = hitEntry->offVa;
                                         const std::optional<uint32_t> resolved = hitEntry->resolvedIndexCount;
                                         if (!s->pendingDispatches.empty()) {
                                             FlushPendingDispatchesLocked(cl, *s, *dp, ops);
@@ -5000,10 +5620,10 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         }
                                         if (needGfxRs || needOff) {
                                             ops.setGraphicsRootShaderResourceView(
-                                                cl, static_cast<UINT>(e->emuArgs), dimsVa);
+                                                cl, static_cast<UINT>(e->emuArgsGfx), dimsVa);
                                         }
                                         if (needArgs) {
-                                            BindRootArgsImpl(cl, ops, s->gfx, true);
+                                            BindRootArgsImpl(cl, ops, s->gfx, true, e->gfxParamMap.get());
                                             s->emuBoundArgsVer = s->stateVer;
                                         }
                                         if (!s->emuBoundTopoTri) {
@@ -5022,8 +5642,8 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                             s->emuBoundIbFmt = ibFmt;
                                         }
                                         if (needOff) {
-                                            ops.setGraphicsRoot32BitConstants(
-                                                cl, static_cast<UINT>(e->emuOff), kEmuOffDwords, off6, 0);
+                                            (void)BindGraphicsOffImpl(cl, ops, static_cast<UINT>(e->emuOffGfx), off6,
+                                                                      offVa, e->offIsCbv);
                                             s->emuBoundOffValid = true;
                                             std::memcpy(s->emuBoundOff, off6, sizeof(off6));
                                         }
@@ -5105,17 +5725,21 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     }
                                     {
                                         UINT* p = static_cast<UINT*>(mapped);
-                                        p[0] = nx;
-                                        p[1] = ny;
-                                        p[2] = nz;
-                                        p[3] = 0u;
-                                        p[4] = PackFastUdivMagic(nx);
-                                        p[5] = PackFastUdivMagic(ny);
-                                        p[6] = 0u;
-                                        p[7] = 0u;
+                                        for (size_t j = 0; j < 6; ++j) p[j] = off6[j];
+                                        UINT* dims = p + kUploadDimsU32Offset;
+                                        dims[0] = nx;
+                                        dims[1] = ny;
+                                        dims[2] = nz;
+                                        dims[3] = 0u;
+                                        dims[4] = PackFastUdivMagic(nx);
+                                        dims[5] = PackFastUdivMagic(ny);
+                                        dims[6] = 0u;
+                                        dims[7] = 0u;
                                         dimsRes->Unmap(0, nullptr);
                                     }
-                                    const uint64_t dimsVa = dimsRes->GetGPUVirtualAddress();
+                                    const uint64_t baseVa = dimsRes->GetGPUVirtualAddress();
+                                    const uint64_t dimsVa = baseVa + kUploadDimsOffset;
+                                    const uint64_t offVa = baseVa;
 
                                     if (!s->pendingDispatches.empty()) {
                                         FlushPendingDispatchesLocked(cl, *s, *dp, ops);
@@ -5126,12 +5750,12 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     std::optional<TopoRbHandle> pendingRb;
 
                                     ops.setComputeRootSignature(cl, e->computeRs);
-                                    BindRootArgsImpl(cl, ops, s->gfx, false);
+                                    BindRootArgsImpl(cl, ops, s->gfx, false, e->computeParamMap.get());
                                     ops.setPipelineState(cl, vCs);
                                     ops.setComputeRootShaderResourceView(
-                                        cl, static_cast<UINT>(e->emuArgs), dimsVa);
-                                    ops.setComputeRoot32BitConstants(
-                                        cl, static_cast<UINT>(e->emuOff), kEmuOffDwords, off6, 0);
+                                        cl, static_cast<UINT>(e->emuArgsCompute), dimsVa);
+                                    (void)BindComputeOffImpl(cl, ops, static_cast<UINT>(e->emuOffCompute), off6,
+                                                             offVa, e->offIsCbv);
                                     if (!needCompact) {
                                         // FAST CS directo sobre el IB persistente.
                                         ops.setComputeRootUnorderedAccessView(
@@ -5225,9 +5849,9 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
 
                                     // Draw grafico en el frame MISS.
                                     ops.setGraphicsRootSignature(cl, e->gfxRs);
-                                    BindRootArgsImpl(cl, ops, s->gfx, true);
+                                    BindRootArgsImpl(cl, ops, s->gfx, true, e->gfxParamMap.get());
                                     ops.setGraphicsRootShaderResourceView(
-                                        cl, static_cast<UINT>(e->emuArgs), dimsVa);
+                                        cl, static_cast<UINT>(e->emuArgsGfx), dimsVa);
                                     ops.setPipelineState(cl, vGfx);
                                     ops.iasetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                                     {
@@ -5237,8 +5861,8 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         ibv.Format = DXGI_FORMAT_R16_UINT;
                                         ops.iasetIndexBuffer(cl, &ibv);
                                     }
-                                    ops.setGraphicsRoot32BitConstants(
-                                        cl, static_cast<UINT>(e->emuOff), kEmuOffDwords, off6, 0);
+                                    (void)BindGraphicsOffImpl(cl, ops, static_cast<UINT>(e->emuOffGfx), off6,
+                                                              offVa, e->offIsCbv);
                                     const uint32_t drawCnt = resolvedCnt.has_value()
                                         ? *resolvedCnt
                                         : static_cast<uint32_t>(maxIndices64);
@@ -5263,6 +5887,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     newEntry.argsOffset = argsOff;
                                     newEntry.dimsRes = std::move(dimsRes);
                                     newEntry.dimsVa = dimsVa;
+                                    newEntry.offVa = offVa;
                                     newEntry.resolvedIndexCount = resolvedCnt;
                                     newEntry.pendingRb = pendingRb;
                                     dp->topoCache.Insert(key, std::move(newEntry), keyRes->trackedVas,
@@ -5541,8 +6166,10 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
 
                         const uint32_t slotId = s->emuUploadSlots[oldSlotCount + chunkIdx].slot;
                         ++chunkIdx;
-                        WriteUploadDims(dp->uploadPtr, slotId, nx, ny, nz);
-                        const uint64_t dimsVa = UploadSlotVa(dp->uploadVA, slotId);
+                        const UINT off6[6] = {ox, oy, oz, nx, ny, nz};
+                        WriteUploadDims(dp->uploadPtr, slotId, off6, nx, ny, nz);
+                        const uint64_t slotVa = UploadSlotVa(dp->uploadVA, slotId);
+                        const uint64_t dimsVa = slotVa + kUploadDimsOffset;
 
                         track::ClState::PendingDispatch pd{};
                         pd.meshGroupId = e->meshGroupId;
@@ -5553,8 +6180,14 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                         pd.gfxPso = v.gfx.Get();
                         pd.emuUav = static_cast<UINT>(e->emuUav);
                         pd.emuSrv = static_cast<UINT>(e->emuSrv);
-                        pd.emuArgs = static_cast<UINT>(e->emuArgs);
-                        pd.emuOff = static_cast<UINT>(e->emuOff);
+                        pd.emuArgsGfx = static_cast<UINT>(e->emuArgsGfx);
+                        pd.emuArgsCompute = static_cast<UINT>(e->emuArgsCompute);
+                        pd.emuOffGfx = static_cast<UINT>(e->emuOffGfx);
+                        pd.emuOffCompute = static_cast<UINT>(e->emuOffCompute);
+                        pd.offIsCbv = e->offIsCbv;
+                        pd.offVa = slotVa;
+                        pd.gfxParamMap = e->gfxParamMap;
+                        pd.computeParamMap = e->computeParamMap;
                         pd.isLine = e->isLine;
                         pd.compacted = v.compacted;
                         pd.indexOnly = isFast;
@@ -5613,7 +6246,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
             s->emuBoundOffValid = false;
         }
         if (needRsOrArgs) {
-            BindRootArgsImpl(cl, ops, s->gfx, false);
+            BindRootArgsImpl(cl, ops, s->gfx, false, e->computeParamMap.get());
         }
         if (needComputeRs || needScratch) {
             ops.setComputeRootUnorderedAccessView(cl, static_cast<UINT>(e->emuUav), scratchVA);
@@ -5624,7 +6257,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
             s->emuBoundOffValid = false;
         }
         if (needRsOrArgs) {
-            BindRootArgsImpl(cl, ops, s->gfx, true);
+            BindRootArgsImpl(cl, ops, s->gfx, true, e->gfxParamMap.get());
             s->emuBoundArgsVer = s->stateVer;
         }
         if (needGfxRs || needScratch) {
@@ -5668,9 +6301,12 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                     const UINT nx = (std::min)(cx, x - ox);
                     const UINT ny = (std::min)(cy, y - oy);
                     const UINT nz = (std::min)(cz, z - oz);
+                    const UINT off6[6] = {ox, oy, oz, nx, ny, nz};
                     const uint32_t slot = s->emuUploadSlots[oldSlotCount + chunkIndex++].slot;
-                    WriteUploadDims(dp->uploadPtr, slot, nx, ny, nz);
-                    const D3D12_GPU_VIRTUAL_ADDRESS dimsVA = UploadSlotVa(dp->uploadVA, slot);
+                    WriteUploadDims(dp->uploadPtr, slot, off6, nx, ny, nz);
+                    const uint64_t slotVa = UploadSlotVa(dp->uploadVA, slot);
+                    const D3D12_GPU_VIRTUAL_ADDRESS dimsVA = slotVa + kUploadDimsOffset;
+                    const uint64_t offVa = slotVa;
 
                     if (e->hasAs) {
                         // Hito 7 Fase 3: AS_CS -> UAV barrier -> copy 12B dispatchArgs
@@ -5691,14 +6327,18 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                             scratchState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                             s->emuScratchStateAfter = scratchState;
                         }
-                        const UINT zeroOff[6] = {0, 0, 0, 0, 0, 0};
+                        const UINT asOff[6] = {e->offIsCbv ? ox : 0u, e->offIsCbv ? oy : 0u,
+                                               e->offIsCbv ? oz : 0u, e->offIsCbv ? nx : 0u,
+                                               e->offIsCbv ? ny : 0u, e->offIsCbv ? nz : 0u};
                         const bool needZeroOff = !s->emuBoundOffValid ||
-                                                 std::memcmp(s->emuBoundOff, zeroOff, sizeof(zeroOff)) != 0;
+                                                 std::memcmp(s->emuBoundOff, asOff, sizeof(asOff)) != 0;
                         ops.setPipelineState(cl, e->asCsPso.Get());
-                        ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgs), dimsVA);
+                        ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsCompute), dimsVA);
                         if (needZeroOff) {
-                            ops.setComputeRoot32BitConstants(cl, static_cast<UINT>(e->emuOff), kEmuOffDwords,
-                                                             zeroOff, 0);
+                            (void)BindComputeOffImpl(cl, ops, static_cast<UINT>(e->emuOffCompute), asOff, offVa,
+                                                     e->offIsCbv);
+                            s->emuBoundOffValid = true;
+                            std::memcpy(s->emuBoundOff, asOff, sizeof(asOff));
                         }
                         ops.dispatch(cl, nx, ny, nz);
                         {
@@ -5729,7 +6369,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                             dp->asDispatchArgState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
                         }
                         ops.setPipelineState(cl, v.cs.Get());
-                        ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgs), dimsVA);
+                        ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsCompute), dimsVA);
                         ops.executeIndirect(cl, dp->dispatchSig.Get(), 1, dp->asDispatchArgBuf.Get(), 0, nullptr, 0);
                         {
                             const D3D12_RESOURCE_BARRIER tb = MakeTransition(
@@ -5739,12 +6379,12 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                             s->emuScratchStateAfter = scratchState;
                         }
                         ops.setPipelineState(cl, v.gfx.Get());
-                        ops.setGraphicsRootShaderResourceView(cl, static_cast<UINT>(e->emuArgs), dimsVA);
+                        ops.setGraphicsRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsGfx), dimsVA);
                         if (needZeroOff) {
-                            ops.setGraphicsRoot32BitConstants(cl, static_cast<UINT>(e->emuOff), kEmuOffDwords,
-                                                              zeroOff, 0);
+                            (void)BindGraphicsOffImpl(cl, ops, static_cast<UINT>(e->emuOffGfx), asOff, offVa,
+                                                      e->offIsCbv);
                             s->emuBoundOffValid = true;
-                            std::memset(s->emuBoundOff, 0, sizeof(s->emuBoundOff));
+                            std::memcpy(s->emuBoundOff, asOff, sizeof(asOff));
                         }
                         ops.executeIndirect(cl, dp->drawIndexedSig.Get(), 1, scratchRes, kDrawArgsOffset, nullptr,
                                             0);
@@ -5772,12 +6412,13 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                     const bool profOn = BeginProfSample(*dp, ops, prof);
                     if (profOn) EmitProfTimestamp(ops, cl, prof, 0u);
                     ops.setPipelineState(cl, v.cs.Get());
-                    ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgs), dimsVA);
+                    ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsCompute), dimsVA);
                     const UINT off[6] = {ox, oy, oz, nx, ny, nz};
                     const bool needOff = !s->emuBoundOffValid ||
                                          std::memcmp(s->emuBoundOff, off, sizeof(off)) != 0;
                     if (needOff) {
-                        ops.setComputeRoot32BitConstants(cl, static_cast<UINT>(e->emuOff), kEmuOffDwords, off, 0);
+                        (void)BindComputeOffImpl(cl, ops, static_cast<UINT>(e->emuOffCompute), off, offVa,
+                                                 e->offIsCbv);
                     }
                     ops.dispatch(cl, nx, ny, nz);
                     if (profOn) EmitProfTimestamp(ops, cl, prof, 1u);
@@ -5798,9 +6439,10 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
 
                     // (e) gfx PSO + emu args/offset + draw (RS/args/SRV/IB/topo hoist)
                     ops.setPipelineState(cl, v.gfx.Get());
-                    ops.setGraphicsRootShaderResourceView(cl, static_cast<UINT>(e->emuArgs), dimsVA);
+                    ops.setGraphicsRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsGfx), dimsVA);
                     if (needOff) {
-                        ops.setGraphicsRoot32BitConstants(cl, static_cast<UINT>(e->emuOff), kEmuOffDwords, off, 0);
+                        (void)BindGraphicsOffImpl(cl, ops, static_cast<UINT>(e->emuOffGfx), off, offVa,
+                                                  e->offIsCbv);
                         s->emuBoundOffValid = true;
                         std::memcpy(s->emuBoundOff, off, sizeof(off));
                     }
@@ -6217,8 +6859,11 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
         }
         if (e->rejected || (!e->fast.available && !e->fallback.available)) return skip("emulacion no lista");
         if (s->gfx.rs != e->gameRs) return skip("root signature activa distinta a la del PSO");
-        if (e->emuUav < 0 || e->emuSrv < 0 || e->emuArgs < 0 || e->emuOff < 0 || !e->computeRs || !e->gfxRs)
+        if (e->emuUav < 0 || e->emuSrv < 0 || e->emuArgsGfx < 0 || e->emuArgsCompute < 0 || e->emuOffGfx < 0 ||
+            e->emuOffCompute < 0 || !e->computeRs || !e->gfxRs)
             return skip("indices/root signatures emu invalidos");
+        if (e->offIsCbv && (!ops.setComputeRootConstantBufferView || !ops.setGraphicsRootConstantBufferView))
+            return skip("off_is_cbv sin setters CBV");
 
         // Hito 6: argumentos prefijo (root constants/CBV/SRV/UAV) requieren que
         // la firma apunte a la misma root signature del juego y que cada
@@ -6532,7 +7177,7 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             s->emuBoundOffValid = false;
         }
         if (needRsOrArgs) {
-            BindRootArgsImpl(cl, ops, s->gfx, false);
+            BindRootArgsImpl(cl, ops, s->gfx, false, e->computeParamMap.get());
         }
         if (needComputeRs || needScratch) {
             ops.setComputeRootUnorderedAccessView(cl, static_cast<UINT>(e->emuUav), scratchVA);
@@ -6543,7 +7188,7 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             s->emuBoundOffValid = false;
         }
         if (needRsOrArgs) {
-            BindRootArgsImpl(cl, ops, s->gfx, true);
+            BindRootArgsImpl(cl, ops, s->gfx, true, e->gfxParamMap.get());
             s->emuBoundArgsVer = s->stateVer;
         }
         if (needGfxRs || needScratch) {
@@ -6620,11 +7265,13 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             }
             const bool needZeroOff = !s->emuBoundOffValid ||
                                      std::memcmp(s->emuBoundOff, zeroOff, sizeof(zeroOff)) != 0;
+            const uint64_t zeroOffVa = dp->zeroVA;
             if (e->hasAs) {
                 ops.setPipelineState(cl, e->asCsPso.Get());
-                ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgs), meshVAk);
+                ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsCompute), meshVAk);
                 if (needZeroOff) {
-                    ops.setComputeRoot32BitConstants(cl, static_cast<UINT>(e->emuOff), kEmuOffDwords, zeroOff, 0);
+                    (void)BindComputeOffImpl(cl, ops, static_cast<UINT>(e->emuOffCompute), zeroOff, zeroOffVa,
+                                             e->offIsCbv);
                 }
                 ops.executeIndirect(cl, csSig, 1, srcRes, offk, nullptr, 0);
                 {
@@ -6655,13 +7302,14 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                     dp->asDispatchArgState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
                 }
                 ops.setPipelineState(cl, v.cs.Get());
-                ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgs), meshVAk);
+                ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsCompute), meshVAk);
                 ops.executeIndirect(cl, dp->dispatchSig.Get(), 1, dp->asDispatchArgBuf.Get(), 0, nullptr, 0);
             } else {
                 ops.setPipelineState(cl, v.cs.Get());
-                ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgs), meshVAk);
+                ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsCompute), meshVAk);
                 if (needZeroOff) {
-                    ops.setComputeRoot32BitConstants(cl, static_cast<UINT>(e->emuOff), kEmuOffDwords, zeroOff, 0);
+                    (void)BindComputeOffImpl(cl, ops, static_cast<UINT>(e->emuOffCompute), zeroOff, zeroOffVa,
+                                             e->offIsCbv);
                 }
                 ops.executeIndirect(cl, csSig, 1, srcRes, offk, nullptr, 0);
             }
@@ -6675,9 +7323,10 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                 s->emuScratchStateAfter = scratchState;  // M1 (Hito 6)
             }
             ops.setPipelineState(cl, v.gfx.Get());
-            ops.setGraphicsRootShaderResourceView(cl, static_cast<UINT>(e->emuArgs), meshVAk);
+            ops.setGraphicsRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsGfx), meshVAk);
             if (needZeroOff) {
-                ops.setGraphicsRoot32BitConstants(cl, static_cast<UINT>(e->emuOff), kEmuOffDwords, zeroOff, 0);
+                (void)BindGraphicsOffImpl(cl, ops, static_cast<UINT>(e->emuOffGfx), zeroOff, zeroOffVa,
+                                          e->offIsCbv);
                 s->emuBoundOffValid = true;
                 std::memset(s->emuBoundOff, 0, sizeof(s->emuBoundOff));
             }

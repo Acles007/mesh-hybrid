@@ -1345,6 +1345,7 @@ int test_hito8b_tiers_main();
 int test_hito9_proxy_core_main();
 int test_hito9_dxil_main();
 int test_hito9_topo_cache_main();
+int test_hito10_v0102_main();
 int test_warmer_logic_main();
 int test_log_sync_main();
 
@@ -1376,6 +1377,8 @@ int main(int argc, char** argv) {
     rc = test_hito9_dxil_main();
     if (rc != 0) return rc;
     rc = test_hito9_topo_cache_main();
+    if (rc != 0) return rc;
+    rc = test_hito10_v0102_main();
     if (rc != 0) return rc;
     rc = test_warmer_logic_main();
     if (rc != 0) return rc;

@@ -881,4 +881,112 @@ bool PackedAttrEnabledFromEnv(const char* value) noexcept {
              EqualsIgnoreCaseAscii(buf, "false"));
 }
 
+bool ParseSyntheticStandin(const char* value) noexcept {
+    if (!value) return false;
+    while (*value && std::isspace(static_cast<unsigned char>(*value))) ++value;
+    if (*value == '\0') return false;
+    size_t len = std::strlen(value);
+    while (len > 0 && std::isspace(static_cast<unsigned char>(value[len - 1]))) --len;
+    if (len == 0 || len >= 16) return false;
+    char buf[16]{};
+    std::memcpy(buf, value, len);
+    buf[len] = '\0';
+    if (std::strcmp(buf, "1") == 0) return true;
+    return EqualsIgnoreCaseAscii(buf, "true") || EqualsIgnoreCaseAscii(buf, "yes") ||
+           EqualsIgnoreCaseAscii(buf, "on");
+}
+
+bool ShouldHookCommandListType(uint32_t) noexcept {
+    // Todo D3D12_COMMAND_LIST_TYPE (DIRECT/COMPUTE/BUNDLE/COPY/VIDEO_*/futuros)
+    // se ofrece a HookCommandList, que decide capacidades graficas por QI.
+    return true;
+}
+
+void* SanitizeInitialPsoForDriver(void* pso, bool isEmuPso) noexcept {
+    return (pso != nullptr && !isEmuPso) ? pso : nullptr;
+}
+
+bool ShouldForwardExecuteBundle(void* bundle, bool isEmuPso) noexcept {
+    return bundle != nullptr && !isEmuPso;
+}
+
+bool ShouldForwardSetPipelineState(bool isEmuPso) noexcept {
+    return !isEmuPso;
+}
+
+namespace {
+
+StandinPolicyResult MakePolicyResult(StandinPolicyChoice choice, StandInCandidate kind = StandInCandidate::kFastGfx,
+                                     uintptr_t addr = 0) noexcept {
+    StandinPolicyResult r;
+    r.choice = choice;
+    r.kind = kind;
+    r.addr = addr;
+    return r;
+}
+
+}  // namespace
+
+StandinPolicyResult ChooseStandinPolicy(const StandinCandidateEntry* candidates, size_t count,
+                                        StandinCollisionFn collides, void* ctx) noexcept {
+    constexpr StandInCandidate kPref[6] = {
+        StandInCandidate::kFastGfx,     StandInCandidate::kFastCs, StandInCandidate::kFallbackGfx,
+        StandInCandidate::kFallbackCs,  StandInCandidate::kAsCs,   StandInCandidate::kTier0Gfx,
+    };
+    for (StandInCandidate kind : kPref) {
+        const StandinCandidateEntry* hit = nullptr;
+        for (size_t i = 0; i < count && candidates; ++i) {
+            if (candidates[i].kind == kind) {
+                hit = &candidates[i];
+                break;
+            }
+        }
+        if (!hit) continue;
+        const uintptr_t addr = hit->addr;
+        if (addr == 0) continue;
+        const bool collision = collides ? collides(addr, ctx) : false;
+        if (!collision) return MakePolicyResult(StandinPolicyChoice::kReal, kind, addr);
+    }
+    return MakePolicyResult(StandinPolicyChoice::kDummy);
+}
+
+StandinPolicyResult ChooseStandinPolicyExt(const StandinCandidateEntry* candidates, size_t count,
+                                           StandinCollisionFn collides, void* ctx, bool riidSupported,
+                                           bool dummyAvailable) noexcept {
+    if (!riidSupported) return MakePolicyResult(StandinPolicyChoice::kFallbackStream);
+    StandinPolicyResult base = ChooseStandinPolicy(candidates, count, collides, ctx);
+    if (base.choice == StandinPolicyChoice::kReal) return base;
+    if (dummyAvailable) return MakePolicyResult(StandinPolicyChoice::kDummy);
+    return MakePolicyResult(StandinPolicyChoice::kFallbackStream);
+}
+
+uint32_t BuildPsoFailureFlags(uint32_t entryFlags, bool markCreateFailed) noexcept {
+    if (!markCreateFailed) return entryFlags;
+    return entryFlags | static_cast<uint32_t>(registry::MregFlags::PSO_CREATE_FAILED);
+}
+
+bool ShouldAttemptAutoFast(bool hasPs, bool fastAvailable, bool fastNanSanitized) noexcept {
+    return hasPs && fastAvailable && fastNanSanitized;
+}
+
+VariantValidationPlan PlanVariantValidation(bool hasPs, bool resolveFound, bool autoFastEligible,
+                                            bool fastAvailable, bool fastNanSanitized) noexcept {
+    VariantValidationPlan out;
+    // PS nulo/vacio (depth-only): FAST no se valida; FALLBACK queda como unica
+    // variante valida (fastValid=false, autoFast=false).
+    if (!hasPs) return out;
+    if (resolveFound) {
+        out.validateFast = true;
+        return out;
+    }
+    if (autoFastEligible && ShouldAttemptAutoFast(hasPs, fastAvailable, fastNanSanitized)) {
+        out.validateAutoFast = true;
+    }
+    return out;
+}
+
+StandinSelectionMode ChooseStandinSelectionMode(bool hasEmuVariant) noexcept {
+    return hasEmuVariant ? StandinSelectionMode::kEmuCandidatesFirst : StandinSelectionMode::kStreamFallbackFirst;
+}
+
 }  // namespace mh::emu

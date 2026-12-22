@@ -112,8 +112,12 @@ struct ClState {
         void* gfxPso = nullptr;
         UINT emuUav = 0;
         UINT emuSrv = 0;
-        UINT emuArgs = 0;
-        UINT emuOff = 0;
+        UINT emuArgsGfx = 0;
+        UINT emuArgsCompute = 0;
+        UINT emuOffGfx = 0;
+        UINT emuOffCompute = 0;
+        bool offIsCbv = false;
+        uint64_t offVa = 0;
         bool isLine = false;
         bool compacted = false;
         bool indexOnly = false;
@@ -127,6 +131,8 @@ struct ClState {
         UINT oy = 0;
         UINT oz = 0;
         uint64_t dimsVa = 0;
+        std::shared_ptr<const std::vector<int32_t>> gfxParamMap;
+        std::shared_ptr<const std::vector<int32_t>> computeParamMap;
         emu::ScratchSlotAlloc slotAlloc{};
         uint64_t scratchSlotVa = 0;
         bool hasGfxArgsOverride = false;

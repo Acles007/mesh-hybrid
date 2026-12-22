@@ -408,6 +408,8 @@ struct TopoGpuEntry {
     uint64_t argsOffset = 0;
     TopoComPtr<ID3D12Resource> dimsRes;
     uint64_t dimsVa = 0;
+    // Base GPU VA del slot de 256 B con [ox,oy,oz,nx,ny,nz] en +0 (CBV compact).
+    uint64_t offVa = 0;
     // Conteo exacto de indices vivos: Some(n) para noDegenerates o tras la
     // promocion asincrona del readback de COMPACT_IB_HLSL.
     std::optional<uint32_t> resolvedIndexCount;

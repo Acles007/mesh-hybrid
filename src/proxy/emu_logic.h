@@ -474,4 +474,90 @@ enum class Tier0Mode : uint32_t {
 Tier0Mode Tier0ModeFromEnv(const char* value) noexcept;
 bool PackedAttrEnabledFromEnv(const char* value) noexcept;
 
+// ---------------------------------------------------------------------------
+// Hito 10 (v0.10.2, paridad Rust `v0.10.2`): compatibilidad real-world.
+// ---------------------------------------------------------------------------
+// Parser estricto de `MESH_HYBRID_SYNTHETIC_STANDIN` (opt-in; default OFF).
+// Acepta solo "1"/"true"/"yes"/"on" (case-insensitive, con trim).
+bool ParseSyntheticStandin(const char* value) noexcept;
+
+// Politica de tipos de command list en CreateCommandList/CreateCommandList1:
+// todos los tipos se ofrecen a HookCommandList (que decide capacidades
+// graficas por QueryInterface).
+bool ShouldHookCommandListType(uint32_t type) noexcept;
+
+// Proteccion contra pasar PSOs emulados/stand-in al driver D3D12 real.
+void* SanitizeInitialPsoForDriver(void* pso, bool isEmuPso) noexcept;
+bool ShouldForwardExecuteBundle(void* bundle, bool isEmuPso) noexcept;
+bool ShouldForwardSetPipelineState(bool isEmuPso) noexcept;
+
+// Orden de preferencia para el PSO visible del juego:
+// fast.gfx -> fast.cs -> fallback.gfx -> fallback.cs -> as_cs -> tier0.gfx.
+enum class StandInCandidate : uint32_t {
+    kFastGfx = 0,
+    kFastCs,
+    kFallbackGfx,
+    kFallbackCs,
+    kAsCs,
+    kTier0Gfx,
+};
+
+enum class StandinPolicyChoice : uint32_t {
+    kReal = 0,
+    kDummy,
+    kFallbackStream,
+};
+
+struct StandinCandidateEntry {
+    StandInCandidate kind = StandInCandidate::kFastGfx;
+    uintptr_t addr = 0;
+};
+
+struct StandinPolicyResult {
+    StandinPolicyChoice choice = StandinPolicyChoice::kDummy;
+    StandInCandidate kind = StandInCandidate::kFastGfx;
+    uintptr_t addr = 0;
+};
+
+using StandinCollisionFn = bool (*)(uintptr_t addr, void* ctx);
+
+StandinPolicyResult ChooseStandinPolicy(const StandinCandidateEntry* candidates, size_t count,
+                                        StandinCollisionFn collides, void* ctx) noexcept;
+StandinPolicyResult ChooseStandinPolicyExt(const StandinCandidateEntry* candidates, size_t count,
+                                           StandinCollisionFn collides, void* ctx, bool riidSupported,
+                                           bool dummyAvailable) noexcept;
+
+// Hito 10 (v0.10.2): politica de fallos y validacion de variantes (paridad
+// Rust v0.10.2: las validaciones internas y fallos de creacion de variantes
+// degradan a FALLBACK/stream fallback sin escribir `pso_failed`).
+// Compone flags de contexto de fallo anadiendo MregFlags::PSO_CREATE_FAILED
+// (1<<14 = 0x4000) solo cuando el PSO realmente no pudo crearse.
+uint32_t BuildPsoFailureFlags(uint32_t entryFlags, bool markCreateFailed) noexcept;
+
+// Auto-FAST solo tiene sentido con PS real (no depth-only), variante FAST
+// disponible y saneamiento NaN activo. Si falta cualquiera, no se intenta la
+// validacion auto-FAST y se degrada a FALLBACK.
+bool ShouldAttemptAutoFast(bool hasPs, bool fastAvailable, bool fastNanSanitized) noexcept;
+
+// Plan puro de validacion FAST/FALLBACK para HandleCreateMeshPipelineState.
+// - PS nulo/vacio (depth-only): no valida FAST (fastValid=false, FALLBACK).
+// - res.found: valida FAST de registro (resuelve rechazos -> FALLBACK).
+// - res.found=false y autoFastEligible: valida auto-FAST solo si FAST esta
+//   disponible y NAN_SANITIZED; si no, degrada a FALLBACK sin validacion.
+struct VariantValidationPlan {
+    bool validateFast = false;
+    bool validateAutoFast = false;
+};
+VariantValidationPlan PlanVariantValidation(bool hasPs, bool resolveFound, bool autoFastEligible,
+                                            bool fastAvailable, bool fastNanSanitized) noexcept;
+
+// Hito 10 (v0.10.2): con variantes emuladas se intenta primero el handle real
+// de variante/dummy; si no quedo ninguna (fallo de creacion gfx fast/fallback,
+// PS rechazado, etc.) se prefiere el fallback real null_vs del stream.
+enum class StandinSelectionMode : uint32_t {
+    kEmuCandidatesFirst = 0,
+    kStreamFallbackFirst,
+};
+StandinSelectionMode ChooseStandinSelectionMode(bool hasEmuVariant) noexcept;
+
 }  // namespace mh::emu

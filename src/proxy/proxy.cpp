@@ -581,6 +581,8 @@ enum DevSlot {
     kDevCreatePlacedResource1 = 70,     // ID3D12Device8
     kDevCreateCommandQueue1 = 75,       // ID3D12Device9 (M1)
 };
+static_assert(kDevCreateCommandList1 == 51,
+              "ID3D12Device4::CreateCommandList1 debe ser el slot 51 (verificado contra d3d12.h 10.0.26100.0)");
 enum ClSlot {
     kClClose = 9,
     kClReset = 10,
@@ -700,22 +702,10 @@ void HookResourceRelease(void* obj) {
 // ---------------------------------------------------------------------------
 // Hooks de device
 // ---------------------------------------------------------------------------
-// Obs. 5: logging minimo de fallo en los hooks legacy (solo si FAILED(hr), sin
-// alterar el comportamiento ni tocar el PSO). No son PSOs mesh pero comparten
-// el volcado en logs/failed/ via unknown_<hr>_<fnv(source)>.json.
-void LogLegacyPsoFailure(HRESULT hr, const char* source) {
-    if (SUCCEEDED(hr)) return;
-    try {
-        char hrb[16];
-        snprintf(hrb, sizeof hrb, "0x%08x", (unsigned)hr);
-        mh::DiagLog("warn", std::string(source) + " fallo hr=" + hrb);
-        mh::PsoFailureContext ctx;
-        ctx.reason = source ? source : "legacy_pso";
-        mh::QueuePsoFailure(std::string(), std::string(), std::string(), (int32_t)hr,
-                            source ? source : "legacy_pso", &ctx);
-    } catch (...) {
-    }
-}
+// Hito 10 (v0.10.2, paridad Rust): los hooks legacy CreateGraphicsPipelineState/
+// CreateComputePipelineState y PipelineLibrary::LoadGraphics/ComputePipeline son
+// passthrough puro (sin logging ni JSON en logs/failed). El proxy solo emula
+// streams con MS; el resto se reenvia intacto al driver.
 
 HRESULT STDMETHODCALLTYPE Hk_DevCreateComputePipelineState(ID3D12Device* self,
                                                            const D3D12_COMPUTE_PIPELINE_STATE_DESC* pDesc,
@@ -885,9 +875,7 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateGraphicsPipelineState(ID3D12Device* self,
                                                             REFIID riid, void** ppPipelineState) {
     auto o = ORIG(t_devCreateGraphicsPipelineState, self, decltype(&Hk_DevCreateGraphicsPipelineState));
     if (!o) return E_FAIL;
-    const HRESULT hr = o(self, pDesc, riid, ppPipelineState);
-    LogLegacyPsoFailure(hr, "CreateGraphicsPipelineState");
-    return hr;
+    return o(self, pDesc, riid, ppPipelineState);
 }
 
 HRESULT STDMETHODCALLTYPE Hk_DevCreateComputePipelineState(ID3D12Device* self,
@@ -895,9 +883,7 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateComputePipelineState(ID3D12Device* self,
                                                            REFIID riid, void** ppPipelineState) {
     auto o = ORIG(t_devCreateComputePipelineState, self, decltype(&Hk_DevCreateComputePipelineState));
     if (!o) return E_FAIL;
-    const HRESULT hr = o(self, pDesc, riid, ppPipelineState);
-    LogLegacyPsoFailure(hr, "CreateComputePipelineState");
-    return hr;
+    return o(self, pDesc, riid, ppPipelineState);
 }
 
 HRESULT STDMETHODCALLTYPE Hk_DevCreatePipelineState(ID3D12Device2* self, const D3D12_PIPELINE_STATE_STREAM_DESC* pDesc,
@@ -952,9 +938,7 @@ HRESULT STDMETHODCALLTYPE Hk_PlLoadGraphicsPipeline(ID3D12PipelineLibrary* self,
                                                     REFIID riid, void** ppPipelineState) {
     auto o = ORIG(t_plLoadGraphicsPipeline, self, decltype(&Hk_PlLoadGraphicsPipeline));
     if (!o) return E_FAIL;
-    const HRESULT hr = o(self, pName, pDesc, riid, ppPipelineState);
-    if (FAILED(hr) && hr != E_INVALIDARG) LogLegacyPsoFailure(hr, "PipelineLibrary::LoadGraphicsPipeline");
-    return hr;
+    return o(self, pName, pDesc, riid, ppPipelineState);
 }
 
 HRESULT STDMETHODCALLTYPE Hk_PlLoadComputePipeline(ID3D12PipelineLibrary* self, LPCWSTR pName,
@@ -962,9 +946,7 @@ HRESULT STDMETHODCALLTYPE Hk_PlLoadComputePipeline(ID3D12PipelineLibrary* self, 
                                                    REFIID riid, void** ppPipelineState) {
     auto o = ORIG(t_plLoadComputePipeline, self, decltype(&Hk_PlLoadComputePipeline));
     if (!o) return E_FAIL;
-    const HRESULT hr = o(self, pName, pDesc, riid, ppPipelineState);
-    if (FAILED(hr) && hr != E_INVALIDARG) LogLegacyPsoFailure(hr, "PipelineLibrary::LoadComputePipeline");
-    return hr;
+    return o(self, pName, pDesc, riid, ppPipelineState);
 }
 
 HRESULT STDMETHODCALLTYPE Hk_PlLoadPipeline(ID3D12PipelineLibrary1* self, LPCWSTR pName,
@@ -1037,50 +1019,97 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateRootSignature(ID3D12Device* self, UINT nod
                                                     REFIID riid, void** ppvRootSignature) {
     auto o = ORIG(t_devCreateRootSignature, self, decltype(&Hk_DevCreateRootSignature));
     if (!o) return E_FAIL;
+    // REGLA DE ORO (v0.10.2): siempre crear primero la root signature original
+    // del juego con los argumentos exactos del llamante.
+    const HRESULT origHr =
+        o(self, nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature);
+
+    const bool haveBlob = pBlobWithRootSignature && blobLengthInBytes > 0;
+    HRESULT hr = origHr;
+    void* rsHost = nullptr;
+
+    if (SUCCEEDED(hr)) {
+        if (ppvRootSignature) rsHost = *ppvRootSignature;
+        if (!rsHost) return hr;
+    } else {
+        // El driver rechazo el blob original (p.ej. GPU sin MESH). Reintenter
+        // UNA vez con el blob saneado para el host, conservando los bytes
+        // originales para el registro/identidad de emulacion.
+        if (!(origHr < 0 && haveBlob)) return origHr;
+        std::vector<uint8_t> hostBlob;
+        bool builtHost = false;
+        try {
+            builtHost = mh::emu::BuildHostRootSignatureBlob(pBlobWithRootSignature, blobLengthInBytes, hostBlob);
+        } catch (...) {
+            builtHost = false;
+        }
+        if (!builtHost || hostBlob.empty()) return origHr;
+        const HRESULT retryHr =
+            o(self, nodeMask, hostBlob.data(), hostBlob.size(), riid, ppvRootSignature);
+        if (FAILED(retryHr) || !ppvRootSignature) return origHr;
+        rsHost = *ppvRootSignature;
+        if (!rsHost) return origHr;
+        hr = retryHr;
+    }
+
     mh::emu::RootSigRewrite rw;
     bool rewrite = false;
-    try {
-        if (pBlobWithRootSignature && blobLengthInBytes)
-            rewrite = mh::emu::BuildRootSignatureVariants(pBlobWithRootSignature, blobLengthInBytes, rw);
-    } catch (...) {
-        rewrite = false;
-    }
-    HRESULT hr = E_FAIL;
-    if (rewrite && !rw.gfxBlob.empty()) {
-        hr = o(self, nodeMask, rw.gfxBlob.data(), rw.gfxBlob.size(), riid, ppvRootSignature);
-        if (FAILED(hr)) {
-            // fail-safe: reintentar con el blob original sin reescribir.
-            char msg[128];
-            snprintf(msg, sizeof msg, "CreateRootSignature: blob reescrito fallo 0x%08x; reintento original",
-                     (unsigned)hr);
-            mh::DiagLog("warn", msg);
-            if (ppvRootSignature) *ppvRootSignature = nullptr;
-            rw = mh::emu::RootSigRewrite{};
+    if (haveBlob) {
+        try {
+            rewrite = mh::emu::BuildRootSignatureVariants(pBlobWithRootSignature, blobLengthInBytes, rw,
+                                                           /*requireMeshVisibility=*/false);
+        } catch (...) {
             rewrite = false;
-            hr = o(self, nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature);
+            rw = mh::emu::RootSigRewrite{};
         }
-    } else {
-        hr = o(self, nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature);
     }
-    ID3D12RootSignature* computeRs = nullptr;
-    if (SUCCEEDED(hr) && ppvRootSignature && *ppvRootSignature) {
-        void* rs = *ppvRootSignature;
-        if (rewrite && !rw.computeBlob.empty()) {
-            HRESULT chr = o(self, nodeMask, rw.computeBlob.data(), rw.computeBlob.size(), IID_PPV_ARGS(&computeRs));
-            if (FAILED(chr) || !computeRs) {
-                char msg[96];
-                snprintf(msg, sizeof msg, "CreateRootSignature: compute variant fallo 0x%08x", (unsigned)chr);
-                mh::DiagLog("warn", msg);
-                if (computeRs) {
-                    computeRs->Release();
-                    computeRs = nullptr;
+
+    const bool planGfx = rewrite && rw.rewriteGfx && !rw.gfxBlob.empty();
+    const bool planCompute = planGfx && !rw.computeBlob.empty();
+    const mh::emu::RootSigRewrite defaultRw;
+    const mh::emu::RootSigRewrite& rwUsed = planGfx ? rw : defaultRw;
+
+    ID3D12RootSignature* gfxAux = nullptr;
+    ID3D12RootSignature* computeAux = nullptr;
+    bool transferred = false;
+    try {
+        if (planGfx) {
+            // Auxiliares con IID_ID3D12RootSignature, nunca con el riid del
+            // llamante ni tocando *ppvRootSignature.
+            const HRESULT ghr =
+                o(self, nodeMask, rwUsed.gfxBlob.data(), rwUsed.gfxBlob.size(), IID_PPV_ARGS(&gfxAux));
+            if (FAILED(ghr) || !gfxAux) {
+                if (gfxAux) {
+                    gfxAux->Release();
+                    gfxAux = nullptr;
+                }
+            }
+            if (planCompute) {
+                const HRESULT chr = o(self, nodeMask, rwUsed.computeBlob.data(), rwUsed.computeBlob.size(),
+                                      IID_PPV_ARGS(&computeAux));
+                if (FAILED(chr) || !computeAux) {
+                    if (computeAux) {
+                        computeAux->Release();
+                        computeAux = nullptr;
+                    }
                 }
             }
         }
-        try {
-            mh::emu::RegisterRootSignature(rs, nodeMask, pBlobWithRootSignature, blobLengthInBytes, rw, computeRs);
-        } catch (...) {
-        }
+        // RegisterRootSignatureExt adopta una ref de cada aux (o null) y registra
+        // rsHost con variantes deshabilitadas si falta alguno.
+        transferred = true;
+        mh::emu::RegisterRootSignatureExt(rsHost, nodeMask, pBlobWithRootSignature, blobLengthInBytes, rwUsed,
+                                          gfxAux, computeAux);
+        gfxAux = nullptr;
+        computeAux = nullptr;
+    } catch (...) {
+    }
+    if (!transferred) {
+        if (gfxAux) gfxAux->Release();
+        if (computeAux) computeAux->Release();
+    }
+
+    if (SUCCEEDED(hr) && rsHost) {
         try {
             // Identidad canonica: si el juego paso un CSO con root signature
             // embebida, el hash de captura debe coincidir con el que usa emu y
@@ -1088,15 +1117,16 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateRootSignature(ID3D12Device* self, UINT nod
             std::vector<uint8_t> canonical;
             if (mh::emu::CanonicalizeRootSignature(pBlobWithRootSignature, blobLengthInBytes, canonical) &&
                 !canonical.empty()) {
-                mh::track::OnRootSignatureCreated(rs, canonical.data(), canonical.size());
+                mh::track::OnRootSignatureCreated(rsHost, canonical.data(), canonical.size());
             } else {
-                mh::track::OnRootSignatureCreated(rs, pBlobWithRootSignature, blobLengthInBytes);
+                mh::track::OnRootSignatureCreated(rsHost, pBlobWithRootSignature, blobLengthInBytes);
             }
         } catch (...) {
-            mh::track::OnRootSignatureCreated(rs, pBlobWithRootSignature, blobLengthInBytes);
+            try {
+                mh::track::OnRootSignatureCreated(rsHost, pBlobWithRootSignature, blobLengthInBytes);
+            } catch (...) {
+            }
         }
-    } else if (computeRs) {
-        computeRs->Release();
     }
     return hr;
 }
@@ -1156,22 +1186,19 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandSignature(ID3D12Device* self,
     return hr;
 }
 
-bool IsGraphicsListType(D3D12_COMMAND_LIST_TYPE t) {
-    return t == D3D12_COMMAND_LIST_TYPE_DIRECT || t == D3D12_COMMAND_LIST_TYPE_BUNDLE ||
-           t == D3D12_COMMAND_LIST_TYPE_COMPUTE;
-}
-
 HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandList(ID3D12Device* self, UINT nodeMask, D3D12_COMMAND_LIST_TYPE type,
                                                   ID3D12CommandAllocator* pCommandAllocator,
                                                   ID3D12PipelineState* pInitialState, REFIID riid,
                                                   void** ppCommandList) {
     auto o = ORIG(t_devCreateCommandList, self, decltype(&Hk_DevCreateCommandList));
     if (!o) return E_FAIL;
-    // Hito 8A: nunca pasar un EmuStandInPso* al driver D3D12 real.
-    ID3D12PipelineState* realInit =
-        (pInitialState && mh::emu::IsEmuPso(pInitialState)) ? nullptr : pInitialState;
+    // Hito 8A/v0.10.2: nunca pasar un PSO emulado/stand-in al driver D3D12 real.
+    const bool initIsEmu = pInitialState && mh::emu::IsEmuPso(pInitialState);
+    auto* realInit = static_cast<ID3D12PipelineState*>(
+        mh::emu::SanitizeInitialPsoForDriver(pInitialState, initIsEmu));
     const HRESULT hr = o(self, nodeMask, type, pCommandAllocator, realInit, riid, ppCommandList);
-    if (SUCCEEDED(hr) && ppCommandList && *ppCommandList && IsGraphicsListType(type)) {
+    if (SUCCEEDED(hr) && ppCommandList && *ppCommandList &&
+        mh::emu::ShouldHookCommandListType(static_cast<uint32_t>(type))) {
         HookCommandList(*ppCommandList);
         mh::track::OnCmdReset(*ppCommandList, pInitialState);
     }
@@ -1184,7 +1211,8 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandList1(ID3D12Device4* self, UINT nod
     auto o = ORIG(t_devCreateCommandList1, self, decltype(&Hk_DevCreateCommandList1));
     if (!o) return E_FAIL;
     const HRESULT hr = o(self, nodeMask, type, flags, riid, ppCommandList);
-    if (SUCCEEDED(hr) && ppCommandList && *ppCommandList && IsGraphicsListType(type)) {
+    if (SUCCEEDED(hr) && ppCommandList && *ppCommandList &&
+        mh::emu::ShouldHookCommandListType(static_cast<uint32_t>(type))) {
         HookCommandList(*ppCommandList);
         mh::track::OnCmdReset(*ppCommandList, nullptr);
     }
@@ -1450,9 +1478,10 @@ HRESULT STDMETHODCALLTYPE Hk_ClReset(ID3D12GraphicsCommandList* self, ID3D12Comm
                                      ID3D12PipelineState* pInitialState) {
     auto o = ORIG(t_clReset, self, decltype(&Hk_ClReset));
     if (!o) return E_FAIL;
-    // Hito 8A: nunca pasar un EmuStandInPso* al driver D3D12 real.
-    ID3D12PipelineState* realInit =
-        (pInitialState && mh::emu::IsEmuPso(pInitialState)) ? nullptr : pInitialState;
+    // Hito 8A/v0.10.2: nunca pasar un PSO emulado/stand-in al driver D3D12 real.
+    const bool initIsEmu = pInitialState && mh::emu::IsEmuPso(pInitialState);
+    auto* realInit = static_cast<ID3D12PipelineState*>(
+        mh::emu::SanitizeInitialPsoForDriver(pInitialState, initIsEmu));
     const HRESULT hr = o(self, pAllocator, realInit);
     if (SUCCEEDED(hr)) {
         try {
@@ -1468,8 +1497,10 @@ void STDMETHODCALLTYPE Hk_ClClearState(ID3D12GraphicsCommandList* self, ID3D12Pi
     MaybeFlushPending(self);
     auto o = ORIG(t_clClearState, self, decltype(&Hk_ClClearState));
     if (!o) return;
-    ID3D12PipelineState* realInit =
-        (pInitialState && mh::emu::IsEmuPso(pInitialState)) ? nullptr : pInitialState;
+    // Hito 8A/v0.10.2: nunca pasar un PSO emulado/stand-in al driver D3D12 real.
+    const bool initIsEmu = pInitialState && mh::emu::IsEmuPso(pInitialState);
+    auto* realInit = static_cast<ID3D12PipelineState*>(
+        mh::emu::SanitizeInitialPsoForDriver(pInitialState, initIsEmu));
     o(self, realInit);
     mh::track::OnCmdClearState(self, pInitialState);
 }
@@ -1478,7 +1509,9 @@ void STDMETHODCALLTYPE Hk_ClSetPipelineState(ID3D12GraphicsCommandList* self, ID
     const bool isEmu = (pPipelineState != nullptr) && mh::emu::IsEmuPso(pPipelineState);
     if (!isEmu) MaybeFlushPending(self);
     mh::track::OnCmdSetPso(self, pPipelineState);
-    if (isEmu) return;  // EmuStandInPso nunca se enlaza directamente en GPU.
+    if (!mh::emu::ShouldForwardSetPipelineState(isEmu)) {
+        return;  // PSOs emulados/stand-in nunca se enlazan directamente en GPU.
+    }
     auto o = ORIG(t_clSetPipelineState, self, decltype(&Hk_ClSetPipelineState));
     if (!o) return;
     o(self, pPipelineState);
@@ -1556,6 +1589,12 @@ void STDMETHODCALLTYPE Hk_ClOMSetStencilRef(ID3D12GraphicsCommandList* self, UIN
 
 void STDMETHODCALLTYPE Hk_ClExecuteBundle(ID3D12GraphicsCommandList* self, ID3D12GraphicsCommandList* pCommandList) {
     MaybeFlushPending(self);
+    const bool bundleIsEmu = pCommandList != nullptr &&
+                             mh::emu::IsEmuPso(static_cast<void*>(pCommandList));
+    if (!mh::emu::ShouldForwardExecuteBundle(static_cast<void*>(pCommandList), bundleIsEmu)) {
+        // Nunca reenviar nullptr ni un PSO emulado/stand-in a ExecuteBundle real.
+        return;
+    }
     auto o = ORIG(t_clExecuteBundle, self, decltype(&Hk_ClExecuteBundle));
     if (!o) return;
     o(self, pCommandList);
@@ -2077,6 +2116,7 @@ void HookCommandList(void* obj) {
         HookSlot(t_clRelease, obj, kUnknownRelease, (void*)&Hk_ClRelease);
         ID3D12GraphicsCommandList6* l6 = nullptr;
         if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l6))) && l6) {
+            HookSlot(t_clRelease, l6, kUnknownRelease, (void*)&Hk_ClRelease);
             HookBaseClSlots(l6);
             HookSlot(t_clBeginRenderPass, l6, kClBeginRenderPass, (void*)&Hk_ClBeginRenderPass);
             HookSlot(t_clEndRenderPass, l6, kClEndRenderPass, (void*)&Hk_ClEndRenderPass);
@@ -2086,6 +2126,7 @@ void HookCommandList(void* obj) {
         }
         ID3D12GraphicsCommandList4* l4 = nullptr;
         if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l4))) && l4) {
+            HookSlot(t_clRelease, l4, kUnknownRelease, (void*)&Hk_ClRelease);
             HookBaseClSlots(l4);
             HookSlot(t_clBeginRenderPass, l4, kClBeginRenderPass, (void*)&Hk_ClBeginRenderPass);
             HookSlot(t_clEndRenderPass, l4, kClEndRenderPass, (void*)&Hk_ClEndRenderPass);
@@ -2094,6 +2135,7 @@ void HookCommandList(void* obj) {
         }
         ID3D12GraphicsCommandList* l = nullptr;
         if (SUCCEEDED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l))) && l) {
+            HookSlot(t_clRelease, l, kUnknownRelease, (void*)&Hk_ClRelease);
             HookBaseClSlots(l);
             l->Release();
         }

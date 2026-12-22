@@ -364,6 +364,15 @@ if(MESH_HYBRID_BUILD_TESTS)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/emu_logic.cpp")
             list(APPEND PROXY_TEST_SUPPORT "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/emu_logic.cpp")
         endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/emu.cpp")
+            list(APPEND PROXY_TEST_SUPPORT "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/emu.cpp")
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/track.cpp")
+            list(APPEND PROXY_TEST_SUPPORT "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/track.cpp")
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/stream.cpp")
+            list(APPEND PROXY_TEST_SUPPORT "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/stream.cpp")
+        endif()
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/ms_meta.cpp")
             list(APPEND PROXY_TEST_SUPPORT "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy/ms_meta.cpp")
         endif()
@@ -380,10 +389,12 @@ if(MESH_HYBRID_BUILD_TESTS)
         target_link_libraries(mesh_registry_tests PRIVATE
             mesh_hybrid_options
             mesh_registry_headers
+            dxguid
+            dxgi
         )
         if(TARGET mesh_dxil)
             target_link_libraries(mesh_registry_tests PRIVATE mesh_dxil)
-            target_compile_definitions(mesh_registry_tests PRIVATE MESH_HYBRID_TEST_WITH_DXIL=1)
+            target_compile_definitions(mesh_registry_tests PRIVATE MESH_HYBRID_TEST_WITH_DXIL=1 MESH_HYBRID_WITH_DXIL=1)
         endif()
         target_include_directories(mesh_registry_tests PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy"

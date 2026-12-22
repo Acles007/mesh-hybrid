@@ -31,8 +31,13 @@ struct RootSigRewrite {
     uint32_t nodeMask = 0;
     int emuUav = -1;
     int emuSrv = -1;
-    int emuArgs = -1;
-    int emuOff = -1;
+    int emuArgsGfx = -1;
+    int emuArgsCompute = -1;
+    int emuOffGfx = -1;
+    int emuOffCompute = -1;
+    bool offIsCbv = false;
+    std::vector<int32_t> gfxParamMap;
+    std::vector<int32_t> computeParamMap;
     std::vector<RsParamLayout> params;  // layout original (M8)
 };
 
@@ -114,18 +119,39 @@ void OnDeviceCreated(ID3D12Device* dev) noexcept;
 // Root signatures.
 void SetRootSigApi(PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serialize,
                    PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER createDeserializer) noexcept;
-bool BuildRootSignatureVariants(const void* blob, SIZE_T len, RootSigRewrite& out) noexcept;
+bool BuildRootSignatureVariants(const void* blob, SIZE_T len, RootSigRewrite& out,
+                                bool requireMeshVisibility = true) noexcept;
+bool BuildHostRootSignatureBlob(const void* blob, SIZE_T len, std::vector<uint8_t>& out) noexcept;
 // Hito 4.1: si el blob es un contenedor de shader/root signature deserializable,
 // devuelve el blob de root signature serializado canonico (identidad estable
 // entre el runtime y mesh_warmer). false si no se puede canonicalizar.
 bool CanonicalizeRootSignature(const void* blob, SIZE_T len, std::vector<uint8_t>& out) noexcept;
 void RegisterRootSignature(void* rs, UINT nodeMask, const void* originalBlob, SIZE_T originalLen,
                            const RootSigRewrite& rw, ID3D12RootSignature* computeRs) noexcept;
+void RegisterRootSignatureExt(void* rsOriginal, UINT nodeMask, const void* originalBlob, SIZE_T originalLen,
+                              const RootSigRewrite& rw, ID3D12RootSignature* gfxAuxRs,
+                              ID3D12RootSignature* computeAuxRs) noexcept;
 
 // CreatePipelineState con subobjeto MS.
 HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                      const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** out,
                                      const EmuDeviceOps& ops) noexcept;
+
+// Hito 10 (v0.10.2): separa los subobjetos de un stream con MS en:
+//  - baseStream: stream para el fallback real del juego (sin MS/AS/PS/VS/
+//    CACHED_PSO/TOPOLOGY; conserva ROOT_SIGNATURE y el resto de estado).
+//  - emuBaseStream: estado para el PSO gfx emulado (sin ROOT_SIGNATURE ni
+//    shaders/topologia; conserva bit a bit estado POD, incl. FLAGS modernos).
+//  - podBaseStream: solo subobjetos POD seguros (IsSafePodGfxSubobject) para
+//    gfx_state.bin/pso_cache; podGfxStreamSafe=false si falta alguno o el
+//    tamano no es multiplo de 8.
+struct MeshStreamParts {
+    std::vector<char> baseStream;
+    std::vector<char> emuBaseStream;
+    std::vector<char> podBaseStream;
+    bool podGfxStreamSafe = true;
+};
+bool SplitMeshPipelineStream(const StreamView& sv, MeshStreamParts& out) noexcept;
 
 // Hito 6.1: consulta O(1) para detectar si un PSO es un stand-in emulado
 // (evita contaminar ID3D12PipelineLibrary::StorePipeline).

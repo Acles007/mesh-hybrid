@@ -1,5 +1,6 @@
-// src/dxil/dxc_com.cpp — carga de dxcompiler.dll/dxil.dll por COM desde el
-// directorio del modulo (con fallback LoadLibraryW("dxcompiler.dll")).
+// src/dxil/dxc_com.cpp — carga de dxcompiler.dll/dxil.dll por COM.
+// Autodeteccion: MESH_HYBRID_DXC_DIR, dir del modulo, dir del exe host,
+// LoadLibraryW("dxcompiler.dll") y fallbacks (third_party\dxc + Windows Kits).
 #include "dxc_com.h"
 
 #include <windows.h>
@@ -7,8 +8,11 @@
 #include <objidl.h>
 #include <oaidl.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <mutex>
+#include <system_error>
 
 #ifdef MESH_HYBRID_WITH_DXC
 #include <dxcapi.h>
@@ -47,21 +51,128 @@ struct Com {
     }
 };
 
-std::wstring ModuleDir() {
-    HMODULE self = nullptr;
-    wchar_t buf[32768];
-    DWORD n = 0;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(reinterpret_cast<const void*>(&ModuleDir)), &self) &&
-        self) {
-        n = GetModuleFileNameW(self, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+std::wstring GetEnvW(const wchar_t* name) {
+    const DWORD need = GetEnvironmentVariableW(name, nullptr, 0);
+    if (need <= 1) return L"";
+    std::wstring v(static_cast<size_t>(need), L'\0');
+    const DWORD got = GetEnvironmentVariableW(name, v.data(), need);
+    if (got == 0 || got >= need) return L"";
+    v.resize(static_cast<size_t>(got));
+    return v;
+}
+
+std::wstring LowerPathKey(std::wstring s) {
+    if (s.empty()) return s;
+    const int n = static_cast<int>(s.size());
+    const int need = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, s.c_str(), n, nullptr, 0,
+                                   nullptr, nullptr, 0);
+    if (need <= 0) return s;
+    std::wstring out(static_cast<size_t>(need), L'\0');
+    const int got = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, s.c_str(), n, out.data(), need,
+                                  nullptr, nullptr, 0);
+    if (got <= 0) return s;
+    out.resize(static_cast<size_t>(got));
+    while (!out.empty() && out.back() == L'\0') out.pop_back();
+    return out;
+}
+
+std::wstring NormalizeDir(const std::wstring& dir) {
+    if (dir.empty()) return L"";
+    const DWORD need = GetFullPathNameW(dir.c_str(), 0, nullptr, nullptr);
+    std::wstring full;
+    if (need != 0) {
+        std::vector<wchar_t> buf(static_cast<size_t>(need), L'\0');
+        const DWORD got = GetFullPathNameW(dir.c_str(), need, buf.data(), nullptr);
+        if (got != 0 && got < need) full.assign(buf.data(), static_cast<size_t>(got));
     }
-    if (n == 0) n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
-    if (n == 0) return L"";
-    std::wstring s(buf, n);
-    size_t slash = s.find_last_of(L"\\/");
+    if (full.empty()) full = dir;
+    for (wchar_t& ch : full) {
+        if (ch == L'/') ch = L'\\';
+    }
+    while (full.size() > 1 && full.back() == L'\\') {
+        if (full.size() == 3 && full[1] == L':') break;  // "C:\"
+        full.pop_back();
+    }
+    return full;
+}
+
+std::wstring DirKey(const std::wstring& dir) {
+    return LowerPathKey(NormalizeDir(dir));
+}
+
+std::wstring JoinPathW(const std::wstring& dir, const wchar_t* leaf) {
+    if (dir.empty()) return leaf ? std::wstring(leaf) : std::wstring();
+    std::wstring out = dir;
+    if (out.back() != L'\\' && out.back() != L'/') out.push_back(L'\\');
+    if (leaf) out += leaf;
+    return out;
+}
+
+bool FileExistsW(const std::wstring& path) {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+HMODULE LoadDllW(const std::wstring& path) {
+    HMODULE m = LoadLibraryExW(path.c_str(), nullptr,
+                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!m) m = LoadLibraryW(path.c_str());
+    return m;
+}
+
+std::wstring ModuleDirOf(HMODULE module) {
+    wchar_t buf[32768];
+    const DWORD cap = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+    const DWORD n = GetModuleFileNameW(module, buf, cap);
+    if (n == 0 || n >= cap) return L"";
+    std::wstring s(buf, static_cast<size_t>(n));
+    const size_t slash = s.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return L"";
+    if (slash == 0) return L"\\";
+    if (slash == 2 && s[1] == L':') return s.substr(0, slash + 1);  // "C:\"
     return s.substr(0, slash);
+}
+
+std::wstring CurrentModuleDirW() {
+    HMODULE self = nullptr;
+    const BOOL ok = GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(reinterpret_cast<const void*>(&CurrentModuleDirW)), &self);
+    if (!ok || !self) return L"";
+    return ModuleDirOf(self);
+}
+
+std::vector<std::wstring> WindowsKitsDirs() {
+    std::vector<std::wstring> found;
+    auto collectBin = [&](const std::wstring& binRoot) {
+        if (binRoot.empty()) return;
+        std::error_code ec;
+        std::filesystem::directory_iterator it(std::filesystem::path(binRoot), ec);
+        if (ec) return;
+        const std::filesystem::directory_iterator end;
+        while (it != end) {
+            std::error_code dirEc;
+            if (it->is_directory(dirEc) && !dirEc) {
+                const std::wstring cand = (it->path() / L"x64").wstring();
+                if (FileExistsW(JoinPathW(cand, L"dxcompiler.dll"))) found.push_back(cand);
+            }
+            it.increment(ec);
+            if (ec) break;
+        }
+    };
+    const std::wstring sdkDir = GetEnvW(L"WindowsSdkDir");
+    if (!sdkDir.empty()) collectBin(JoinPathW(NormalizeDir(sdkDir), L"bin"));
+    const std::wstring pf86 = GetEnvW(L"ProgramFiles(x86)");
+    if (!pf86.empty()) {
+        const std::wstring kitsBin = JoinPathW(JoinPathW(NormalizeDir(pf86), L"Windows Kits"), L"10\\bin");
+        collectBin(kitsBin);
+    }
+    std::sort(found.begin(), found.end(),
+              [](const std::wstring& a, const std::wstring& b) { return a > b; });
+    found.erase(std::unique(found.begin(), found.end()), found.end());
+    // Fallback fijo de Windows Kits usado por los scripts de benchmark.
+    found.push_back(L"C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64");
+    return found;
 }
 
 struct DxcModules {
@@ -78,41 +189,121 @@ DxcModules g_mods;
 
 void LoadModules() {
     try {
-        const std::wstring dir = ModuleDir();
-        auto loadFromDir = [&](const wchar_t* name) -> HMODULE {
-            if (dir.empty()) return nullptr;
-            std::wstring full = dir + L"\\" + name;
-            HMODULE m = nullptr;
-            m = LoadLibraryExW(full.c_str(), nullptr,
-                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-            if (!m) m = LoadLibraryW(full.c_str());
-            return m;
+        const std::wstring envDir = GetEnvW(L"MESH_HYBRID_DXC_DIR");
+        const std::wstring moduleDir = CurrentModuleDirW();
+        const std::wstring exeDir = ModuleDirOf(nullptr);
+
+        std::vector<std::wstring> attempted;
+        std::string lastErr = "no dxcompiler.dll candidate found";
+
+        auto tryDir = [&](const std::wstring& rawDir) -> bool {
+            const std::wstring key = DirKey(rawDir);
+            if (key.empty()) return false;
+            for (const std::wstring& a : attempted) {
+                if (a == key) return false;
+            }
+            attempted.push_back(key);
+            const std::wstring dir = NormalizeDir(rawDir);
+            const std::wstring compPath = JoinPathW(dir, L"dxcompiler.dll");
+            if (!FileExistsW(compPath)) return false;
+
+            HMODULE dxil = nullptr;
+            const std::wstring dxilPath = JoinPathW(dir, L"dxil.dll");
+            if (FileExistsW(dxilPath)) dxil = LoadDllW(dxilPath);  // opcional, no fatal
+            HMODULE comp = LoadDllW(compPath);
+            if (!comp) {
+                if (dxil) FreeLibrary(dxil);
+                lastErr = "failed to load dxcompiler.dll";
+                return false;
+            }
+            FARPROC pc = GetProcAddress(comp, "DxcCreateInstance");
+            if (!pc) {
+                if (dxil) FreeLibrary(dxil);
+                FreeLibrary(comp);
+                lastErr = "dxcompiler.dll has no DxcCreateInstance";
+                return false;
+            }
+            DxcCreateInstanceProc createComp = reinterpret_cast<DxcCreateInstanceProc>(pc);
+            DxcCreateInstanceProc createDxil = createComp;
+            if (dxil) {
+                FARPROC pd = GetProcAddress(dxil, "DxcCreateInstance");
+                if (pd) createDxil = reinterpret_cast<DxcCreateInstanceProc>(pd);
+            }
+            g_mods.comp = comp;
+            g_mods.dxil = dxil;
+            g_mods.create_comp = createComp;
+            g_mods.create_dxil = createDxil;
+            g_mods.loaded = true;
+            g_mods.err.clear();
+            return true;
         };
-        // dxil.dll primero cuando existe: dxcompiler.dll lo busca por nombre.
-        HMODULE dxil = loadFromDir(L"dxil.dll");
-        HMODULE comp = loadFromDir(L"dxcompiler.dll");
-        if (!comp) comp = LoadLibraryW(L"dxcompiler.dll");
-        if (!comp) {
-            g_mods.err = "dxcompiler.dll not found (module dir or default search)";
-            g_mods.loaded = false;
-            return;
+
+        // Pasos 1-3: MESH_HYBRID_DXC_DIR, directorio del modulo y del exe host.
+        std::vector<std::wstring> early;
+        if (!envDir.empty()) early.push_back(envDir);
+        if (!moduleDir.empty()) early.push_back(moduleDir);
+        if (!exeDir.empty()) early.push_back(exeDir);
+        for (const std::wstring& dir : early) {
+            if (tryDir(dir)) return;
         }
-        if (!dxil) dxil = LoadLibraryW(L"dxil.dll");
-        FARPROC pc = GetProcAddress(comp, "DxcCreateInstance");
-        if (!pc) {
-            g_mods.err = "dxcompiler.dll has no DxcCreateInstance";
-            g_mods.loaded = false;
-            return;
+
+        // Paso 4: LoadLibraryW("dxcompiler.dll") con busqueda estandar (PATH/CWD).
+        HMODULE probe = LoadLibraryW(L"dxcompiler.dll");
+        if (probe) {
+            const std::wstring loadedDir = ModuleDirOf(probe);
+            const std::wstring key = DirKey(loadedDir);
+            bool duplicate = key.empty();
+            if (!duplicate) {
+                for (const std::wstring& a : attempted) {
+                    if (a == key) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+            }
+            if (duplicate) {
+                FreeLibrary(probe);
+            } else {
+                attempted.push_back(key);
+                const std::wstring dir = NormalizeDir(loadedDir);
+                HMODULE dxil = nullptr;
+                const std::wstring dxilPath = JoinPathW(dir, L"dxil.dll");
+                if (FileExistsW(dxilPath)) dxil = LoadDllW(dxilPath);
+                FARPROC pc = GetProcAddress(probe, "DxcCreateInstance");
+                if (!pc) {
+                    if (dxil) FreeLibrary(dxil);
+                    FreeLibrary(probe);
+                    lastErr = "dxcompiler.dll has no DxcCreateInstance";
+                } else {
+                    DxcCreateInstanceProc createComp = reinterpret_cast<DxcCreateInstanceProc>(pc);
+                    DxcCreateInstanceProc createDxil = createComp;
+                    if (dxil) {
+                        FARPROC pd = GetProcAddress(dxil, "DxcCreateInstance");
+                        if (pd) createDxil = reinterpret_cast<DxcCreateInstanceProc>(pd);
+                    }
+                    g_mods.comp = probe;
+                    g_mods.dxil = dxil;
+                    g_mods.create_comp = createComp;
+                    g_mods.create_dxil = createDxil;
+                    g_mods.loaded = true;
+                    g_mods.err.clear();
+                    return;
+                }
+            }
         }
-        g_mods.comp = comp;
-        g_mods.dxil = dxil;
-        g_mods.create_comp = reinterpret_cast<DxcCreateInstanceProc>(pc);
-        g_mods.create_dxil = g_mods.create_comp;
-        if (dxil) {
-            FARPROC pd = GetProcAddress(dxil, "DxcCreateInstance");
-            if (pd) g_mods.create_dxil = reinterpret_cast<DxcCreateInstanceProc>(pd);
+
+        // Paso 5: fallbacks third_party\dxc y Windows Kits (version descendente).
+        std::vector<std::wstring> late;
+        late.push_back(L"third_party\\dxc\\bin\\x64");
+        late.push_back(L"third_party\\dxc\\bin");
+        late.push_back(L"third_party\\dxc");
+        for (const std::wstring& dir : WindowsKitsDirs()) late.push_back(dir);
+        for (const std::wstring& dir : late) {
+            if (tryDir(dir)) return;
         }
-        g_mods.loaded = true;
+
+        g_mods.loaded = false;
+        g_mods.err = lastErr;
     } catch (...) {
         g_mods.err = "exception loading dxcompiler.dll";
         g_mods.loaded = false;
