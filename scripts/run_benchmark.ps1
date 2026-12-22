@@ -325,6 +325,8 @@ function Get-CaptureSummary {
         variant_fallback_count = 0
         fast_abi11_evidence = $false
         barrier_fusion_flushes = 0
+        topo_cache_hits = 0
+        topo_cache_misses = 0
         indirect_fast_count = 0
         indirect_fast_evidence = $false
         fast_lines = @()
@@ -365,6 +367,13 @@ function Get-CaptureSummary {
                         $msg -match '\bidx_size=2\b') {
                         $res.fast_abi11_evidence = $true
                     }
+                    # Hito 9: ruta Tier-0 Indexed (TopologyCache). Solo se ejecuta con
+                    # fast.indexR16=true, por lo que la linea topo_cache=hit/miss es
+                    # evidencia de FAST ABI11 (sustituye a la linea compacted/index_r16).
+                    if ($msg -match 'DispatchMesh emulado variant=FAST' -and
+                        $msg -match '\btopo_cache=(hit|miss)\b') {
+                        $res.fast_abi11_evidence = $true
+                    }
                 } else {
                     $res.variant_fallback_count++
                 }
@@ -387,6 +396,8 @@ function Get-CaptureSummary {
             if ($msg -match 'emu: barrier_fusion flush batch=(\d+)') {
                 $res.barrier_fusion_flushes++
             }
+            if ($msg -match 'topo_cache=hit') { $res.topo_cache_hits++ }
+            if ($msg -match 'topo_cache=miss') { $res.topo_cache_misses++ }
             if ($msg -match 'ConvertMeshShader') { $converts.Add($msg) }
             if ($msg -match 'emu: mesh PSO') { $psoLines.Add($msg) }
             if ($msg -match '^registry cargado') { $res.registry_loaded = $true; $regLines.Add($msg) }
@@ -835,6 +846,7 @@ $baseEnv = @{
     MESH_HYBRID_DUMP = $null
     MESH_HYBRID_STRICT_NAN = $null
     MESH_HYBRID_PSO_CACHE = $null
+    MESH_HYBRID_TOPO_CACHE = $null
 }
 
 function Merge-Env {
@@ -905,16 +917,11 @@ void main(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload Paylo
 
     $asLogs = Join-Path $asRunDir 'logs'
     $asCache = Join-Path $asRunDir 'cache'
-    New-Item -ItemType Directory -Force -Path $asLogs, $asCache | Out-Null
-
-    $asEnv = Merge-Env $baseEnv @{
-        HARNESS_AS_SHADER = 'as_cull.dxil'
-        HARNESS_MS_SHADER = 'ms_cull.dxil'
-        MESH_HYBRID_LOG_DIR = $asLogs
-        MESH_HYBRID_CACHE_DIR = $asCache
-        MESH_HYBRID_CAPTURE = '1'
-        MESH_HYBRID_AUTO_FAST = '0'
-    }
+    $asWarmLogs = Join-Path $asLogs 'warmup'
+    New-Item -ItemType Directory -Force -Path $asLogs, $asCache, $asWarmLogs | Out-Null
+    $proxyDllPath = Join-Path $asRunDir 'd3d12.dll'
+    $asDllSha = Get-Sha256Hex $proxyDllPath
+    $fullCovered = [int]$cpuRefJson.covered_pixels
 
     # Referencia WARP nativa si esta disponible; si no, paridad determinista entre repeticiones
     # y verificacion de culling (~50% menos pixeles cubiertos que la rejilla completa).
@@ -946,40 +953,80 @@ void main(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload Paylo
         }
     }
 
+    # 1) Warmup/evidencia con captura ON en log dir propio (logs\warmup).
+    #    Las repeticiones medidas se ejecutan despues con captura OFF (logs\rep<N>).
+    $asWarmEnv = Merge-Env $baseEnv @{
+        HARNESS_AS_SHADER = 'as_cull.dxil'
+        HARNESS_MS_SHADER = 'ms_cull.dxil'
+        MESH_HYBRID_LOG_DIR = $asWarmLogs
+        MESH_HYBRID_CACHE_DIR = $asCache
+        MESH_HYBRID_CAPTURE = '1'
+        MESH_HYBRID_AUTO_FAST = '0'
+    }
+    $asWarmOut = Join-Path $asRunDir 'warmup.rgba'
+    $asWarmRes = Invoke-ProcOrThrow -FileName (Join-Path $asRunDir 'bench_harness.exe') -ArgLine ('"{0}" gpu direct 1 "{1}"' -f $proxyDllPath, $asWarmOut) -WorkingDirectory $asRunDir -EnvVars $asWarmEnv -LogPath (Join-Path $LogsDir 'as_ms_warmup.log') -Name 'as_ms warmup' -TimeoutMs 180000
+    $asWarmLine = ($asWarmRes.Stdout -split "`r?`n" | Where-Object { $_ -match '^\{' } | Select-Object -Last 1)
+    Assert-True ([bool]$asWarmLine) 'as_ms warmup sin linea JSON'
+    $asWarmObj = $asWarmLine | ConvertFrom-Json
+    $asWarmHash = [string]$asWarmObj.pixel_hash
+    $asWarmCovered = [int]$asWarmObj.covered_pixels
+    if ($null -eq $asRefHash) {
+        $asRefHash = $asWarmHash
+        $asRefCovered = $asWarmCovered
+        $asRefKind = 'deterministic_self+cull_check'
+    }
+    Assert-True ($asWarmHash -eq $asRefHash) ("as_ms warmup pixel_hash mismatch: $asWarmHash != $asRefHash")
+    Assert-True ($asWarmCovered -eq [int]$asRefCovered) ("as_ms warmup covered mismatch: $asWarmCovered != $asRefCovered")
+    Assert-True ($asRefCovered -gt 0 -and $asRefCovered -lt $fullCovered) ("as_ms culling invalido: covered=$asRefCovered full=$fullCovered")
+    $failedDirAs = Join-Path $asWarmLogs 'failed'
+    $failCountAs = @(Get-ChildItem $failedDirAs -File -ErrorAction SilentlyContinue).Count
+    Assert-True ($failCountAs -eq 0) ("as_ms logs/warmup/failed no vacio ($failCountAs)")
+    $asWarmCapPath = Join-Path $asWarmLogs 'capture.jsonl'
+    $capInfo = Get-CaptureSummary -Path $asWarmCapPath
+    Assert-True ($capInfo.exists) "as_ms warmup no genero $asWarmCapPath"
+    Assert-True ($capInfo.emulated_dispatches -gt 0) "as_ms warmup emulated_dispatches == 0"
+    Assert-True ($capInfo.skipped_dispatches -eq 0) ("as_ms warmup skipped_dispatches=$($capInfo.skipped_dispatches)")
+
+    # 2) Repeticiones medidas con MESH_HYBRID_CAPTURE OFF y log dir por repeticion.
     $gpuSamples = New-Object System.Collections.Generic.List[double]
     $cpuSamples = New-Object System.Collections.Generic.List[double]
     $hashes = New-Object System.Collections.Generic.List[string]
     $coveredList = New-Object System.Collections.Generic.List[int]
-    $proxyDllPath = Join-Path $asRunDir 'd3d12.dll'
     $lastObj = $null
+    $repDispatchEventsMax = 0
     for ($rep = 1; $rep -le $Repeats; $rep++) {
+        $repLogDir = Join-Path $asLogs ("rep{0}" -f $rep)
+        if (Test-Path $repLogDir) { Remove-Item $repLogDir -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $repLogDir | Out-Null
+        $repEnv = Merge-Env $baseEnv @{
+            HARNESS_AS_SHADER = 'as_cull.dxil'
+            HARNESS_MS_SHADER = 'ms_cull.dxil'
+            MESH_HYBRID_LOG_DIR = $repLogDir
+            MESH_HYBRID_CACHE_DIR = $asCache
+            MESH_HYBRID_CAPTURE = $null
+            MESH_HYBRID_AUTO_FAST = '0'
+        }
         $outRgba = Join-Path $asRunDir ("out_r$rep.rgba")
-        $rRes = Invoke-ProcOrThrow -FileName (Join-Path $asRunDir 'bench_harness.exe') -ArgLine ('"{0}" gpu direct {1} "{2}"' -f $proxyDllPath, $Frames, $outRgba) -WorkingDirectory $asRunDir -EnvVars $asEnv -LogPath (Join-Path $LogsDir ("as_ms_r$rep.log")) -Name ("as_ms rep $rep") -TimeoutMs 180000
+        $rRes = Invoke-ProcOrThrow -FileName (Join-Path $asRunDir 'bench_harness.exe') -ArgLine ('"{0}" gpu direct {1} "{2}"' -f $proxyDllPath, $Frames, $outRgba) -WorkingDirectory $asRunDir -EnvVars $repEnv -LogPath (Join-Path $LogsDir ("as_ms_r$rep.log")) -Name ("as_ms rep $rep") -TimeoutMs 180000
         $line = ($rRes.Stdout -split "`r?`n" | Where-Object { $_ -match '^\{' } | Select-Object -Last 1)
         Assert-True ([bool]$line) "as_ms rep $rep sin linea JSON"
         $obj = $line | ConvertFrom-Json
         $lastObj = $obj
+        Assert-True ([string]$obj.pixel_hash -eq $asRefHash) ("as_ms rep $rep pixel_hash mismatch: $($obj.pixel_hash) != $asRefHash")
+        Assert-True ([int]$obj.covered_pixels -eq $asRefCovered) ("as_ms rep $rep covered mismatch: $($obj.covered_pixels) != $asRefCovered")
+        $repCapPath = Join-Path $repLogDir 'capture.jsonl'
+        $repCap = Get-CaptureSummary -Path $repCapPath
+        Assert-True ($repCap.exists) "as_ms rep $rep no genero $repCapPath"
+        Assert-True ($repCap.dispatch_events -eq 0) ("as_ms rep $rep registro dispatch_mesh con captura OFF ($($repCap.dispatch_events)) (ver $repCapPath)")
+        if ([int]$repCap.dispatch_events -gt $repDispatchEventsMax) { $repDispatchEventsMax = [int]$repCap.dispatch_events }
+        $repFailCount = @(Get-ChildItem (Join-Path $repLogDir 'failed') -File -ErrorAction SilentlyContinue).Count
+        Assert-True ($repFailCount -eq 0) ("as_ms rep $rep logs/rep$rep/failed no vacio ($repFailCount)")
         $gpuSamples.Add([double]$obj.gpu_us_per_dispatch)
         $cpuSamples.Add([double]$obj.cpu_us_per_dispatch)
         $hashes.Add([string]$obj.pixel_hash)
         $coveredList.Add([int]$obj.covered_pixels)
-        if ($null -eq $asRefHash) {
-            $asRefHash = [string]$obj.pixel_hash
-            $asRefCovered = [int]$obj.covered_pixels
-        }
-        Assert-True ([string]$obj.pixel_hash -eq $asRefHash) ("as_ms rep $rep pixel_hash mismatch: $($obj.pixel_hash) != $asRefHash")
-        Write-Host ("  rep {0}/{1}: gpu={2:N2} us cpu={3:N2} us hash={4} covered={5}" -f $rep, $Repeats, [double]$obj.gpu_us_per_dispatch, [double]$obj.cpu_us_per_dispatch, [string]$obj.pixel_hash, [int]$obj.covered_pixels)
+        Write-Host ("  rep {0}/{1}: gpu={2:N2} us cpu={3:N2} us hash={4} covered={5} capture_dispatch_events={6}" -f $rep, $Repeats, [double]$obj.gpu_us_per_dispatch, [double]$obj.cpu_us_per_dispatch, [string]$obj.pixel_hash, [int]$obj.covered_pixels, [int]$repCap.dispatch_events)
     }
-
-    $fullCovered = [int]$cpuRefJson.covered_pixels
-    Assert-True ($asRefCovered -gt 0 -and $asRefCovered -lt $fullCovered) ("as_ms culling invalido: covered=$asRefCovered full=$fullCovered")
-    $failedDirAs = Join-Path $asLogs 'failed'
-    $failCountAs = @(Get-ChildItem $failedDirAs -File -ErrorAction SilentlyContinue).Count
-    Assert-True ($failCountAs -eq 0) ("as_ms logs/failed no vacio ($failCountAs)")
-
-    $capInfo = Get-CaptureSummary -Path (Join-Path $asLogs 'capture.jsonl')
-    Assert-True ($capInfo.emulated_dispatches -gt 0) "as_ms emulated_dispatches == 0"
-    Assert-True ($capInfo.skipped_dispatches -eq 0) ("as_ms skipped_dispatches=$($capInfo.skipped_dispatches)")
 
     $gSorted = @($gpuSamples | Sort-Object)
     $cSorted = @($cpuSamples | Sort-Object)
@@ -995,6 +1042,8 @@ void main(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload Paylo
         frames = $Frames
         repeats = $Repeats
         warmup = $Warmup
+        mesh_hybrid_dll_sha256 = $asDllSha
+        capture = 'off_reps'
         reference_kind = $asRefKind
         pixel_hash = $asRefHash
         covered_pixels = $asRefCovered
@@ -1008,15 +1057,25 @@ void main(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload Paylo
         cpu_samples_us = $cpuSamples
         emulated_dispatches = $capInfo.emulated_dispatches
         skipped_dispatches = $capInfo.skipped_dispatches
+        warmup_capture = $asWarmCapPath
+        warmup_emulated_dispatches = $capInfo.emulated_dispatches
+        warmup_skipped_dispatches = $capInfo.skipped_dispatches
+        warmup_failed_files = $failCountAs
+        warmup_pixel_hash = $asWarmHash
+        warmup_covered_pixels = $asWarmCovered
+        reps_dispatch_events_max = $repDispatchEventsMax
         failed_files = $failCountAs
     }
     $asJson = $asReport | ConvertTo-Json -Depth 6
     [System.IO.File]::WriteAllText($ResultsPath, $asJson, (New-Object System.Text.UTF8Encoding($false)))
     $summary = @(
         ("Mode: AsMs | Grid: {0}x{1} | Frames: {2} | Repeats: {3} | Warmup: {4}" -f $gridX, $gridY, $Frames, $Repeats, $Warmup),
+        ("DLL sha256: {0}" -f $asDllSha),
         ("Reference: {0} | hash={1} | covered={2}/{3} (culled={4}%)" -f $asRefKind, $asRefHash, $asRefCovered, $fullCovered, $cullPct),
         ("mh_fallback (AS+MS): gpu_median={0:N2} us (min={1:N2}, max={2:N2}) | cpu_median={3:N2} us" -f $gMed, [double]$gSorted[0], [double]$gSorted[-1], $cMed),
-        ("Counters: emulated={0} skipped={1} failed_files={2}" -f $capInfo.emulated_dispatches, $capInfo.skipped_dispatches, $failCountAs)
+        ("Counters: emulated={0} skipped={1} failed_files={2}" -f $capInfo.emulated_dispatches, $capInfo.skipped_dispatches, $failCountAs),
+        ("Warmup capture: {0} | emulated={1} skipped={2} failed={3} hash={4} covered={5}" -f $asWarmCapPath, $capInfo.emulated_dispatches, $capInfo.skipped_dispatches, $failCountAs, $asWarmHash, $asWarmCovered),
+        ("Measured reps: capture=off (logs/rep<N>, dispatch_mesh events max={0})" -f $repDispatchEventsMax)
     )
     $summaryPath = Join-Path $BenchRoot 'summary.txt'
     [System.IO.File]::WriteAllText($summaryPath, ($summary -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
@@ -1386,16 +1445,23 @@ if ($isColdStartMode) {
             $regPathRep = [string]$cap.session_registry_path
             $regPathExpected = [string]$cfg.Registry
             Assert-True ($regPathRep -and ($regPathRep -ieq $regPathExpected)) "mesh-hybrid $name cold rep$rep no uso el mesh_registry.bin esperado (esperado=$regPathExpected, session=$regPathRep)"
+            # Hito 9: con TopologyCache auto (defecto) la linea FAST es
+            # 'topo_cache=hit/miss' y no incluye mesh_group_id; el registro usado ya
+            # se valida via session_registry_path.
+            $capTopoTouches = [int]$cap.topo_cache_hits + [int]$cap.topo_cache_misses
             if ($PsoCount -eq 1) {
-                Assert-True ($cap.variant_group_ids -contains '1337') "mesh-hybrid $name cold rep$rep no uso mesh_group_id=1337 (observados: $($cap.variant_group_ids -join ','))"
+                Assert-True (($cap.variant_group_ids -contains '1337') -or ($capTopoTouches -ge 1)) "mesh-hybrid $name cold rep$rep no uso mesh_group_id=1337 ni topo_cache (observados: $($cap.variant_group_ids -join ','))"
             } else {
                 # Multi-PSO: el harness crea N PSOs (uno por variante PS) y solo dibuja
                 # con PSO[0], que puede corresponder a cualquier entrada del registro.
                 $obsMgids = @($cap.variant_group_ids)
-                Assert-True ($obsMgids.Count -ge 1) "mesh-hybrid $name cold rep$rep no registro ningun mesh_group_id (observados: ninguno)"
-                if ($coldExpectedMgids.Count -ge 1) {
-                    $matchedMgids = @($obsMgids | Where-Object { $coldExpectedMgids -contains $_ })
-                    Assert-True ($matchedMgids.Count -ge 1) "mesh-hybrid $name cold rep$rep mesh_group_id observado ($($obsMgids -join ',')) fuera del registro (esperados: $($coldExpectedMgids -join ','))"
+                if ($obsMgids.Count -ge 1) {
+                    if ($coldExpectedMgids.Count -ge 1) {
+                        $matchedMgids = @($obsMgids | Where-Object { $coldExpectedMgids -contains $_ })
+                        Assert-True ($matchedMgids.Count -ge 1) "mesh-hybrid $name cold rep$rep mesh_group_id observado ($($obsMgids -join ',')) fuera del registro (esperados: $($coldExpectedMgids -join ','))"
+                    }
+                } else {
+                    Assert-True ($capTopoTouches -ge 1) "mesh-hybrid $name cold rep$rep no registro ningun mesh_group_id ni topo_cache (observados: ninguno)"
                 }
             }
             Assert-True ($cap.pso_failed_events -eq 0) "mesh-hybrid $name cold rep$rep registro pso_failed"
@@ -1711,9 +1777,9 @@ if ($isColdStartMode) {
 # 3) Prepare the 4 configurations (warmup/conversion/bundle/registry)
 # ---------------------------------------------------------------------------
 Write-Host "[5/7] Preparando configuraciones (conversion/bundle/registro) ..."
-$configOrder = @('meshemu_vs', 'meshemu_fallback', 'mh_fallback', 'mh_fast')
+$configOrder = @('meshemu_vs', 'meshemu_fallback', 'mh_fallback', 'mh_fast', 'mh_fast_dynamic')
 if ($isIndirectMode) { $configOrder = @('mh_fallback', 'mh_fast') }
-if ($isMultiDispatchMode) { $configOrder = @('mh_fast_nofusion', 'mh_fast') }
+if ($isMultiDispatchMode) { $configOrder = @('mh_fast_nofusion', 'mh_fast_dynamic', 'mh_fast') }
 $configStates = @{}
 
 # --- MeshEmu configs (VS mode and forced fallback) ---
@@ -1816,6 +1882,7 @@ $configStates['mh_fallback'] = [pscustomobject]@{
     CacheRoot = $mhFbCache
     RegistryPath = $null
     AutoFast = '0'
+    TopoCache = $null
     WarmupCompare = $mhFbWarmCmp
     WarmupCapture = $mhFbWarmCap
     Reps = New-Object System.Collections.ArrayList
@@ -1883,8 +1950,19 @@ Copy-Item $mhFastRegistry (Join-Path $LogsDir 'mesh_registry.bin') -Force
 
 $mhFastWarmLog = Join-Path $mhFastRun 'logs\warmup_fast'
 New-Item -ItemType Directory -Force -Path $mhFastWarmLog | Out-Null
-$mhFastWarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $mhFastCache; MESH_HYBRID_LOG_DIR = $mhFastWarmLog; MESH_HYBRID_REGISTRY = $mhFastRegistry; MESH_HYBRID_CAPTURE = '1'; MESH_HYBRID_BARRIER_FUSION = $(if ($isMultiDispatchMode) { 'auto' } else { $null }) }
-$mhFastWarm = Invoke-HarnessRun -RunDir $mhFastRun -DllPath $mhFastDll -Adapter 'gpu' -Mode 'direct' -FrameCount $(if ($isMultiDispatchMode) { $Frames } else { 1 }) -OutFile (Join-Path $mhFastRun 'warmup.rgba') -EnvVars $mhFastWarmEnv -StdoutLog (Join-Path $LogsDir 'mh_fast_warmup.log') -Name 'mh_fast warmup'
+$mhFastWarmFrames = $(if ($isMultiDispatchMode) { $Frames } else { 1 })
+# Hito 9: en directo (Standard/Large/MultiDispatch) mh_fast usa Tier-0 Indexed con
+# TopologyCache auto; en Indirect/IndirectLarge no aplica (ExecuteIndirect no usa topo cache).
+$mhFastWarmTopo = $(if ($isIndirectMode) { $null } else { 'auto' })
+$mhFastWarmEnv = Merge-Env -Base $baseEnv -Overrides @{
+    MESH_HYBRID_CACHE_DIR = $mhFastCache
+    MESH_HYBRID_LOG_DIR = $mhFastWarmLog
+    MESH_HYBRID_REGISTRY = $mhFastRegistry
+    MESH_HYBRID_CAPTURE = '1'
+    MESH_HYBRID_BARRIER_FUSION = $(if ($isMultiDispatchMode) { 'auto' } else { $null })
+    MESH_HYBRID_TOPO_CACHE = $mhFastWarmTopo
+}
+$mhFastWarm = Invoke-HarnessRun -RunDir $mhFastRun -DllPath $mhFastDll -Adapter 'gpu' -Mode 'direct' -FrameCount $mhFastWarmFrames -OutFile (Join-Path $mhFastRun 'warmup.rgba') -EnvVars $mhFastWarmEnv -StdoutLog (Join-Path $LogsDir 'mh_fast_warmup.log') -Name 'mh_fast warmup'
 $mhFastWarmCap = Get-CaptureSummary -Path (Join-Path $mhFastWarmLog 'capture.jsonl')
 Assert-True ($mhFastWarmCap.exists) 'mesh-hybrid fast: no se creo capture.jsonl de warmup'
 Assert-True ($mhFastWarmCap.variant_fast_count -ge 1) 'mesh-hybrid fast warmup NO registro variant=FAST (revisar registro/bundle)'
@@ -1901,13 +1979,17 @@ Assert-True ($mhFastWarmCap.convert_events[0] -match 'ok=1') 'mesh-hybrid fast w
 Assert-True ($mhFastWarmCap.convert_events[0] -match 'from_cache=1') 'mesh-hybrid fast warmup no reutilizo el bundle cacheado NanFree'
 Assert-True ($mhFastWarmCap.convert_events[0] -match 'allow_fast=1' -and $mhFastWarmCap.convert_events[0] -match 'force_fallback=0') 'mesh-hybrid fast warmup no pidio FAST en ConvertMeshShader'
 Assert-True ($mhFastWarmCap.convert_events[0] -match 'nan_free=1') 'mesh-hybrid fast warmup no uso bundle NanFreeFast (nan_free=0)'
+$mhFastWarmTopoTouches = [int]$mhFastWarmCap.topo_cache_hits + [int]$mhFastWarmCap.topo_cache_misses
 if ($isIndirectMode) {
     Assert-True ($mhFastWarmCap.indirect_fast_evidence) ("mesh-hybrid fast indirect warmup: falta evidencia 'ExecuteIndirect(DISPATCH_MESH) emulado ... variant=FAST ... index_r16=1 idx_size=2' (ver {0})" -f $mhFastWarmCap.path)
+    Assert-True ($mhFastWarmTopoTouches -eq 0) ("mesh-hybrid fast indirect warmup: no debe usar topo_cache (observados {0} eventos) (ver {1})" -f $mhFastWarmTopoTouches, $mhFastWarmCap.path)
 } else {
-    Assert-True ($mhFastWarmCap.fast_abi11_evidence) ("mesh-hybrid fast warmup: falta evidencia ABI11 (index_r16=1 idx_size=2) en 'DispatchMesh emulado variant=FAST' (ver {0})" -f $mhFastWarmCap.path)
+    Assert-True ($mhFastWarmCap.fast_abi11_evidence) ("mesh-hybrid fast warmup: falta evidencia ABI11 (topo_cache=hit/miss o index_r16=1 idx_size=2) en 'DispatchMesh emulado variant=FAST' (ver {0})" -f $mhFastWarmCap.path)
+    Assert-True ($mhFastWarmTopoTouches -ge 1) ("mesh-hybrid fast warmup: topo_cache=auto sin eventos topo_cache hit/miss (ver {0})" -f $mhFastWarmCap.path)
 }
 if ($isMultiDispatchMode) {
-    Assert-True ($mhFastWarmCap.barrier_fusion_flushes -ge 1) ("mesh-hybrid fast MultiDispatch warmup: falta evidencia 'emu: barrier_fusion flush batch=' (ver {0})" -f $mhFastWarmCap.path)
+    # mh_fast usa TopologyCache auto: la fusion de barreras se valida en mh_fast_dynamic (topo_cache=off).
+    Write-Host ("        [probe] mh_fast warmup: topo_hits={0} topo_misses={1} barrier_fusion_flushes={2}" -f $mhFastWarmCap.topo_cache_hits, $mhFastWarmCap.topo_cache_misses, $mhFastWarmCap.barrier_fusion_flushes)
 }
 $mhFastWarmFailedDir = Join-Path $mhFastWarmLog 'failed'
 $mhFastWarmFailedFiles = @(Get-ChildItem $mhFastWarmFailedDir -File -ErrorAction SilentlyContinue)
@@ -1915,6 +1997,51 @@ Assert-True ($mhFastWarmFailedFiles.Count -eq 0) ("mesh-hybrid fast warmup tiene
 $mhFastWarmCmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptReference, $refRgba, (Join-Path $mhFastRun 'warmup.rgba')) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'mh_fast_warmup_compare.log') -Name 'mh_fast warmup compare'
 $mhFastWarmCmp = Get-JsonFromLine -Text $mhFastWarmCmpRes.StdOut -What 'mh_fast warmup compare'
 Assert-True ([bool]$mhFastWarmCmp.pass) ("mesh-hybrid fast warmup no coincide con referencia: big={0} cov={1}/{2}" -f $mhFastWarmCmp.big_pixels_gt2, $mhFastWarmCmp.coverage_test, $mhFastWarmCmp.coverage_reference)
+
+# --- mh_fast_dynamic (Hito 9): mismo bundle+registry que mh_fast, TopologyCache=off ---
+# Captura de warmup propia para verificar la ruta dinamica (log antiguo FAST R16) y
+# que no se toca TopologyCache.
+$mhFastDynWarmCap = $mhFastWarmCap
+$mhFastDynWarmCmp = $mhFastWarmCmp
+if (-not $isIndirectMode) {
+    Write-Host '      [mh_fast_dynamic] warmup capture (topo_cache=off) ...'
+    $mhFastDynWarmLog = Join-Path $mhFastRun 'logs\warmup_dynamic'
+    New-Item -ItemType Directory -Force -Path $mhFastDynWarmLog | Out-Null
+    $mhFastDynWarmEnv = Merge-Env -Base $baseEnv -Overrides @{
+        MESH_HYBRID_CACHE_DIR = $mhFastCache
+        MESH_HYBRID_LOG_DIR = $mhFastDynWarmLog
+        MESH_HYBRID_REGISTRY = $mhFastRegistry
+        MESH_HYBRID_CAPTURE = '1'
+        MESH_HYBRID_BARRIER_FUSION = $(if ($isMultiDispatchMode) { 'auto' } else { $null })
+        MESH_HYBRID_TOPO_CACHE = 'off'
+    }
+    $mhFastDynWarm = Invoke-HarnessRun -RunDir $mhFastRun -DllPath $mhFastDll -Adapter 'gpu' -Mode 'direct' -FrameCount $mhFastWarmFrames -OutFile (Join-Path $mhFastRun 'warmup_dynamic.rgba') -EnvVars $mhFastDynWarmEnv -StdoutLog (Join-Path $LogsDir 'mh_fast_dynamic_warmup.log') -Name 'mh_fast_dynamic warmup'
+    $mhFastDynWarmCap = Get-CaptureSummary -Path (Join-Path $mhFastDynWarmLog 'capture.jsonl')
+    Assert-True ($mhFastDynWarmCap.exists) 'mesh-hybrid dynamic: no se creo capture.jsonl de warmup'
+    Assert-True ($mhFastDynWarmCap.variant_fast_count -ge 1) 'mesh-hybrid dynamic warmup NO registro variant=FAST'
+    Assert-True ($mhFastDynWarmCap.variant_fallback_count -eq 0) 'mesh-hybrid dynamic warmup registro variant=FALLBACK inesperadamente'
+    Assert-True ($mhFastDynWarmCap.registry_loaded) 'mesh-hybrid dynamic warmup no cargo el registro'
+    Assert-True ($mhFastDynWarmCap.pso_failed_events -eq 0) 'mesh-hybrid dynamic warmup registro pso_failed'
+    Assert-True ($mhFastDynWarmCap.emulated_dispatches -ge 1) 'mesh-hybrid dynamic warmup no registro DispatchMesh emulado'
+    Assert-True ($mhFastDynWarmCap.convert_events.Count -ge 1 -and $mhFastDynWarmCap.convert_events[0] -match 'from_cache=1') 'mesh-hybrid dynamic warmup no reutilizo el bundle cacheado NanFree'
+    Assert-True ($mhFastDynWarmCap.convert_events[0] -match 'allow_fast=1' -and $mhFastDynWarmCap.convert_events[0] -match 'force_fallback=0') 'mesh-hybrid dynamic warmup no pidio FAST en ConvertMeshShader'
+    Assert-True ($mhFastDynWarmCap.convert_events[0] -match 'nan_free=1') 'mesh-hybrid dynamic warmup no uso bundle NanFreeFast (nan_free=0)'
+    Assert-True ($mhFastDynWarmCap.fast_abi11_evidence) ("mesh-hybrid dynamic warmup: falta evidencia ABI11 (compacted=.. index_r16=1 idx_size=2) en 'DispatchMesh emulado variant=FAST' (ver {0})" -f $mhFastDynWarmCap.path)
+    $mhFastDynTopoTouches = [int]$mhFastDynWarmCap.topo_cache_hits + [int]$mhFastDynWarmCap.topo_cache_misses
+    Assert-True ($mhFastDynTopoTouches -eq 0) ("mesh-hybrid dynamic warmup: topo_cache=off pero se observaron {0} eventos topo_cache (ver {1})" -f $mhFastDynTopoTouches, $mhFastDynWarmCap.path)
+    if ($isMultiDispatchMode) {
+        Assert-True ($mhFastDynWarmCap.barrier_fusion_flushes -ge 1) ("mesh-hybrid dynamic MultiDispatch warmup: falta evidencia 'emu: barrier_fusion flush batch=' (ver {0})" -f $mhFastDynWarmCap.path)
+    }
+    $mhFastDynWarmFailedDir = Join-Path $mhFastDynWarmLog 'failed'
+    $mhFastDynWarmFailedFiles = @(Get-ChildItem $mhFastDynWarmFailedDir -File -ErrorAction SilentlyContinue)
+    Assert-True ($mhFastDynWarmFailedFiles.Count -eq 0) ("mesh-hybrid dynamic warmup tiene ficheros en failed/: {0}" -f (($mhFastDynWarmFailedFiles | ForEach-Object { $_.Name }) -join ', '))
+    $mhFastDynWarmCmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptReference, $refRgba, (Join-Path $mhFastRun 'warmup_dynamic.rgba')) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'mh_fast_dynamic_warmup_compare.log') -Name 'mh_fast_dynamic warmup compare'
+    $mhFastDynWarmCmp = Get-JsonFromLine -Text $mhFastDynWarmCmpRes.StdOut -What 'mh_fast_dynamic warmup compare'
+    Assert-True ([bool]$mhFastDynWarmCmp.pass) ("mesh-hybrid dynamic warmup no coincide con referencia: big={0} cov={1}/{2}" -f $mhFastDynWarmCmp.big_pixels_gt2, $mhFastDynWarmCmp.coverage_test, $mhFastDynWarmCmp.coverage_reference)
+    if ($isMultiDispatchMode) {
+        Write-Host ("        [probe] mh_fast_dynamic warmup: topo_hits={0} topo_misses={1} barrier_fusion_flushes={2}" -f $mhFastDynWarmCap.topo_cache_hits, $mhFastDynWarmCap.topo_cache_misses, $mhFastDynWarmCap.barrier_fusion_flushes)
+    }
+}
 
 $configStates['mh_fast'] = [pscustomobject]@{
     Name = 'mh_fast'
@@ -1928,10 +2055,32 @@ $configStates['mh_fast'] = [pscustomobject]@{
     RegistrySummary = $regJson2
     AutoFast = $null
     BarrierFusion = $(if ($isMultiDispatchMode) { 'auto' } else { $null })
+    TopoCache = $mhFastWarmTopo
     PrewarmCapture = $mhFastPrewarmCap
     WarmupCompare = $mhFastWarmCmp
     WarmupCapture = $mhFastWarmCap
     Reps = New-Object System.Collections.ArrayList
+}
+
+if (-not $isIndirectMode) {
+    $configStates['mh_fast_dynamic'] = [pscustomobject]@{
+        Name = 'mh_fast_dynamic'
+        Label = 'mesh-hybrid Dynamic (topo_cache=off)'
+        Kind = 'meshhybrid'
+        ExpectedVariant = 'FAST'
+        RunDir = $mhFastRun
+        Dll = $mhFastDll
+        CacheRoot = $mhFastCache
+        RegistryPath = $mhFastRegistry
+        RegistrySummary = $regJson2
+        AutoFast = $null
+        BarrierFusion = $(if ($isMultiDispatchMode) { 'auto' } else { $null })
+        TopoCache = 'off'
+        PrewarmCapture = $mhFastPrewarmCap
+        WarmupCompare = $mhFastDynWarmCmp
+        WarmupCapture = $mhFastDynWarmCap
+        Reps = New-Object System.Collections.ArrayList
+    }
 }
 
 if ($isMultiDispatchMode) {
@@ -1947,9 +2096,10 @@ if ($isMultiDispatchMode) {
         RegistrySummary = $regJson2
         AutoFast = $null
         BarrierFusion = 'off'
+        TopoCache = 'off'
         PrewarmCapture = $mhFastPrewarmCap
-        WarmupCompare = $mhFastWarmCmp
-        WarmupCapture = $mhFastWarmCap
+        WarmupCompare = $mhFastDynWarmCmp
+        WarmupCapture = $mhFastDynWarmCap
         Reps = New-Object System.Collections.ArrayList
     }
 }
@@ -1984,6 +2134,11 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
                 $envOver['MESH_HYBRID_BARRIER_FUSION'] = [string]$st.BarrierFusion
             } else {
                 $envOver['MESH_HYBRID_BARRIER_FUSION'] = $null
+            }
+            if ($st.PSObject.Properties.Name -contains 'TopoCache' -and $null -ne $st.TopoCache) {
+                $envOver['MESH_HYBRID_TOPO_CACHE'] = [string]$st.TopoCache
+            } else {
+                $envOver['MESH_HYBRID_TOPO_CACHE'] = $null
             }
         } else {
             $envOver['MESHEMU_NO_VS_MODE'] = $null
@@ -2066,15 +2221,32 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
                     Assert-True ($wcap.variant_fast_count -eq 0) "mesh-hybrid FALLBACK indirect warmup registro variant=FAST (ver $($wcap.path))"
                     Assert-True ($wcap.registry_missing) "mesh-hybrid FALLBACK indirect warmup cargo un registro inesperado (ver $($wcap.path))"
                 }
-            } elseif ($name -eq 'mh_fast' -or $name -eq 'mh_fast_nofusion') {
+            } elseif ($name -eq 'mh_fast' -or $name -eq 'mh_fast_nofusion' -or $name -eq 'mh_fast_dynamic') {
                 Assert-True ($wcap.variant_fast_count -ge 1) "mesh-hybrid FAST warmup NO registro variant=FAST (ver $($wcap.path))"
                 Assert-True ($wcap.variant_fallback_count -eq 0) "mesh-hybrid FAST warmup registro variant=FALLBACK (ver $($wcap.path))"
                 Assert-True ($wcap.registry_loaded) "mesh-hybrid FAST warmup no cargo mesh_registry.bin (ver $($wcap.path))"
-                Assert-True (($wcap.variant_group_ids -contains '1337')) "mesh-hybrid FAST warmup no uso mesh_group_id=1337 (observados: $($wcap.variant_group_ids -join ','))"
+                $wTopoTouches = [int]$wcap.topo_cache_hits + [int]$wcap.topo_cache_misses
+                $stTopo = $null
+                if ($st.PSObject.Properties.Name -contains 'TopoCache') { $stTopo = $st.TopoCache }
+                if ($null -eq $stTopo -or [string]$stTopo -ne 'auto') {
+                    Assert-True (($wcap.variant_group_ids -contains '1337')) "mesh-hybrid FAST warmup no uso mesh_group_id=1337 (observados: $($wcap.variant_group_ids -join ','))"
+                } else {
+                    # Hito 9: la linea topo_cache=hit/miss no incluye mesh_group_id; la ruta
+                    # Tier-0 Indexed solo se activa con registro FAST y fast.indexR16=true.
+                    Assert-True ($wTopoTouches -ge 1) "mesh-hybrid FAST warmup: topo_cache=auto sin eventos topo_cache hit/miss (ver $($wcap.path))"
+                }
                 Assert-True ($wcap.convert_events.Count -ge 1 -and $wcap.convert_events[0] -match 'from_cache=1') "mesh-hybrid FAST warmup no reutilizo el bundle cacheado (ver $($wcap.path))"
                 Assert-True ($wcap.convert_events[0] -match 'allow_fast=1' -and $wcap.convert_events[0] -match 'force_fallback=0') "mesh-hybrid FAST warmup no pidio FAST en ConvertMeshShader (ver $($wcap.path))"
                 Assert-True ($wcap.convert_events[0] -match 'nan_free=1') "mesh-hybrid FAST warmup no uso variante NanFreeFast (ver $($wcap.path))"
-                Assert-True ($wcap.fast_abi11_evidence) ("mesh-hybrid FAST warmup: falta evidencia ABI11 (index_r16=1 idx_size=2) en 'DispatchMesh emulado variant=FAST' (ver $($wcap.path))")
+                Assert-True ($wcap.fast_abi11_evidence) ("mesh-hybrid FAST warmup: falta evidencia ABI11 (topo_cache=hit/miss o index_r16=1 idx_size=2) en 'DispatchMesh emulado variant=FAST' (ver $($wcap.path))")
+                if ($null -ne $stTopo -and [string]$stTopo -eq 'auto') {
+                    Assert-True ($wTopoTouches -ge 1) ("mesh-hybrid FAST warmup: topo_cache=auto sin eventos topo_cache hit/miss (ver $($wcap.path))")
+                } elseif ($null -ne $stTopo -and [string]$stTopo -eq 'off') {
+                    Assert-True ($wTopoTouches -eq 0) ("mesh-hybrid FAST warmup: topo_cache=off pero se observaron $wTopoTouches eventos topo_cache (ver $($wcap.path))")
+                }
+                if ($isMultiDispatchMode -and ($name -eq 'mh_fast_dynamic' -or $name -eq 'mh_fast_nofusion')) {
+                    Assert-True ($wcap.barrier_fusion_flushes -ge 1) ("mesh-hybrid {0} MultiDispatch warmup: falta evidencia 'emu: barrier_fusion flush batch=' (ver {1})" -f $name, $wcap.path)
+                }
             } else {
                 Assert-True ($wcap.variant_fallback_count -ge 1) "mesh-hybrid FALLBACK warmup NO registro variant=FALLBACK (ver $($wcap.path))"
                 Assert-True ($wcap.variant_fast_count -eq 0) "mesh-hybrid FALLBACK warmup registro variant=FAST (ver $($wcap.path))"
@@ -2092,6 +2264,9 @@ for ($rep = 1; $rep -le $Repeats; $rep++) {
                 variant_fast_count = $wcap.variant_fast_count
                 variant_fallback_count = $wcap.variant_fallback_count
                 fast_abi11_evidence = $wcap.fast_abi11_evidence
+                topo_cache_hits = $wcap.topo_cache_hits
+                topo_cache_misses = $wcap.topo_cache_misses
+                barrier_fusion_flushes = $wcap.barrier_fusion_flushes
                 fast_lines = $wcap.fast_lines
                 variant_group_ids = $wcap.variant_group_ids
                 registry_loaded = $wcap.registry_loaded
@@ -2356,6 +2531,7 @@ foreach ($name in $configOrder) {
     elseif ($name -eq 'meshemu_fallback') { $variantShort = 'FALLBACK(forced)' }
     elseif ($name -eq 'mh_fallback') { $variantShort = 'FALLBACK' }
     elseif ($name -eq 'mh_fast_nofusion') { $variantShort = 'FAST(nofusion)' }
+    elseif ($name -eq 'mh_fast_dynamic') { $variantShort = 'FAST(dynamic)' }
     elseif ($name -eq 'mh_fast') { $variantShort = 'FAST' }
     $line = '{0,-17} {1,-18} {2,12:F2} {3,12:F6} {4,12:F2} {5,15} {6,15} {7,15} {8}' -f $name, $variantShort, $us, $ms, $fps, $dVsTxt, $dMeTxt, $dMhTxt, $pixTxt
     $summaryLines.Add($line)
@@ -2375,9 +2551,17 @@ if ($isIndirectMode) {
     $summaryLines.Add('Indirect capture evidence (warmup capture, ExecuteIndirect(DISPATCH_MESH)):')
     foreach ($name in $configOrder) {
         $wc = $configStates[$name].WarmupCapture
-        $summaryLines.Add(('  {0,-14} dispatch_mesh={1} execute_indirect_mesh={2} variant=FAST_lines={3} fast_evidence={4} fallback={5}' -f $name, [int]$wc.dispatch_events, [int]$wc.execute_indirect_mesh_events, [int]$wc.indirect_fast_count, [bool]$wc.indirect_fast_evidence, [int]$wc.variant_fallback_count))
+        $summaryLines.Add(('  {0,-14} dispatch_mesh={1} execute_indirect_mesh={2} variant=FAST_lines={3} fast_evidence={4} fallback={5} topo_hits={6} topo_misses={7}' -f $name, [int]$wc.dispatch_events, [int]$wc.execute_indirect_mesh_events, [int]$wc.indirect_fast_count, [bool]$wc.indirect_fast_evidence, [int]$wc.variant_fallback_count, [int]$wc.topo_cache_hits, [int]$wc.topo_cache_misses))
         $firstInd = @($wc.indirect_fast_lines) | Select-Object -First 1
         if ($firstInd) { $summaryLines.Add(('    ' + [string]$firstInd)) }
+    }
+} else {
+    $summaryLines.Add('')
+    $summaryLines.Add('Topo cache / FAST evidence (warmup capture, Hito 9):')
+    foreach ($name in $configOrder) {
+        $wc = $configStates[$name].WarmupCapture
+        if ($null -eq $wc -or -not $wc.exists) { continue }
+        $summaryLines.Add(('  {0,-16} variant_fast={1} fallback={2} topo_hits={3} topo_misses={4} fast_abi11={5} fusion_flushes={6}' -f $name, [int]$wc.variant_fast_count, [int]$wc.variant_fallback_count, [int]$wc.topo_cache_hits, [int]$wc.topo_cache_misses, [bool]$wc.fast_abi11_evidence, [int]$wc.barrier_fusion_flushes))
     }
 }
 $summaryLines.Add(("Results JSON: {0}" -f $ResultsPath))
@@ -2392,9 +2576,15 @@ Write-Host $summaryText
 Assert-True (Test-Path $ResultsPath) "no se escribio $ResultsPath"
 $parsed = Get-Content -Raw $ResultsPath | ConvertFrom-Json
 Assert-True ($null -ne $parsed.configs.mh_fast) 'results.json sin config mh_fast'
+if (-not $isIndirectMode) {
+    Assert-True ($null -ne $parsed.configs.mh_fast_dynamic) 'results.json sin config mh_fast_dynamic'
+    Assert-True ([bool]$parsed.configs.mh_fast_dynamic.pixel_match.pass_all) 'results.json mh_fast_dynamic pixel_match.pass_all != true'
+}
 if ($isMultiDispatchMode) {
     Assert-True ($null -ne $parsed.configs.mh_fast_nofusion) 'results.json MultiDispatch sin config mh_fast_nofusion'
+    Assert-True ($null -ne $parsed.configs.mh_fast_dynamic) 'results.json MultiDispatch sin config mh_fast_dynamic'
     Assert-True ([bool]$parsed.configs.mh_fast_nofusion.pixel_match.pass_all) 'results.json MultiDispatch mh_fast_nofusion pixel_match.pass_all != true'
+    Assert-True ([bool]$parsed.configs.mh_fast_dynamic.pixel_match.pass_all) 'results.json MultiDispatch mh_fast_dynamic pixel_match.pass_all != true'
     Assert-True ([bool]$parsed.configs.mh_fast.pixel_match.pass_all) 'results.json MultiDispatch mh_fast pixel_match.pass_all != true'
 }
 if ($isIndirectMode) {

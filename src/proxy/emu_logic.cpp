@@ -1,6 +1,7 @@
 #include "emu_logic.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -758,10 +759,17 @@ bool TryAllocScratchSlot(const ScratchSlotAlloc* existing, size_t existingCount,
 
     uint64_t base = 0;
     if (indexOnly) {
+        // Hito 9 (Hito 6 Rust): empaquetado tight de slots FAST (index-only)
+        // con tope L2 de 2 MiB para mantener los index buffers generados en L2.
+        constexpr uint64_t kBarrierFusionFastL2Budget = 2ull << 20;
         if (existingCount > 0) {
             const uint64_t prevHi = existing[existingCount - 1].idxHi;
             if (prevHi > (std::numeric_limits<uint64_t>::max)() - 255ull) return false;
             base = (prevHi + 255ull) & ~255ull;
+            if (base > kBarrierFusionFastL2Budget ||
+                usedIdxBytes > kBarrierFusionFastL2Budget - base) {
+                return false;
+            }
         }
     } else {
         if (usedIdxBytes > slotStride) return false;
@@ -828,6 +836,15 @@ std::vector<size_t> PlanCsEmissionOrder(const std::vector<std::pair<uint64_t, ui
     std::stable_sort(order.begin(), order.end(),
                      [&keys](size_t a, size_t b) { return keys[a] < keys[b]; });
     return order;
+}
+
+uint32_t PackFastUdivMagic(uint32_t d) noexcept {
+    if (d == 0u || d > 65535u) return 0u;
+    const uint32_t sh = static_cast<uint32_t>(std::bit_width(d)) - 1u;
+    const uint32_t s = 16u + sh;
+    const uint64_t pow2 = 1ull << s;
+    const uint64_t m = (pow2 + static_cast<uint64_t>(d) - 1ull) / static_cast<uint64_t>(d);
+    return (s << 20) | static_cast<uint32_t>(m);
 }
 
 Tier0Mode Tier0ModeFromEnv(const char* value) noexcept {

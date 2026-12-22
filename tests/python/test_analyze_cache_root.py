@@ -1145,6 +1145,46 @@ class TestHito5BFlagsAbi11(unittest.TestCase):
                 self.assertEqual(res.artifact_crc32, 0)
                 self.assertEqual(base_entry.name_artifact.artifact_crc32, 0)
 
+    def test_unavailable_fast_index_size_matches_rust_validation(self):
+        """Paridad con validate_variant_basic: FAST no disponible admite
+        index_size en {0,2,4} (el warmer Rust emite 0) y rechaza otros."""
+        for index_size in (0, 2, 4):
+            with self.subTest(index_size=index_size), tempfile.TemporaryDirectory() as td:
+                root, _assets, _logs, _out_base, base_entry = prepare_case(td)
+                cache_root = root / "cache"
+                lh = base_entry.identity.layout_hash
+                build_bundle(
+                    cache_root,
+                    base_entry,
+                    fast_flags=0,
+                    fast_cs=None,
+                    fast_vs=None,
+                    fast_overrides={"index_size": index_size},
+                    fallback_flags=V_AVAILABLE | V_NAN,
+                )
+                meta, arts, _crc = am.load_bundle(
+                    cache_root, lh, rs.KCONVERT_ABI_CURRENT
+                )
+                self.assertEqual(meta.fast.flags, 0)
+                self.assertEqual(meta.fast.index_size, index_size)
+                self.assertEqual(set(arts), {"fallback_cs.dxil", "fallback_vs.dxil"})
+
+        with tempfile.TemporaryDirectory() as td:
+            root, _assets, _logs, _out_base, base_entry = prepare_case(td)
+            cache_root = root / "cache"
+            lh = base_entry.identity.layout_hash
+            build_bundle(
+                cache_root,
+                base_entry,
+                fast_flags=0,
+                fast_cs=None,
+                fast_vs=None,
+                fast_overrides={"index_size": 1},
+                fallback_flags=V_AVAILABLE | V_NAN,
+            )
+            with self.assertRaises(am.BundleError):
+                am.load_bundle(cache_root, lh, rs.KCONVERT_ABI_CURRENT)
+
 
 if __name__ == "__main__":
     unittest.main()

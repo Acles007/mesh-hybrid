@@ -376,30 +376,24 @@ ShaderKind ShaderKindOf(const Module& m) {
 }
 
 long long AttrGroup(Module& m, const std::string& want) {
-    for (const std::string& ln : m.lines) {
-        if (!StartsWith(ln, "attributes #")) continue;
-        size_t p = ln.find(" = { ");
-        if (p == std::string::npos) continue;
-        if (!EndsWith(ln, " }")) continue;
-        std::string num = ln.substr(11, p - 11);
-        std::string body = ln.substr(p + 5, ln.size() - (p + 5) - 2);
-        if (body == want) {
-            try {
-                return std::stoll(num);
-            } catch (...) {
-            }
-        }
-    }
     long long maxN = -1;
     for (const std::string& ln : m.lines) {
         if (!StartsWith(ln, "attributes #")) continue;
-        size_t i = 11;
-        while (i < ln.size() && std::isdigit(static_cast<unsigned char>(ln[i]))) ++i;
-        if (i > 11) {
-            try {
-                maxN = std::max(maxN, std::stoll(ln.substr(11, i - 11)));
-            } catch (...) {
-            }
+        const size_t digStart = 12;  // tras "attributes #"
+        size_t digEnd = digStart;
+        while (digEnd < ln.size() && std::isdigit(static_cast<unsigned char>(ln[digEnd]))) ++digEnd;
+        if (digEnd == digStart) continue;
+        long long n = 0;
+        try {
+            n = std::stoll(ln.substr(digStart, digEnd - digStart));
+        } catch (...) {
+            continue;
+        }
+        maxN = std::max(maxN, n);
+        if (ln.compare(digEnd, 5, " = { ") == 0 && EndsWith(ln, " }")) {
+            const size_t bodyStart = digEnd + 5;
+            std::string body = ln.substr(bodyStart, ln.size() - bodyStart - 2);
+            if (body == want) return n;
         }
     }
     long long n = maxN + 1;
@@ -1822,6 +1816,13 @@ AsConvertResult ConvertAs(const std::string& as_ll_raw, long long max_ms_groups)
     return r;
 }
 
+long long IrParseInt(const std::string& item) { return ParseInt(item); }
+std::optional<long long> IrMdRef(const std::string& raw) { return MdRef(raw); }
+std::optional<std::vector<std::string>> IrMdItems(const std::string& raw) {
+    return Module::MdItems(raw);
+}
+std::optional<std::string> IrLabelOf(const std::string& ln) { return LabelOf(ln); }
+
 std::vector<SigElem> ParsePsInputs(const std::string& ps_ll_raw) {
     const std::string ps_ll = StripDebugInfo(ps_ll_raw);
     Module m(ps_ll);
@@ -3034,6 +3035,270 @@ bool ShouldPreferDirectR16(const std::string& ms_ll) {
     return false;
 }
 
+namespace {
+
+void ReplacePhiIncoming(std::string& line, const std::string& old_label,
+                        const std::string& new_label) {
+    size_t pos = 0;
+    while (true) {
+        const size_t rel = line.find(old_label, pos);
+        if (rel == std::string::npos) break;
+        const size_t start = rel;
+        const size_t end = start + old_label.size();
+        bool after_ok = false;
+        for (size_t k = end; k < line.size(); ++k) {
+            if (line[k] != ' ' && line[k] != '\t') {
+                after_ok = (line[k] == ']');
+                break;
+            }
+        }
+        bool before_ok = false;
+        for (size_t k = start; k > 0; --k) {
+            const char c = line[k - 1];
+            if (c != ' ' && c != '\t') {
+                before_ok = (c == ',');
+                break;
+            }
+        }
+        if (after_ok && before_ok) {
+            line.replace(start, old_label.size(), new_label);
+            pos = start + new_label.size();
+        } else {
+            pos = end;
+        }
+    }
+}
+
+void DceCollectSsaUses(const std::string& s, std::vector<std::string>& out) {
+    const size_t semi = s.find(';');
+    const std::string code = (semi == std::string::npos) ? s : s.substr(0, semi);
+    size_t i = 0;
+    while (i < code.size()) {
+        if (code[i] == '%') {
+            size_t j = i + 1;
+            while (j < code.size()) {
+                const unsigned char c = static_cast<unsigned char>(code[j]);
+                if (std::isalnum(c) || c == '.' || c == '_' || c == '$')
+                    ++j;
+                else
+                    break;
+            }
+            if (j > i + 1) out.push_back(code.substr(i, j - i));
+            i = j;
+        } else {
+            ++i;
+        }
+    }
+}
+
+std::optional<std::string> DceDefLhs(const std::string& ln) {
+    const std::string t = Trim(ln);
+    if (t.empty() || t[0] != '%') return std::nullopt;
+    const size_t eq = t.find(" = ");
+    if (eq == std::string::npos) return std::nullopt;
+    const std::string lhs = Trim(t.substr(0, eq));
+    if (!lhs.empty() && lhs[0] == '%' && lhs.find(' ') == std::string::npos) return lhs;
+    return std::nullopt;
+}
+
+bool DceIsSideEffectOrControl(const std::string& ln) {
+    std::string t = Trim(ln);
+    if (t.empty() || LabelOf(ln).has_value()) return true;
+    // Ignora comentarios para no confundir `; preds = ...` (etiquetas
+    // entrecomilladas de DXC) con una definicion SSA.
+    const size_t semi = t.find(';');
+    if (semi != std::string::npos) {
+        t = Trim(t.substr(0, semi));
+        if (t.empty()) return true;
+    }
+    if (StartsWith(t, "br ") || StartsWith(t, "switch ") || StartsWith(t, "indirectbr ") ||
+        StartsWith(t, "ret") || StartsWith(t, "unreachable") || StartsWith(t, "store ") ||
+        StartsWith(t, "fence ") || StartsWith(t, "cmpxchg ") || StartsWith(t, "atomicrmw "))
+        return true;
+    const size_t eq = t.find(" = ");
+    if (eq != std::string::npos) {
+        const std::string rhs = Trim(t.substr(eq + 3));
+        if (StartsWith(rhs, "alloca ")) return false;
+        if (StartsWith(rhs, "call ")) {
+            const bool is_pure_dxop =
+                rhs.find("@dx.op.createHandle") != std::string::npos ||
+                rhs.find("@dx.op.createHandleFromBinding") != std::string::npos ||
+                rhs.find("@dx.op.annotateHandle") != std::string::npos ||
+                rhs.find("@dx.op.loadInput.") != std::string::npos ||
+                rhs.find("@dx.op.cbufferLoadLegacy.") != std::string::npos ||
+                rhs.find("@dx.op.rawBufferLoad.") != std::string::npos ||
+                rhs.find("@dx.op.bufferLoad.") != std::string::npos ||
+                rhs.find("@dx.op.sample") != std::string::npos ||
+                rhs.find("@dx.op.textureLoad") != std::string::npos ||
+                rhs.find("@dx.op.threadId") != std::string::npos ||
+                rhs.find("@dx.op.groupId") != std::string::npos ||
+                rhs.find("@dx.op.flattenedThreadIdInGroup") != std::string::npos ||
+                rhs.find("@dx.op.unary.") != std::string::npos ||
+                rhs.find("@dx.op.binary.") != std::string::npos ||
+                rhs.find("@dx.op.tertiary.") != std::string::npos ||
+                rhs.find("@dx.op.dot") != std::string::npos ||
+                rhs.find("@dx.op.isSpecialFloat.") != std::string::npos ||
+                rhs.find("@dx.op.legacyF32ToF16") != std::string::npos ||
+                rhs.find("@dx.op.legacyF16ToF32") != std::string::npos;
+            return !is_pure_dxop;
+        }
+        return false;
+    }
+    return true;
+}
+
+// Eliminacion de codigo muerto por liveness hacia atras dentro de @main() tras
+// eliminar setMeshOutputCounts/emitIndices (paridad con dce_vs_main de Rust).
+std::vector<std::string> DceVsMain(const std::vector<std::string>& lines,
+                                   const std::string& define) {
+    size_t start = lines.size();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (StartsWith(lines[i], define)) {
+            start = i;
+            break;
+        }
+    }
+    if (start == lines.size()) return lines;
+    size_t end = lines.size();
+    for (size_t i = start; i < lines.size(); ++i) {
+        if (!lines[i].empty() && lines[i][0] == '}') {
+            end = i;
+            break;
+        }
+    }
+    if (end == lines.size()) return lines;
+
+    std::vector<std::string> main_lines(lines.begin() + static_cast<std::ptrdiff_t>(start + 1),
+                                        lines.begin() + static_cast<std::ptrdiff_t>(end));
+    auto is_digits = [](const std::string& s) -> bool {
+        if (s.empty()) return false;
+        for (const char ch : s) {
+            if (!std::isdigit(static_cast<unsigned char>(ch))) return false;
+        }
+        return true;
+    };
+    std::unordered_set<std::string> num_labels;
+    std::unordered_set<std::string> num_vals;
+    for (const std::string& ln : main_lines) {
+        if (StartsWith(ln, "; <label>:")) {
+            const std::string rest = ln.substr(10);
+            size_t dig_end = 0;
+            while (dig_end < rest.size() && std::isdigit(static_cast<unsigned char>(rest[dig_end])))
+                ++dig_end;
+            if (dig_end > 0) num_labels.insert(rest.substr(0, dig_end));
+        } else {
+            const std::string t = Trim(ln);
+            if (!t.empty() && t[0] == '%') {
+                const size_t eq = t.find(" = ");
+                if (eq != std::string::npos && eq >= 1) {
+                    const std::string name = Trim(t.substr(1, eq - 1));
+                    if (is_digits(name)) num_vals.insert(name);
+                }
+            }
+        }
+    }
+    if (!num_labels.empty() || !num_vals.empty()) {
+        auto rewrite = [&](const std::string& s) -> std::string {
+            std::string res;
+            res.reserve(s.size() + 16);
+            size_t i = 0;
+            while (i < s.size()) {
+                if (s[i] == '%') {
+                    size_t j = i + 1;
+                    while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) ++j;
+                    const unsigned char next =
+                        (j < s.size()) ? static_cast<unsigned char>(s[j]) : 0;
+                    const bool next_is_ident =
+                        j < s.size() && (std::isalnum(next) || s[j] == '.' || s[j] == '_' ||
+                                         s[j] == '$');
+                    if (j > i + 1 && !next_is_ident) {
+                        const std::string num = s.substr(i + 1, j - i - 1);
+                        if (num_labels.count(num)) {
+                            res += "%emu.l";
+                            res += num;
+                            i = j;
+                            continue;
+                        }
+                        if (num_vals.count(num)) {
+                            res += "%emu.v";
+                            res += num;
+                            i = j;
+                            continue;
+                        }
+                    }
+                }
+                res.push_back(s[i]);
+                ++i;
+            }
+            return res;
+        };
+        for (std::string& ln : main_lines) {
+            if (StartsWith(ln, "; <label>:")) {
+                const std::string rest = ln.substr(10);
+                size_t dig_end = 0;
+                while (dig_end < rest.size() &&
+                       std::isdigit(static_cast<unsigned char>(rest[dig_end])))
+                    ++dig_end;
+                if (dig_end > 0) {
+                    ln = "emu.l" + rest.substr(0, dig_end) + ":";
+                    continue;
+                }
+            }
+            const size_t semi = ln.find(';');
+            if (semi == std::string::npos) {
+                ln = rewrite(ln);
+            } else {
+                const std::string code_part = ln.substr(0, semi);
+                const std::string comment = ln.substr(semi);
+                ln = rewrite(code_part) + comment;
+            }
+        }
+    }
+
+    std::unordered_map<std::string, size_t> def_line;
+    for (size_t idx = 0; idx < main_lines.size(); ++idx) {
+        if (auto lhs = DceDefLhs(main_lines[idx])) def_line[*lhs] = idx;
+    }
+    std::vector<bool> live(main_lines.size(), false);
+    std::vector<size_t> worklist;
+    for (size_t idx = 0; idx < main_lines.size(); ++idx) {
+        if (DceIsSideEffectOrControl(main_lines[idx])) {
+            live[idx] = true;
+            worklist.push_back(idx);
+        }
+    }
+    std::vector<std::string> uses;
+    while (!worklist.empty()) {
+        const size_t idx = worklist.back();
+        worklist.pop_back();
+        uses.clear();
+        const std::string& ln = main_lines[idx];
+        const size_t eq = ln.find(" = ");
+        const std::string rhs = (eq == std::string::npos) ? ln : ln.substr(eq + 3);
+        DceCollectSsaUses(rhs, uses);
+        for (const std::string& u : uses) {
+            auto it = def_line.find(u);
+            if (it != def_line.end()) {
+                const size_t didx = it->second;
+                if (!live[didx]) {
+                    live[didx] = true;
+                    worklist.push_back(didx);
+                }
+            }
+        }
+    }
+    std::vector<std::string> out;
+    out.reserve(lines.size());
+    out.insert(out.end(), lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(start + 1));
+    for (size_t i = 0; i < main_lines.size(); ++i) {
+        if (live[i]) out.push_back(main_lines[i]);
+    }
+    out.insert(out.end(), lines.begin() + static_cast<std::ptrdiff_t>(end), lines.end());
+    return out;
+}
+
+}  // namespace
+
 VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw, bool sanitize_nan) {
     const std::string ms_ll = StripDebugInfo(ms_ll_raw);
     Module m(ms_ll);
@@ -3280,8 +3545,22 @@ VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw, bool sanitize_nan) {
             in_main = true;
             out.push_back(origLn);
             out.push_back("  %emu.vid = call i32 @dx.op.loadInput.i32(i32 4, i32 0, i32 0, i8 0, i32 undef)");
-            out.push_back("  %emu.g = udiv i32 %emu.vid, " + std::to_string(max_verts));
-            out.push_back("  %emu.t = urem i32 %emu.vid, " + std::to_string(max_verts));
+            const uint64_t mv_u = max_verts > 0 ? static_cast<uint64_t>(max_verts) : 0ull;
+            if (mv_u != 0ull && (mv_u & (mv_u - 1ull)) == 0ull) {
+                uint64_t tmp = mv_u;
+                int sh = 0;
+                while ((tmp & 1ull) == 0ull) {
+                    tmp >>= 1;
+                    ++sh;
+                }
+                const long long mask = max_verts - 1;
+                out.push_back("  %emu.g = lshr i32 %emu.vid, " + std::to_string(sh));
+                out.push_back("  %emu.t = and i32 %emu.vid, " + std::to_string(mask));
+            } else {
+                out.push_back("  %emu.g = udiv i32 %emu.vid, " + std::to_string(max_verts));
+                out.push_back("  %emu.gm = mul i32 %emu.g, " + std::to_string(max_verts));
+                out.push_back("  %emu.t = sub i32 %emu.vid, %emu.gm");
+            }
             if (legacyHandles) {
                 out.push_back("  %emu.args = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 " +
                               std::to_string(srvId) + ", i32 1, i1 false)");
@@ -3295,10 +3574,40 @@ VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw, bool sanitize_nan) {
                           "%emu.args, i32 0, i32 undef, i8 3, i32 4)");
             out.push_back("  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.d, 0");
             out.push_back("  %emu.dimy = extractvalue %dx.types.ResRet.i32 %emu.d, 1");
-            out.push_back("  %emu.cx = urem i32 %emu.g, %emu.dimx");
-            out.push_back("  %emu.q = udiv i32 %emu.g, %emu.dimx");
-            out.push_back("  %emu.cy = urem i32 %emu.q, %emu.dimy");
-            out.push_back("  %emu.cz = udiv i32 %emu.q, %emu.dimy");
+            out.push_back(
+                "  %emu.dm = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle "
+                "%emu.args, i32 16, i32 undef, i8 3, i32 4)");
+            out.push_back("  %emu.px = extractvalue %dx.types.ResRet.i32 %emu.dm, 0");
+            out.push_back("  %emu.py = extractvalue %dx.types.ResRet.i32 %emu.dm, 1");
+            out.push_back("  %emu.hasm = icmp ne i32 %emu.px, 0");
+            out.push_back("  br i1 %emu.hasm, label %emu.fdiv, label %emu.sdiv");
+            // Ruta rapida de division magica 32-bit (DispatchMesh directo,
+            // exacta para 0..=65535).
+            out.push_back("emu.fdiv:");
+            out.push_back("  %emu.mx = and i32 %emu.px, 1048575");
+            out.push_back("  %emu.sx = lshr i32 %emu.px, 20");
+            out.push_back("  %emu.gx0 = mul i32 %emu.g, %emu.mx");
+            out.push_back("  %emu.qf = lshr i32 %emu.gx0, %emu.sx");
+            out.push_back("  %emu.qxm = mul i32 %emu.qf, %emu.dimx");
+            out.push_back("  %emu.cxf = sub i32 %emu.g, %emu.qxm");
+            out.push_back("  %emu.my = and i32 %emu.py, 1048575");
+            out.push_back("  %emu.sy = lshr i32 %emu.py, 20");
+            out.push_back("  %emu.qy0 = mul i32 %emu.qf, %emu.my");
+            out.push_back("  %emu.czf = lshr i32 %emu.qy0, %emu.sy");
+            out.push_back("  %emu.qym = mul i32 %emu.czf, %emu.dimy");
+            out.push_back("  %emu.cyf = sub i32 %emu.qf, %emu.qym");
+            out.push_back("  br label %emu.djoin");
+            // Ruta fallback udiv/urem (ExecuteIndirect escribe solo [nx,ny,nz,0]).
+            out.push_back("emu.sdiv:");
+            out.push_back("  %emu.cxs = urem i32 %emu.g, %emu.dimx");
+            out.push_back("  %emu.qs = udiv i32 %emu.g, %emu.dimx");
+            out.push_back("  %emu.cys = urem i32 %emu.qs, %emu.dimy");
+            out.push_back("  %emu.czs = udiv i32 %emu.qs, %emu.dimy");
+            out.push_back("  br label %emu.djoin");
+            out.push_back("emu.djoin:");
+            out.push_back("  %emu.cx = phi i32 [ %emu.cxf, %emu.fdiv ], [ %emu.cxs, %emu.sdiv ]");
+            out.push_back("  %emu.cy = phi i32 [ %emu.cyf, %emu.fdiv ], [ %emu.cys, %emu.sdiv ]");
+            out.push_back("  %emu.cz = phi i32 [ %emu.czf, %emu.fdiv ], [ %emu.czs, %emu.sdiv ]");
             {
                 std::stringstream ss(offset_lines);
                 std::string line;
@@ -3367,6 +3676,25 @@ VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw, bool sanitize_nan) {
         out.push_back(origLn);
     }
     if (in_main) flush_vs();
+    // Redirige los phis originales que referencian el bloque de entrada `%0`
+    // hacia `%emu.djoin` (excluyendo los 3 phis propios de `%emu.djoin`).
+    bool main_seen = false;
+    for (std::string& ln : out) {
+        if (StartsWith(ln, define)) {
+            main_seen = true;
+            continue;
+        }
+        if (main_seen && !ln.empty() && ln[0] == '}') break;
+        if (!main_seen) continue;
+        if (ln.find(" = phi ") != std::string::npos) {
+            const std::string t = Trim(ln);
+            if (StartsWith(t, "%emu.cx =") || StartsWith(t, "%emu.cy =") ||
+                StartsWith(t, "%emu.cz ="))
+                continue;
+            ReplacePhiIncoming(ln, "%0", "%emu.djoin");
+        }
+    }
+    out = DceVsMain(out, define);
     m.lines = DropUnusedDecls(out);
     VsConvertResult outRes;
     outRes.ll = m.text();

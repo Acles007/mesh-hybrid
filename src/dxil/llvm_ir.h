@@ -106,6 +106,11 @@ struct PullVsConvertResult {
 };
 
 // Helpers de metadata/LLVM text.
+// Hito 9: primitivas de texto LLVM reutilizadas por static_topo.cpp.
+long long IrParseInt(const std::string& item);
+std::optional<long long> IrMdRef(const std::string& raw);
+std::optional<std::vector<std::string>> IrMdItems(const std::string& raw);
+std::optional<std::string> IrLabelOf(const std::string& ln);
 MsInfo ParseMsInfo(const std::string& ms_ll);
 AsInfo ParseAsInfo(const std::string& as_ll);
 std::vector<SigElem> ParsePsInputs(const std::string& ps_ll);

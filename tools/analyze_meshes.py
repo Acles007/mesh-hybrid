@@ -1495,11 +1495,11 @@ def _unpack_variant(data: bytes, offset: int) -> MetaVariant:
 def validate_variant_flags(name: str, variant: MetaVariant, is_fast: bool) -> None:
     """Valida VariantMeta.flags replicando la política C++ ValidateVariantBasic.
 
-    * Bits 0..8 definidos (VARIANT_FLAGS_KNOWN = 0x1FF); 9..31 reservados
+    * Bits 0..9 definidos (VARIANT_FLAGS_KNOWN = 0x3FF); 10..31 reservados
       => rechazo.
     * NAN_FREE_FAST, INDEX_R16 y COMPACTED solo se permiten en FAST, nunca en
       la variante fallback, y exigen AVAILABLE|INDEX_ONLY.
-    * INDEX_R16 solo es válido junto a COMPACTED (FAST no compacted es R32).
+    * PACKED_ATTR (bit 9, Tier-1) solo se permite en la variante fallback.
     * NAN_FREE_FAST además entra en conflicto con NAN_SANITIZED.
     * flags == 0 (variante no disponible) y el resto de combinaciones válidas
       existentes se aceptan sin cambios.
@@ -1545,8 +1545,11 @@ def validate_variant_index_size(
     """Valida la semántica ABI 11 de VariantMeta.index_size.
 
     * fallback: tamaño del índice de SALIDA en scratch siempre 4.
-    * fast: en {2,4}; index_size == 2 si y solo si INDEX_R16 está activo,
-      y FAST no compacted (R32 legacy) exige index_size == 4 sin INDEX_R16.
+    * fast no disponible (sin AVAILABLE): index_size en {0,2,4} y se omite el
+      resto de validaciones de layout (paridad con validate_variant_basic).
+    * fast disponible: en {2,4}; index_size == 2 si y solo si INDEX_R16 está
+      activo, y FAST no compacted (R32 legacy) exige index_size == 4 sin
+      INDEX_R16.
     No se compara contra MregGeometry.index_size (ese es el tamaño de índice
     de ENTRADA del asset).
     """
@@ -1555,6 +1558,13 @@ def validate_variant_index_size(
             raise BundleError(
                 f"meta.{name}.index_size {variant.index_size} != 4 "
                 "(fallback siempre usa índice de salida de 4 bytes)"
+            )
+        return
+    if not (variant.flags & VARIANT_FLAG_AVAILABLE):
+        if variant.index_size not in (0, 2, 4):
+            raise BundleError(
+                f"meta.{name}.index_size {variant.index_size} fuera de "
+                "{0,2,4} (variante fast no disponible)"
             )
         return
     if variant.index_size not in (2, 4):

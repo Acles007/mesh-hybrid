@@ -31,6 +31,7 @@
 #include "log.h"
 #include "registry_loader.h"
 #include "stream.h"
+#include "topo_cache.h"
 #include "track.h"
 
 // ---------------------------------------------------------------------------
@@ -1160,6 +1161,16 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandList1(ID3D12Device4* self, UINT nod
     return hr;
 }
 
+// Hito 9 (Hito 6 Rust): registra buffers para el bus de invalidacion del
+// TopologyCache (VA + tamano + heap; permite detectar CBVs en UPLOAD).
+void TrackBufferForTopo(ID3D12Resource* res, const D3D12_RESOURCE_DESC* desc, D3D12_HEAP_TYPE heap) {
+    if (!res || !desc) return;
+    if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc->Width == 0) return;
+    const D3D12_GPU_VIRTUAL_ADDRESS va = res->GetGPUVirtualAddress();
+    mh::emu::RegisterTrackedBuffer(reinterpret_cast<uintptr_t>(res), static_cast<uint64_t>(va),
+                                   static_cast<uint64_t>(desc->Width), heap == D3D12_HEAP_TYPE_UPLOAD);
+}
+
 HRESULT STDMETHODCALLTYPE Hk_DevCreateCommittedResource(ID3D12Device* self, const D3D12_HEAP_PROPERTIES* pHeapProperties,
                                                         D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC* pDesc,
                                                         D3D12_RESOURCE_STATES InitialResourceState,
@@ -1172,7 +1183,13 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommittedResource(ID3D12Device* self, cons
     if (SUCCEEDED(hr) && ppvResource && *ppvResource) {
         ID3D12Resource* res = nullptr;
         if (SUCCEEDED(((IUnknown*)*ppvResource)->QueryInterface(IID_PPV_ARGS(&res))) && res) {
-            mh::track::OnResourceCreated(res, pDesc, pHeapProperties ? pHeapProperties->Type : D3D12_HEAP_TYPE_DEFAULT);
+            const D3D12_HEAP_TYPE heap =
+                pHeapProperties ? pHeapProperties->Type : D3D12_HEAP_TYPE_DEFAULT;
+            mh::track::OnResourceCreated(res, pDesc, heap);
+            try {
+                TrackBufferForTopo(res, pDesc, heap);
+            } catch (...) {
+            }
             res->Release();
         }
     }
@@ -1219,12 +1236,19 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateReservedResource(ID3D12Device* self, const
 }
 
 // Helper de tracking para las variantes *1/*2 (B9). Nunca propaga excepciones.
-void TrackResourceOut(void** ppvResource, const D3D12_RESOURCE_DESC* desc, D3D12_HEAP_TYPE heap) {
+void TrackResourceOut(void** ppvResource, const D3D12_RESOURCE_DESC* desc, D3D12_HEAP_TYPE heap,
+                      bool trackTopo = true) {
     try {
         if (!ppvResource || !*ppvResource) return;
         ID3D12Resource* res = nullptr;
         if (SUCCEEDED(((IUnknown*)*ppvResource)->QueryInterface(IID_PPV_ARGS(&res))) && res) {
             mh::track::OnResourceCreated(res, desc, heap);
+            if (trackTopo) {
+                try {
+                    TrackBufferForTopo(res, desc, heap);
+                } catch (...) {
+                }
+            }
             res->Release();
         }
     } catch (...) {
@@ -1293,7 +1317,8 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreatePlacedResource1(ID3D12Device8* self, ID3D1
             }
         }
         const D3D12_RESOURCE_DESC d = DescFromDesc1(*pDesc);
-        TrackResourceOut(ppvResource, &d, heapType);
+        // Placed resources no se registran en el bus de TopologyCache (paridad Rust).
+        TrackResourceOut(ppvResource, &d, heapType, false);
     }
     return hr;
 }
@@ -1316,6 +1341,7 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateDescriptorHeap(ID3D12Device* self, const D
 void STDMETHODCALLTYPE Hk_DevCreateShaderResourceView(ID3D12Device* self, ID3D12Resource* pResource,
                                                       const D3D12_SHADER_RESOURCE_VIEW_DESC* pDesc,
                                                       D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    mh::emu::NotifyDescriptorMutated();
     auto o = ORIG(t_devCreateShaderResourceView, self, decltype(&Hk_DevCreateShaderResourceView));
     if (!o) return;
     o(self, pResource, pDesc, DestDescriptor);
@@ -1326,6 +1352,7 @@ void STDMETHODCALLTYPE Hk_DevCreateUnorderedAccessView(ID3D12Device* self, ID3D1
                                                        ID3D12Resource* pCounterResource,
                                                        const D3D12_UNORDERED_ACCESS_VIEW_DESC* pDesc,
                                                        D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    mh::emu::NotifyDescriptorMutated();
     auto o = ORIG(t_devCreateUnorderedAccessView, self, decltype(&Hk_DevCreateUnorderedAccessView));
     if (!o) return;
     o(self, pResource, pCounterResource, pDesc, DestDescriptor);
@@ -1394,6 +1421,7 @@ void STDMETHODCALLTYPE Hk_ClCopyBufferRegion(ID3D12GraphicsCommandList* self, ID
                                              UINT64 DstOffset, ID3D12Resource* pSrcBuffer, UINT64 SrcOffset,
                                              UINT64 NumBytes) {
     MaybeFlushPending(self);
+    mh::emu::NotifyResourceMutated(reinterpret_cast<uintptr_t>(pDstBuffer));
     auto o = ORIG(t_clCopyBufferRegion, self, decltype(&Hk_ClCopyBufferRegion));
     if (!o) return;
     o(self, pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes);
@@ -1413,6 +1441,7 @@ void STDMETHODCALLTYPE Hk_ClCopyTextureRegion(ID3D12GraphicsCommandList* self,
 void STDMETHODCALLTYPE Hk_ClCopyResource(ID3D12GraphicsCommandList* self, ID3D12Resource* pDstResource,
                                          ID3D12Resource* pSrcResource) {
     MaybeFlushPending(self);
+    mh::emu::NotifyResourceMutated(reinterpret_cast<uintptr_t>(pDstResource));
     auto o = ORIG(t_clCopyResource, self, decltype(&Hk_ClCopyResource));
     if (!o) return;
     o(self, pDstResource, pSrcResource);
@@ -1573,6 +1602,21 @@ void STDMETHODCALLTYPE Hk_ClIASetPrimitiveTopology(ID3D12GraphicsCommandList* se
 void STDMETHODCALLTYPE Hk_ClResourceBarrier(ID3D12GraphicsCommandList* self, UINT NumBarriers,
                                             const D3D12_RESOURCE_BARRIER* pBarriers) {
     MaybeFlushPending(self);
+    if (NumBarriers > 0 && pBarriers) {
+        for (UINT i = 0; i < NumBarriers; ++i) {
+            const D3D12_RESOURCE_BARRIER& b = pBarriers[i];
+            if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+                mh::emu::NotifyResourceMutated(reinterpret_cast<uintptr_t>(b.UAV.pResource));
+            } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                const uint32_t mutableStates = static_cast<uint32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS) |
+                                               static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_DEST);
+                if ((static_cast<uint32_t>(b.Transition.StateBefore) & mutableStates) != 0u) {
+                    mh::emu::NotifyResourceMutated(
+                        reinterpret_cast<uintptr_t>(b.Transition.pResource));
+                }
+            }
+        }
+    }
     auto o = ORIG(t_clResourceBarrier, self, decltype(&Hk_ClResourceBarrier));
     if (!o) return;
     o(self, NumBarriers, pBarriers);
@@ -1746,6 +1790,8 @@ mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList* self) {
     o.drawIndexedInstanced = ORIG(t_clDrawIndexedInstanced, s, decltype(o.drawIndexedInstanced));
     o.executeIndirect = ORIG(t_clExecuteIndirect, s, decltype(o.executeIndirect));
     o.copyBufferRegion = ORIG(t_clCopyBufferRegion, s, decltype(o.copyBufferRegion));
+    o.endQuery = ORIG(t_clEndQuery, s, decltype(o.endQuery));
+    o.resolveQueryData = ORIG(t_clResolveQueryData, s, decltype(o.resolveQueryData));
     o.createBuffer = &OrigEmuCreateBuffer;
     o.createCommandSignature = &OrigEmuCreateCommandSignature;
     o.createComputePso = &OrigEmuCreateComputePso;

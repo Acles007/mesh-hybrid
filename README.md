@@ -1,6 +1,6 @@
 # mesh-hybrid
 
-Proxy híbrido de DirectX 12 para ejecutar contenido con **Mesh Shaders** (`DispatchMesh`) y **Amplification Shaders** (`AS + MS`, incluyendo topología `LINE`) en GPUs sin soporte hardware de DirectX 12 Ultimate (AMD Vega/GCN, Polaris, RDNA 1, NVIDIA Pascal/GTX 10, etc.). Estado actual: **Hito 8 (`v0.9.0`, ABI 11)** — paridad completa con `mesh-hybrid-rs v0.9.0`: `meta_index.bin` (*Zero-Parse O(1)*), `EmuStandInPso`, `Barrier Fusion`, *stride* dinámico `FALLBACK`, **Tier-1 Packed Vertex Scratch FP16**, **Tier-0 Direct Pull-VS** e interoperabilidad cruzada Rust ↔ C++, verificado y publicado.
+Proxy híbrido de DirectX 12 para ejecutar contenido con **Mesh Shaders** (`DispatchMesh`) y **Amplification Shaders** (`AS + MS`, incluyendo topología `LINE`) en GPUs sin soporte hardware de DirectX 12 Ultimate (AMD Vega/GCN, Polaris, RDNA 1, NVIDIA Pascal/GTX 10, etc.). Estado actual: **Hito 9 (`v0.10.0`, ABI 11)** — paridad con `mesh-hybrid-rs v0.10.0`: `meta_index.bin` (*Zero-Parse O(1)*), `EmuStandInPso`, `Barrier Fusion`, *stride* dinámico `FALLBACK`, **Tier-1 Packed Vertex Scratch FP16**, **Tier-0 Direct Pull-VS**, **`Tier-0 Indexed` + `TopologyCache` en VRAM (`static_topo` + compacción GPU de 3 pasadas)**, **división mágica 32-bit / DCE en `FAST`**, **perfilador GPU opt-in** e interoperabilidad cruzada Rust ↔ C++ verificada y publicada (`v0.10.0`).
 
 `mesh-hybrid` unifica en un único `d3d12.dll` tres capas:
 
@@ -22,7 +22,7 @@ Proxy híbrido de DirectX 12 para ejecutar contenido con **Mesh Shaders** (`Disp
 | `tools/dxil/` | Herramientas de autotest/auditoría del conversor DXIL. |
 | `scripts/` | `build_and_warm.ps1`, `run_benchmark.ps1`, `validate_samples.ps1`, `bench_harness.cpp` y `bench_reference.py`. |
 | `tests/` | Pruebas C++ (`ctest`) y Python (`unittest`). |
-| `docs/` | Arquitectura, contratos de hitos (`HITO5B_CONTRACT.md`, `HITO6_CONTRACT.md`, `HITO6_1_CONTRACT.md`, `HITO7_CONTRACT.md`, `HITO8A_CONTRACT.md`, `HITO8B_CONTRACT.md`) y benchmarks (`BENCHMARK.md`). |
+| `docs/` | Arquitectura, contratos de hitos (`HITO5B_CONTRACT.md`, `HITO6_CONTRACT.md`, `HITO6_1_CONTRACT.md`, `HITO7_CONTRACT.md`, `HITO8A_CONTRACT.md`, `HITO8B_CONTRACT.md`, `HITO9_CONTRACT.md`) y benchmarks (`BENCHMARK.md`). |
 | `refs/` | **No versionado** (solo lectura). Repos de referencia necesarios para el build/validación. |
 
 ## Requisitos
@@ -95,6 +95,9 @@ El proxy se coloca junto al ejecutable del juego (no es necesario renombrar el `
 | `MESH_HYBRID_BARRIER_FUSION` | `auto` | `auto` fusiona barreras UAV/transición en ráfagas de dispatches `FAST` usando el anillo scratch multi-slot; `off` desactiva la fusión. |
 | `MESH_HYBRID_PACKED_ATTR` | `auto` | `auto` empaqueta atributos interpolados comprimibles a FP16 en `FALLBACK` (`PACKED_ATTR`, `0x200`) manteniendo `SV_Position` en `float32`; `off` desactiva el empaquetado. |
 | `MESH_HYBRID_TIER0` | `auto` | `auto` prefiere `FAST`; `force` activa `Tier-0 Direct Pull-VS` (opt-in, solo `DispatchMesh` directo sin compute/scratch/barreras); `off` desactiva Tier-0. |
+| `MESH_HYBRID_TOPO_CACHE` | `auto` | `auto` activa `Tier-0 Indexed` + `TopologyCache` VRAM (`static_topo` perezoso + IB `R16_UINT` persistente compactado); `off` fuerza `FAST` dinámico sin caché de topología. |
+| `MESH_HYBRID_TOPO_CACHE_MB` | `64` | Presupuesto LRU de VRAM para `TopologyCache` (`1..2048` MiB). |
+| `MESH_HYBRID_PROFILE_GPU` | OFF | `1` activa el perfilador GPU opt-in por `ID3D12QueryHeap` (timestamp separados `CS` / barrera UAV→lectura / `VS+PS`, logs `[gpu_prof]`); coste cero en OFF. |
 
 Variables del harness de benchmark (`scripts/bench_harness.cpp`): `HARNESS_DISPATCH_MODE=direct|indirect`, `HARNESS_GRID_X/Y`, `HARNESS_INDEX_SIZE`, `HARNESS_PSO_COUNT=1..32`, `HARNESS_MS_GAME`, `HARNESS_INDIRECT_MAX_COUNT`, `HARNESS_INDIRECT_COUNT_BUFFER`, `HARNESS_INDIRECT_COUNT`, `HARNESS_INDIRECT_ARGS_OFFSET`, `HARNESS_INDIRECT_COUNT_OFFSET`, `HARNESS_INDIRECT_COUNT_HEAP=upload|default`, `HARNESS_INDIRECT_PREFIX_ROOT_CONSTANT`.
 
@@ -106,8 +109,9 @@ Variables del harness de benchmark (`scripts/bench_harness.cpp`): `HARNESS_DISPA
 
 ## Estado y limitaciones conocidas
 
-Los hitos 0-6.1 están implementados, auditados y verificados contra el sample `D3D12MeshletRender`, los samples `MeshletCull`/`DynamicLOD`/`MeshletInstancing` y benchmarks reproducibles (ver `PROGRESS.md`, `docs/HITO5B_CONTRACT.md`, `docs/HITO6_CONTRACT.md`, `docs/HITO6_1_CONTRACT.md` y `docs/BENCHMARK.md`):
+Los hitos 0-9 están implementados, verificados y auditados (Hito 9: auditoría final `verifier` APTO CON OBSERVACIONES; ver `docs/HITO9_CONTRACT.md`) contra el sample `D3D12MeshletRender`, los samples `MeshletCull`/`DynamicLOD`/`MeshletInstancing` y benchmarks reproducibles (ver `PROGRESS.md`, `docs/HITO5B_CONTRACT.md`, `docs/HITO6_CONTRACT.md`, `docs/HITO6_1_CONTRACT.md`, `docs/HITO7_CONTRACT.md`, `docs/HITO8A_CONTRACT.md`, `docs/HITO8B_CONTRACT.md`, `docs/HITO9_CONTRACT.md` y `docs/BENCHMARK.md`):
 
+- **Hito 9 (ABI 11, `v0.10.0`, paridad con Rust `v0.10.0`):** `Tier-0 Indexed` + `TopologyCache` VRAM (LRU 64 MiB, compacción determinista `COMPACT_IB_HLSL` de 3 pasadas con `InterlockedOr` + readback asíncrono 4 B, hit directo `DrawIndexedInstanced` con dirty-tracking e invalidación estricta), `static_topo` (slice SSA/allocas/control-dependence, CBV de cámara excluido, rechazo UAV/atómicos/AS; análisis perezoso con `dxil_parses=0`), división mágica 32-bit `PackFastUdivMagic` + DCE en `FAST` con anillo upload de 32 B, tope L2 de 2 MiB en el anillo scratch y perfilador GPU opt-in (`MESH_HYBRID_PROFILE_GPU=1`). Interop cruzada Rust `v0.10.0` ↔ C++ verificada (`meta_hits=1/1`, `pixel_hash=0xc8ac65937b9d7649`) y 4/4 samples oficiales con `MeshletRender`/`MeshletInstancing` usando `topo_cache` hits. Benchmark 8 modos (`MESH_HYBRID_CAPTURE=0`, `docs/BENCHMARK.md`): `Tier-0 Indexed` **13.00 / 46.81 / 10.41 µs** (`Standard` / `Large` / `MultiDispatch`, paridad con Rust `v0.10.0` en `Large`/`MultiDispatch`), `Dynamic (topo_cache=off)` 16.80 / 59.67 / 11.81 µs y `D3D12MeshletRender` ~460 frames en 8 s (60 fps con `CAPTURE=0`).
 - **Hito 6.1 (ABI 11, `pso_cache.bin` v2):** reducción de `PSO[0]` de 8.677 ms a **1.824 ms (−79.0 %)** gracias a `NullVsBytecode()` precompilado (`standin_ms` −96.5 %) y ruta rápida `PSV0`/`SFI0` sin cargar DXC (`meta_ms` −99.7 %); persistencia de Graphics PSOs (`GfxFast`/`GfxFallback`) en `pso_cache.bin` v2 con sidecar POD seguro `gfx_state.bin`; `ColdStart` `mh_prewarmed` baja a **2.041 / 2.834 / 4.705 ms** (`PsoCount=1/2/4`, 0 rechazados); endurecimiento `ExecuteIndirect(DISPATCH_MESH)` (stand-in hasta 64 args + nuevo modo `IndirectLarge` 27×30 con **−38.61 %** FAST vs FALLBACK) y hooks seguros de `ID3D12PipelineLibrary` (`CreatePipelineLibrary`, `StorePipeline`, `LoadPipeline`).
 - **Hito 6 (ABI 11, sin cambios de formato):** `ExecuteIndirect(DISPATCH_MESH)` completo (firma simple hasta 4096 comandos, prefijos, `pCountBuffer` con pre-pass GPU, caché thread-local, `compacted+prefijos` -> FALLBACK legacy, `maxCount=0` no-op), auto-FAST (`MESH_HYBRID_AUTO_FAST` ON por defecto), FALLBACK perezoso (`fallback_deferred=1`), endurecimiento DXIL de la política NaN y cierre de observaciones M1/B1-B7. `shared/mesh_registry.h` y `tools/registry_schema.py` no cambiaron.
 - **Hito 5B (ABI 11, `cache/translated/v11/`):** índices FAST `R16_UINT` compactos (`INDEX_R16` + `COMPACTED`, `fast_flags=0x1c3`), primitivas vivas con argumentos `DRAW_INDEXED` por grupo (`ExecuteIndirect(DRAW_INDEXED)`).

@@ -83,6 +83,11 @@ struct EmuClOps {
                                               ID3D12Resource*, UINT64, ID3D12Resource*, UINT64) = nullptr;
     void (STDMETHODCALLTYPE* copyBufferRegion)(ID3D12GraphicsCommandList*, ID3D12Resource*, UINT64, ID3D12Resource*,
                                                UINT64, UINT64) = nullptr;
+    // Hito 9 (Hito 6 Rust): callbacks originales sin hook para el profiler GPU
+    // opt-in (MESH_HYBRID_PROFILE_GPU=1).
+    void (STDMETHODCALLTYPE* endQuery)(ID3D12GraphicsCommandList*, ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT) = nullptr;
+    void (STDMETHODCALLTYPE* resolveQueryData)(ID3D12GraphicsCommandList*, ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT,
+                                               UINT, ID3D12Resource*, UINT64) = nullptr;
     HRESULT (STDMETHODCALLTYPE* createBuffer)(ID3D12Device*, D3D12_HEAP_TYPE, UINT64, D3D12_RESOURCE_FLAGS,
                                               D3D12_RESOURCE_STATES, ID3D12Resource**) = nullptr;
     HRESULT (*createCommandSignature)(ID3D12Device*, const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*,

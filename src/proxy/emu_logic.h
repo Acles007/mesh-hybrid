@@ -455,6 +455,12 @@ bool TryAllocScratchSlot(const ScratchSlotAlloc* existing, size_t existingCount,
 std::vector<size_t> PlanCsEmissionOrder(const std::vector<std::pair<uint64_t, uintptr_t>>& keys,
                                         bool hasGameUav);
 
+// Hito 9 (Hito 6 Rust): magia exacta de division unsigned 32 bits para el
+// `VS FAST` sobre dims en el upload ring: devuelve `(s << 20) | m` con
+// `sh = floor(log2(d))`, `s = 16 + sh`, `m = ceil(2^s / d)`, exacta para
+// `0 <= g <= 32767` y `1 <= d <= 65535`. Devuelve 0 si `d == 0 || d > 65535`.
+uint32_t PackFastUdivMagic(uint32_t d) noexcept;
+
 // ---------------------------------------------------------------------------
 // Hito 8B: politicas Tier-0 (MESH_HYBRID_TIER0) y Tier-1 (MESH_HYBRID_PACKED_ATTR).
 // Paridad exacta con refs/mesh-hybrid-rs/crates/mh-emu/src/logic.rs.

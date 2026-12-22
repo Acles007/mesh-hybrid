@@ -140,6 +140,20 @@ struct ClState {
     uint64_t pendingLastStateVer = 0;
     bool hasPendingDispatches = false;
 
+    // Hito 9 (Hito 6 Rust): muestras del profiler GPU opt-in grabadas en esta
+    // CL (MESH_HYBRID_PROFILE_GPU=1). Se recogen en ExecuteCommandLists y se
+    // limpian en Reset.
+    struct ProfSample {
+        uint32_t slot = 0;
+        uint32_t nx = 0;
+        uint32_t ny = 0;
+        uint32_t nz = 0;
+        bool fused = false;
+    };
+    std::vector<ProfSample> profSamples;
+    // Hito 9 (Bloque 2): slots de readback asincrono del TopologyCache.
+    std::vector<uint32_t> topoRbSlots;
+
     void bump() { ++stateVer; }
 
     void emuDirtyReset() noexcept;
@@ -170,6 +184,8 @@ struct ClState {
         emuTouchedNorm = false;
         emuTouchedDrawRec = false;
         clearPendingDispatches();
+        profSamples.clear();
+        topoRbSlots.clear();
         emuDirtyReset();
     }
 };
