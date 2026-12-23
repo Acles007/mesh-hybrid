@@ -40,6 +40,168 @@
 
 namespace mh::emu {
 
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.6 (paridad Rust v0.10.7): trazas opt-in de root signature /
+// bindings (MESH_HYBRID_TRACE_ROOTS=1). Apagado: una carga atomica + rama.
+// ---------------------------------------------------------------------------
+namespace {
+
+std::atomic<int> g_traceRootsState{0};  // 0 = sin resolver, 1 = off, 2 = on
+std::mutex g_traceRootsMu;
+
+bool ParseTraceRootsEnvValue(const char* raw) noexcept {
+    if (!raw) return false;
+    const char* b = raw;
+    const char* e = raw + std::strlen(raw);
+    while (b < e && (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n')) ++b;
+    while (e > b && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) --e;
+    const size_t n = static_cast<size_t>(e - b);
+    if (n == 1 && b[0] == '1') return true;
+    if (n == 4 && (b[0] == 't' || b[0] == 'T') && (b[1] == 'r' || b[1] == 'R') &&
+        (b[2] == 'u' || b[2] == 'U') && (b[3] == 'e' || b[3] == 'E')) {
+        return true;
+    }
+    return false;
+}
+
+std::string JsonEscapeSimple(const char* s) {
+    std::string out;
+    if (!s) return out;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+        const unsigned char c = *p;
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20 || c == 0x7f)
+                out.push_back(' ');
+            else
+                out.push_back(static_cast<char>(c));
+            break;
+        }
+    }
+    return out;
+}
+
+void TraceRootsWriteLine(const std::string& line) noexcept {
+    if (!TraceRootsEnabled()) return;
+    try {
+        const std::wstring& logDir = mh::LogDir();
+        if (logDir.empty()) return;
+        CreateDirectoryW(logDir.c_str(), nullptr);
+        const std::wstring path = logDir + L"\\capture.jsonl";
+        std::lock_guard<std::mutex> lk(mh::CaptureFileMutex());
+        HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+        size_t off = 0;
+        while (off < line.size()) {
+            DWORD wrote = 0;
+            if (!WriteFile(h, line.data() + off, static_cast<DWORD>(line.size() - off), &wrote, nullptr) ||
+                wrote == 0)
+                break;
+            off += wrote;
+        }
+        CloseHandle(h);
+    } catch (...) {
+    }
+}
+
+}  // namespace
+
+bool TraceRootsEnabled() noexcept {
+    int s = g_traceRootsState.load(std::memory_order_acquire);
+    if (s != 0) return s == 2;
+    try {
+        std::lock_guard<std::mutex> lk(g_traceRootsMu);
+        s = g_traceRootsState.load(std::memory_order_relaxed);
+        if (s == 0) {
+            char v[64]{};
+            const DWORD n = GetEnvironmentVariableA("MESH_HYBRID_TRACE_ROOTS", v, static_cast<DWORD>(sizeof v));
+            bool on = false;
+            if (n > 0 && static_cast<size_t>(n) < sizeof v) {
+                v[n] = '\0';
+                on = ParseTraceRootsEnvValue(v);
+            }
+            s = on ? 2 : 1;
+            g_traceRootsState.store(s, std::memory_order_release);
+        }
+        return s == 2;
+    } catch (...) {
+        return false;
+    }
+}
+
+void ResetTraceRootsStateForTest() noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(g_traceRootsMu);
+        g_traceRootsState.store(0, std::memory_order_release);
+    } catch (...) {
+    }
+}
+
+void TraceRootsEvent(const char* event, const std::string& detail) noexcept {
+    if (!TraceRootsEnabled() || !event) return;
+    try {
+        const std::string e = JsonEscapeSimple(event);
+        const std::string d = JsonEscapeSimple(detail.c_str());
+        std::string line;
+        line.reserve(64 + e.size() + d.size());
+        line += "{\"type\":\"roots_trace\",\"event\":\"";
+        line += e;
+        line += "\",\"detail\":\"";
+        line += d;
+        line += "\"}\n";
+        TraceRootsWriteLine(line);
+    } catch (...) {
+    }
+}
+
+void TraceClRsEvent(uintptr_t cl, const char* event, bool graphics, uintptr_t rs) noexcept {
+    if (!TraceRootsEnabled()) return;
+    try {
+        char detail[128];
+        const int n = std::snprintf(detail, sizeof detail, "cl=0x%llx graphics=%d rs=0x%llx",
+                                    static_cast<unsigned long long>(cl), graphics ? 1 : 0,
+                                    static_cast<unsigned long long>(rs));
+        if (n <= 0 || n >= static_cast<int>(sizeof detail)) return;
+        TraceRootsEvent(event, std::string(detail, static_cast<size_t>(n)));
+    } catch (...) {
+    }
+}
+
+void TraceHostRootParam(bool graphics, UINT idx, const char* kind, uintptr_t cl) noexcept {
+    if (!TraceRootsEnabled()) return;
+    try {
+        char detail[192];
+        const int n = std::snprintf(detail, sizeof detail, "cl=0x%llx graphics=%d root_param=%u kind=%s",
+                                    static_cast<unsigned long long>(cl), graphics ? 1 : 0,
+                                    static_cast<unsigned>(idx), kind ? kind : "");
+        if (n <= 0 || n >= static_cast<int>(sizeof detail)) return;
+        TraceRootsEvent("host_root_param", std::string(detail, static_cast<size_t>(n)));
+    } catch (...) {
+    }
+}
+
+void TraceRootParam(uintptr_t cl, bool graphics, UINT idx, uint32_t value, const char* kind) noexcept {
+    if (!TraceRootsEnabled()) return;
+    try {
+        char detail[224];
+        const int n = std::snprintf(detail, sizeof detail,
+                                    "cl=0x%llx graphics=%d root_param=%u value=0x%x kind=%s",
+                                    static_cast<unsigned long long>(cl), graphics ? 1 : 0,
+                                    static_cast<unsigned>(idx), static_cast<unsigned>(value),
+                                    kind ? kind : "");
+        if (n <= 0 || n >= static_cast<int>(sizeof detail)) return;
+        TraceRootsEvent("host_root_param", std::string(detail, static_cast<size_t>(n)));
+    } catch (...) {
+    }
+}
+
 // Verificacion de constantes contra d3d12.h (SDK 10.0.26100).
 static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT) == 0x1u,
               "ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT == 0x1");
@@ -1108,6 +1270,12 @@ bool SyntheticStandinEnabled() noexcept {
 // ---------------------------------------------------------------------------
 // Command list ops helpers
 // ---------------------------------------------------------------------------
+inline void TraceRsEvent(ID3D12GraphicsCommandList* cl, const char* event, bool graphics, const void* rs) {
+    if (TraceRootsEnabled()) {
+        TraceClRsEvent(reinterpret_cast<uintptr_t>(cl), event, graphics, reinterpret_cast<uintptr_t>(rs));
+    }
+}
+
 void BindRootArgsImpl(ID3D12GraphicsCommandList* cl, const EmuClOps& ops, const track::BindState& b, bool graphics,
                       const std::vector<int32_t>* map = nullptr) {
     for (size_t i = 0; i < b.args.size(); ++i) {
@@ -1117,38 +1285,74 @@ void BindRootArgsImpl(ID3D12GraphicsCommandList* cl, const EmuClOps& ops, const 
             idx = static_cast<UINT>((*map)[i]);
         }
         const track::RootArg& a = b.args[i];
+        if (a.kind == track::RootArg::None) continue;
+        if (TraceRootsEnabled()) {
+            const char* kind = "none";
+            switch (a.kind) {
+            case track::RootArg::Table: kind = "table"; break;
+            case track::RootArg::Consts: kind = "consts"; break;
+            case track::RootArg::Cbv: kind = "cbv"; break;
+            case track::RootArg::Srv: kind = "srv"; break;
+            case track::RootArg::Uav: kind = "uav"; break;
+            default: break;
+            }
+            char detail[160];
+            const int n = std::snprintf(detail, sizeof detail, "cl=0x%llx graphics=%d root_param=%u kind=%s",
+                                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cl)),
+                                        graphics ? 1 : 0, static_cast<unsigned>(idx), kind);
+            if (n > 0 && n < static_cast<int>(sizeof detail)) {
+                TraceRootsEvent("bind_root_arg", std::string(detail, static_cast<size_t>(n)));
+            }
+        }
         switch (a.kind) {
         case track::RootArg::Table:
-            if (graphics)
-                ops.setGraphicsRootDescriptorTable(cl, idx, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
-            else
-                ops.setComputeRootDescriptorTable(cl, idx, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
+            if (graphics) {
+                if (ops.setGraphicsRootDescriptorTable)
+                    ops.setGraphicsRootDescriptorTable(cl, idx, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
+            } else {
+                if (ops.setComputeRootDescriptorTable)
+                    ops.setComputeRootDescriptorTable(cl, idx, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
+            }
             break;
         case track::RootArg::Consts:
             if (!a.consts.empty() && a.consts.size() <= 64) {
-                if (graphics)
-                    ops.setGraphicsRoot32BitConstants(cl, idx, static_cast<UINT>(a.consts.size()), a.consts.data(), 0);
-                else
-                    ops.setComputeRoot32BitConstants(cl, idx, static_cast<UINT>(a.consts.size()), a.consts.data(), 0);
+                if (graphics) {
+                    if (ops.setGraphicsRoot32BitConstants)
+                        ops.setGraphicsRoot32BitConstants(cl, idx, static_cast<UINT>(a.consts.size()),
+                                                          a.consts.data(), 0);
+                } else {
+                    if (ops.setComputeRoot32BitConstants)
+                        ops.setComputeRoot32BitConstants(cl, idx, static_cast<UINT>(a.consts.size()),
+                                                         a.consts.data(), 0);
+                }
             }
             break;
         case track::RootArg::Cbv:
-            if (graphics)
-                ops.setGraphicsRootConstantBufferView(cl, idx, a.value);
-            else
-                ops.setComputeRootConstantBufferView(cl, idx, a.value);
+            if (graphics) {
+                if (ops.setGraphicsRootConstantBufferView)
+                    ops.setGraphicsRootConstantBufferView(cl, idx, a.value);
+            } else {
+                if (ops.setComputeRootConstantBufferView)
+                    ops.setComputeRootConstantBufferView(cl, idx, a.value);
+            }
             break;
         case track::RootArg::Srv:
-            if (graphics)
-                ops.setGraphicsRootShaderResourceView(cl, idx, a.value);
-            else
-                ops.setComputeRootShaderResourceView(cl, idx, a.value);
+            if (graphics) {
+                if (ops.setGraphicsRootShaderResourceView)
+                    ops.setGraphicsRootShaderResourceView(cl, idx, a.value);
+            } else {
+                if (ops.setComputeRootShaderResourceView)
+                    ops.setComputeRootShaderResourceView(cl, idx, a.value);
+            }
             break;
         case track::RootArg::Uav:
-            if (graphics)
-                ops.setGraphicsRootUnorderedAccessView(cl, idx, a.value);
-            else
-                ops.setComputeRootUnorderedAccessView(cl, idx, a.value);
+            if (graphics) {
+                if (ops.setGraphicsRootUnorderedAccessView)
+                    ops.setGraphicsRootUnorderedAccessView(cl, idx, a.value);
+            } else {
+                if (ops.setComputeRootUnorderedAccessView)
+                    ops.setComputeRootUnorderedAccessView(cl, idx, a.value);
+            }
             break;
         default: break;
         }
@@ -4795,6 +4999,12 @@ void FlushPendingDispatchesLocked(ID3D12GraphicsCommandList* cl, track::ClState&
         return;
     }
 
+    // Hotfix v0.10.6 (paridad Rust v0.10.7): la emulacion va a mutar estado
+    // compute y graphics del driver.
+    track::SetEmuActive(s, true);
+    s.compute_state_dirty = true;
+    s.graphics_state_dirty = true;
+
     bool uniformBs = true;
     for (size_t i = 1; i < batch.size(); ++i) {
         if (batch[i].hasGfxArgsOverride) {
@@ -4872,6 +5082,8 @@ void FlushPendingDispatchesLocked(ID3D12GraphicsCommandList* cl, track::ClState&
         const auto& it = batch[idx];
         if (boundCmpRs != it.computeRs) {
             ops.setComputeRootSignature(cl, static_cast<ID3D12RootSignature*>(it.computeRs));
+            s.compute_state_dirty = true;
+            TraceRsEvent(cl, "emu_cs_rs", false, it.computeRs);
             boundCmpRs = it.computeRs;
             boundCmpArgsVer = 0u;
             boundCmpOffValid = false;
@@ -4931,6 +5143,8 @@ void FlushPendingDispatchesLocked(ID3D12GraphicsCommandList* cl, track::ClState&
         const bool rsChanged = (boundGfxRs != it.gfxRs);
         if (rsChanged) {
             ops.setGraphicsRootSignature(cl, static_cast<ID3D12RootSignature*>(it.gfxRs));
+            s.graphics_state_dirty = true;
+            TraceRsEvent(cl, "emu_gfx_rs", true, it.gfxRs);
             boundGfxRs = it.gfxRs;
             boundGfxArgsVer = 0u;
             boundGfxOffValid = false;
@@ -5067,6 +5281,170 @@ void FlushEmuStateIfActive(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) n
             ops.setComputeRootSignature(cl, nullptr);
         }
         s->emuDirtyReset();
+    } catch (...) {
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.6 (paridad Rust v0.10.7): restauracion/preparacion del estado
+// del host cuando la emulacion muto el driver (root signature, bindings, PSO,
+// index buffer, topologia). Los hooks llaman a estas funciones antes de
+// trackear y reenviar la llamada del host al driver.
+// ---------------------------------------------------------------------------
+void RestoreHostComputeStateIfDirty(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept {
+    if (!cl) return;
+    try {
+        auto s = track::FindClState(cl);
+        if (!s || !s->compute_state_dirty) return;
+        if (!ops.setComputeRootSignature) {
+            // Sin setter de RS compute no se puede restaurar: dejar el flag
+            // dirty para que una llamada posterior con ops completos recupere.
+            return;
+        }
+        if (TraceRootsEnabled()) {
+            char detail[224];
+            const int n = std::snprintf(
+                detail, sizeof detail,
+                "cl=0x%llx cmp_rs=0x%llx pso=0x%llx pso_emu=%s gfx_dirty=%d pending=%llu",
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cl)),
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(s->cmp.rs)),
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(s->pso)),
+                IsEmuPso(s->pso) ? "true" : "false", s->graphics_state_dirty ? 1 : 0,
+                static_cast<unsigned long long>(s->pendingDispatches.size()));
+            if (n > 0 && n < static_cast<int>(sizeof detail)) {
+                TraceRootsEvent("restore_compute", std::string(detail, static_cast<size_t>(n)));
+            }
+        }
+        if (ops.setPipelineState && s->pso && !IsEmuPso(s->pso)) {
+            ops.setPipelineState(cl, static_cast<ID3D12PipelineState*>(s->pso));
+        }
+        if (s->cmp.rs) {
+            ops.setComputeRootSignature(cl, static_cast<ID3D12RootSignature*>(s->cmp.rs));
+            BindRootArgsImpl(cl, ops, s->cmp, false);
+        } else {
+            ops.setComputeRootSignature(cl, nullptr);
+        }
+        s->compute_state_dirty = false;
+        s->emuBoundComputeRs = nullptr;
+        s->emuBoundOffValid = false;
+        if (!s->graphics_state_dirty && !s->compute_state_dirty && s->pendingDispatches.empty()) {
+            track::SetEmuActive(*s, false);
+        }
+    } catch (...) {
+    }
+}
+
+void RestoreHostGraphicsStateIfDirty(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept {
+    if (!cl) return;
+    try {
+        auto s = track::FindClState(cl);
+        if (!s || !s->graphics_state_dirty) return;
+        if (!ops.setGraphicsRootSignature || !ops.iasetIndexBuffer || !ops.iasetPrimitiveTopology) return;
+        if (TraceRootsEnabled()) {
+            char detail[256];
+            const int n = std::snprintf(
+                detail, sizeof detail,
+                "cl=0x%llx gfx_rs=0x%llx pso=0x%llx pso_emu=%s topo=%u has_ib=%d cmp_dirty=%d pending=%llu",
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cl)),
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(s->gfx.rs)),
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(s->pso)),
+                IsEmuPso(s->pso) ? "true" : "false", static_cast<unsigned>(s->topo), s->hasIb ? 1 : 0,
+                s->compute_state_dirty ? 1 : 0,
+                static_cast<unsigned long long>(s->pendingDispatches.size()));
+            if (n > 0 && n < static_cast<int>(sizeof detail)) {
+                TraceRootsEvent("restore_graphics", std::string(detail, static_cast<size_t>(n)));
+            }
+        }
+        if (ops.setPipelineState && s->pso && !IsEmuPso(s->pso)) {
+            ops.setPipelineState(cl, static_cast<ID3D12PipelineState*>(s->pso));
+        }
+        if (s->gfx.rs) {
+            ops.setGraphicsRootSignature(cl, static_cast<ID3D12RootSignature*>(s->gfx.rs));
+            BindRootArgsImpl(cl, ops, s->gfx, true);
+        } else {
+            ops.setGraphicsRootSignature(cl, nullptr);
+        }
+        if (s->hasIb)
+            ops.iasetIndexBuffer(cl, &s->ib);
+        else
+            ops.iasetIndexBuffer(cl, nullptr);
+        ops.iasetPrimitiveTopology(cl, static_cast<D3D12_PRIMITIVE_TOPOLOGY>(s->topo));
+        s->graphics_state_dirty = false;
+        s->emuBoundGfxRs = nullptr;
+        s->emuBoundArgsVer = 0;
+        s->emuBoundOffValid = false;
+        if (!s->graphics_state_dirty && !s->compute_state_dirty && s->pendingDispatches.empty()) {
+            track::SetEmuActive(*s, false);
+        }
+    } catch (...) {
+    }
+}
+
+void PrepareNewComputeRootSignature(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept {
+    if (!cl) return;
+    try {
+        auto s = track::FindClState(cl);
+        if (!s || !s->compute_state_dirty) return;
+        if (TraceRootsEnabled()) {
+            char detail[224];
+            const int n = std::snprintf(
+                detail, sizeof detail, "cl=0x%llx pso=0x%llx pso_emu=%s gfx_dirty=%d pending=%llu",
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cl)),
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(s->pso)),
+                IsEmuPso(s->pso) ? "true" : "false", s->graphics_state_dirty ? 1 : 0,
+                static_cast<unsigned long long>(s->pendingDispatches.size()));
+            if (n > 0 && n < static_cast<int>(sizeof detail)) {
+                TraceRootsEvent("prepare_new_cs_rs", std::string(detail, static_cast<size_t>(n)));
+            }
+        }
+        if (ops.setPipelineState && s->pso && !IsEmuPso(s->pso)) {
+            ops.setPipelineState(cl, static_cast<ID3D12PipelineState*>(s->pso));
+        }
+        s->compute_state_dirty = false;
+        s->emuBoundComputeRs = nullptr;
+        s->emuBoundOffValid = false;
+        if (!s->graphics_state_dirty && !s->compute_state_dirty && s->pendingDispatches.empty()) {
+            track::SetEmuActive(*s, false);
+        }
+    } catch (...) {
+    }
+}
+
+void PrepareNewGraphicsRootSignature(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept {
+    if (!cl) return;
+    try {
+        auto s = track::FindClState(cl);
+        if (!s || !s->graphics_state_dirty) return;
+        if (!ops.iasetIndexBuffer || !ops.iasetPrimitiveTopology) return;
+        if (TraceRootsEnabled()) {
+            char detail[256];
+            const int n = std::snprintf(
+                detail, sizeof detail,
+                "cl=0x%llx pso=0x%llx pso_emu=%s topo=%u has_ib=%d cmp_dirty=%d pending=%llu",
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cl)),
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(s->pso)),
+                IsEmuPso(s->pso) ? "true" : "false", static_cast<unsigned>(s->topo), s->hasIb ? 1 : 0,
+                s->compute_state_dirty ? 1 : 0,
+                static_cast<unsigned long long>(s->pendingDispatches.size()));
+            if (n > 0 && n < static_cast<int>(sizeof detail)) {
+                TraceRootsEvent("prepare_new_gfx_rs", std::string(detail, static_cast<size_t>(n)));
+            }
+        }
+        if (ops.setPipelineState && s->pso && !IsEmuPso(s->pso)) {
+            ops.setPipelineState(cl, static_cast<ID3D12PipelineState*>(s->pso));
+        }
+        if (s->hasIb)
+            ops.iasetIndexBuffer(cl, &s->ib);
+        else
+            ops.iasetIndexBuffer(cl, nullptr);
+        ops.iasetPrimitiveTopology(cl, static_cast<D3D12_PRIMITIVE_TOPOLOGY>(s->topo));
+        s->graphics_state_dirty = false;
+        s->emuBoundGfxRs = nullptr;
+        s->emuBoundArgsVer = 0;
+        s->emuBoundOffValid = false;
+        if (!s->graphics_state_dirty && !s->compute_state_dirty && s->pendingDispatches.empty()) {
+            track::SetEmuActive(*s, false);
+        }
     } catch (...) {
     }
 }
@@ -5868,10 +6246,14 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         offVa = UploadSlotVa(dp->uploadVA, slotId);
                                     }
                                     track::SetEmuActive(*s, true);
+                                    s->compute_state_dirty = true;
+                                    s->graphics_state_dirty = true;
                                     if (needRsArgs) {
                                         ops.setComputeRootSignature(cl, e->computeRs);
+                                        TraceRsEvent(cl, "emu_cs_rs", false, e->computeRs);
                                         BindRootArgsImpl(cl, ops, s->gfx, false, e->computeParamMap.get());
                                         ops.setGraphicsRootSignature(cl, e->gfxRs);
+                                        TraceRsEvent(cl, "emu_gfx_rs", true, e->gfxRs);
                                         BindRootArgsImpl(cl, ops, s->gfx, true, e->gfxParamMap.get());
                                         s->emuBoundComputeRs = e->computeRs;
                                         s->emuBoundGfxRs = e->gfxRs;
@@ -6036,8 +6418,10 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                             needGfxRs || !s->emuBoundOffValid ||
                                             std::memcmp(s->emuBoundOff, off6, sizeof(off6)) != 0;
                                         track::SetEmuActive(*s, true);
+                                        s->graphics_state_dirty = true;
                                         if (needGfxRs) {
                                             ops.setGraphicsRootSignature(cl, e->gfxRs);
+                                            TraceRsEvent(cl, "emu_gfx_rs", true, e->gfxRs);
                                             s->emuBoundGfxRs = e->gfxRs;
                                         }
                                         if (needGfxRs || needOff) {
@@ -6184,10 +6568,13 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     }
                                     s->emuDevice = dp->key;
                                     track::SetEmuActive(*s, true);
+                                    s->compute_state_dirty = true;
+                                    s->graphics_state_dirty = true;
                                     std::optional<uint32_t> resolvedCnt;
                                     std::optional<TopoRbHandle> pendingRb;
 
                                     ops.setComputeRootSignature(cl, e->computeRs);
+                                    TraceRsEvent(cl, "emu_cs_rs", false, e->computeRs);
                                     BindRootArgsImpl(cl, ops, s->gfx, false, e->computeParamMap.get());
                                     ops.setPipelineState(cl, vCs);
                                     ops.setComputeRootShaderResourceView(
@@ -6240,6 +6627,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                                              static_cast<UINT>(argsOff),
                                                              static_cast<UINT>(blocksOff)};
                                         ops.setComputeRootSignature(cl, compRs);
+                                        TraceRsEvent(cl, "compactor_rs", false, compRs);
                                         ops.setComputeRoot32BitConstants(cl, 0, 4, cfg, 0);
                                         ops.setComputeRootShaderResourceView(cl, 1, scratchVA);
                                         ops.setComputeRootUnorderedAccessView(cl, 2, ibVa);
@@ -6287,6 +6675,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
 
                                     // Draw grafico en el frame MISS.
                                     ops.setGraphicsRootSignature(cl, e->gfxRs);
+                                    TraceRsEvent(cl, "emu_gfx_rs", true, e->gfxRs);
                                     BindRootArgsImpl(cl, ops, s->gfx, true, e->gfxParamMap.get());
                                     ops.setGraphicsRootShaderResourceView(
                                         cl, static_cast<UINT>(e->emuArgsGfx), dimsVa);
@@ -6656,6 +7045,8 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                         s->pendingAllocs.push_back(slotAlloc);
                         s->pendingDispatches.push_back(std::move(pd));
                         track::SetEmuActive(*s, true);
+                        s->compute_state_dirty = true;
+                        s->graphics_state_dirty = true;
                         track::SetHasPendingDispatches(*s, true);
                     }
                 }
@@ -6681,8 +7072,11 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                             s->emuBoundIbSize != v.idxRegion ||
                             s->emuBoundIbFmt != static_cast<uint32_t>(ibFmt);
         track::SetEmuActive(*s, true);
+        s->compute_state_dirty = true;
+        s->graphics_state_dirty = true;
         if (needComputeRs) {
             ops.setComputeRootSignature(cl, e->computeRs);
+            TraceRsEvent(cl, "emu_cs_rs", false, e->computeRs);
             s->emuBoundComputeRs = e->computeRs;
             s->emuBoundOffValid = false;
         }
@@ -6694,6 +7088,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
         }
         if (needGfxRs) {
             ops.setGraphicsRootSignature(cl, e->gfxRs);
+            TraceRsEvent(cl, "emu_gfx_rs", true, e->gfxRs);
             s->emuBoundGfxRs = e->gfxRs;
             s->emuBoundOffValid = false;
         }
@@ -7518,6 +7913,7 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
         ScopedTransitionRestore countSrvRestore;
         if (countBuf) {
             track::SetEmuActive(*s, true);
+            s->compute_state_dirty = true;
             s->emuBoundComputeRs = nullptr;
             s->emuBoundArgsVer = 0;
             s->emuBoundOffValid = false;
@@ -7557,6 +7953,7 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                 ops.resourceBarrier(cl, 1, &ub);
             }
             ops.setComputeRootSignature(cl, dp->countPrepRs.Get());
+            TraceRsEvent(cl, "emu_cs_rs", false, dp->countPrepRs.Get());
             ops.setPipelineState(cl, dp->countPrepPso.Get());
             ops.setComputeRootShaderResourceView(cl, 1, argsVA0 + argsOff);
             ops.setComputeRootShaderResourceView(cl, 2, countVA0 + countOff);
@@ -7618,8 +8015,11 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                             s->emuBoundIbSize != v.idxRegion ||
                             s->emuBoundIbFmt != static_cast<uint32_t>(ibFmt);
         track::SetEmuActive(*s, true);
+        s->compute_state_dirty = true;
+        s->graphics_state_dirty = true;
         if (needComputeRs) {
             ops.setComputeRootSignature(cl, e->computeRs);
+            TraceRsEvent(cl, "emu_cs_rs", false, e->computeRs);
             s->emuBoundComputeRs = e->computeRs;
             s->emuBoundOffValid = false;
         }
@@ -7631,6 +8031,7 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
         }
         if (needGfxRs) {
             ops.setGraphicsRootSignature(cl, e->gfxRs);
+            TraceRsEvent(cl, "emu_gfx_rs", true, e->gfxRs);
             s->emuBoundGfxRs = e->gfxRs;
             s->emuBoundOffValid = false;
         }

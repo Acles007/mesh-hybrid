@@ -1918,8 +1918,31 @@ inline void MaybeFlushPending(ID3D12GraphicsCommandList* self) {
     }
 }
 
+// Hotfix v0.10.6 (paridad Rust v0.10.7): restaura el estado del host cuando
+// la emulacion dejo dirty compute y/o graphics antes de trackear/reenviar.
+inline void RestoreHostStateIfEmuActive(ID3D12GraphicsCommandList* self, bool graphics, bool compute) {
+    if (!self || !mh::track::AnyEmuActive()) return;
+    const mh::emu::EmuClOps ops = GetClOpsCached(self);
+    if (compute) mh::emu::RestoreHostComputeStateIfDirty(self, ops);
+    if (graphics) mh::emu::RestoreHostGraphicsStateIfDirty(self, ops);
+}
+
+inline void TraceHostRoot(bool graphics, UINT idx, const char* kind, ID3D12GraphicsCommandList* cl) {
+    if (mh::emu::TraceRootsEnabled()) {
+        mh::emu::TraceHostRootParam(graphics, idx, kind, reinterpret_cast<uintptr_t>(cl));
+    }
+}
+
+inline void TraceHostRootSignature(ID3D12GraphicsCommandList* cl, bool graphics, ID3D12RootSignature* rs) {
+    if (mh::emu::TraceRootsEnabled()) {
+        mh::emu::TraceClRsEvent(reinterpret_cast<uintptr_t>(cl), graphics ? "host_gfx_rs" : "host_cs_rs",
+                                graphics, reinterpret_cast<uintptr_t>(rs));
+    }
+}
+
 HRESULT STDMETHODCALLTYPE Hk_ClClose(ID3D12GraphicsCommandList* self) {
     MaybeFlushPending(self);
+    RestoreHostStateIfEmuActive(self, true, true);
     const bool trace = TraceClEnabled();
     const uintptr_t beforeVt = trace ? reinterpret_cast<uintptr_t>(VtablePtrOf(self)) : 0u;
     auto o = ORIG(t_clClose, self, decltype(&Hk_ClClose));
@@ -2017,7 +2040,10 @@ void STDMETHODCALLTYPE Hk_ClClearState(ID3D12GraphicsCommandList* self, ID3D12Pi
 
 void STDMETHODCALLTYPE Hk_ClSetPipelineState(ID3D12GraphicsCommandList* self, ID3D12PipelineState* pPipelineState) {
     const bool isEmu = (pPipelineState != nullptr) && mh::emu::IsEmuPso(pPipelineState);
-    if (!isEmu) MaybeFlushPending(self);
+    if (!isEmu) {
+        MaybeFlushPending(self);
+        RestoreHostStateIfEmuActive(self, true, true);
+    }
     mh::track::OnCmdSetPso(self, pPipelineState);
     if (!mh::emu::ShouldForwardSetPipelineState(isEmu) && g_emuForceForwardSetPso == 0) {
         return;  // PSOs emulados/stand-in nunca se enlazan directamente en GPU.
@@ -2127,6 +2153,7 @@ void STDMETHODCALLTYPE Hk_ClExecuteBundle(ID3D12GraphicsCommandList* self, ID3D1
 void STDMETHODCALLTYPE Hk_ClSetDescriptorHeaps(ID3D12GraphicsCommandList* self, UINT NumDescriptorHeaps,
                                                ID3D12DescriptorHeap* const* ppDescriptorHeaps) {
     MaybeFlushPending(self);
+    RestoreHostStateIfEmuActive(self, true, true);
     auto o = ORIG(t_clSetDescriptorHeaps, self, decltype(&Hk_ClSetDescriptorHeaps));
     if (!o) return;
     o(self, NumDescriptorHeaps, ppDescriptorHeaps);
@@ -2223,10 +2250,12 @@ void STDMETHODCALLTYPE Hk_ClEndRenderPass(ID3D12GraphicsCommandList4* self) {
 
 void STDMETHODCALLTYPE Hk_ClIASetPrimitiveTopology(ID3D12GraphicsCommandList* self,
                                                    D3D12_PRIMITIVE_TOPOLOGY Topology) {
+    MaybeFlushPending(self);
+    RestoreHostStateIfEmuActive(self, true, false);
+    mh::track::OnCmdTopology(self, Topology);
     auto o = ORIG(t_clIASetPrimitiveTopology, self, decltype(&Hk_ClIASetPrimitiveTopology));
     if (!o) return;
     o(self, Topology);
-    mh::track::OnCmdTopology(self, Topology);
 }
 
 void STDMETHODCALLTYPE Hk_ClResourceBarrier(ID3D12GraphicsCommandList* self, UINT NumBarriers,
@@ -2311,119 +2340,172 @@ void STDMETHODCALLTYPE Hk_ClBarrier(ID3D12GraphicsCommandList7* self, UINT NumBa
 
 void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(ID3D12GraphicsCommandList* self,
                                                      ID3D12RootSignature* pRootSignature) {
+    MaybeFlushPending(self);
+    TraceHostRootSignature(self, true, pRootSignature);
+    if (mh::track::AnyEmuActive()) {
+        const mh::emu::EmuClOps ops = GetClOpsCached(self);
+        mh::emu::PrepareNewGraphicsRootSignature(self, ops);
+    }
+    mh::track::OnCmdSetRootSignature(self, true, pRootSignature);
     auto o = ORIG(t_clSetGraphicsRootSignature, self, decltype(&Hk_ClSetGraphicsRootSignature));
     if (!o) return;
     o(self, pRootSignature);
-    mh::track::OnCmdSetRootSignature(self, true, pRootSignature);
 }
 
 void STDMETHODCALLTYPE Hk_ClSetComputeRootSignature(ID3D12GraphicsCommandList* self,
                                                     ID3D12RootSignature* pRootSignature) {
     MaybeFlushPending(self);
+    TraceHostRootSignature(self, false, pRootSignature);
+    if (mh::track::AnyEmuActive()) {
+        const mh::emu::EmuClOps ops = GetClOpsCached(self);
+        mh::emu::PrepareNewComputeRootSignature(self, ops);
+    }
+    mh::track::OnCmdSetRootSignature(self, false, pRootSignature);
     auto o = ORIG(t_clSetComputeRootSignature, self, decltype(&Hk_ClSetComputeRootSignature));
     if (!o) return;
     o(self, pRootSignature);
-    mh::track::OnCmdSetRootSignature(self, false, pRootSignature);
 }
 
 void STDMETHODCALLTYPE Hk_CSetTable(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                     D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+    MaybeFlushPending(self);
+    TraceHostRoot(false, RootParameterIndex, "SetComputeRootDescriptorTable", self);
+    RestoreHostStateIfEmuActive(self, false, true);
+    mh::track::OnCmdRootTable(self, false, RootParameterIndex, (uint64_t)BaseDescriptor.ptr);
     auto o = ORIG(t_clSetRoot[0], self, decltype(&Hk_CSetTable));
     if (!o) return;
     o(self, RootParameterIndex, BaseDescriptor);
-    mh::track::OnCmdRootTable(self, false, RootParameterIndex, (uint64_t)BaseDescriptor.ptr);
 }
 void STDMETHODCALLTYPE Hk_GSetTable(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                     D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+    MaybeFlushPending(self);
+    TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootDescriptorTable", self);
+    RestoreHostStateIfEmuActive(self, true, false);
+    mh::track::OnCmdRootTable(self, true, RootParameterIndex, (uint64_t)BaseDescriptor.ptr);
     auto o = ORIG(t_clSetRoot[1], self, decltype(&Hk_GSetTable));
     if (!o) return;
     o(self, RootParameterIndex, BaseDescriptor);
-    mh::track::OnCmdRootTable(self, true, RootParameterIndex, (uint64_t)BaseDescriptor.ptr);
 }
 void STDMETHODCALLTYPE Hk_CSetC1(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT SrcData,
                                  UINT DestOffsetIn32BitValues) {
+    MaybeFlushPending(self);
+    TraceHostRoot(false, RootParameterIndex, "SetComputeRoot32BitConstant", self);
+    RestoreHostStateIfEmuActive(self, false, true);
+    mh::track::OnCmdRootConst1(self, false, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
     auto o = ORIG(t_clSetRoot[2], self, decltype(&Hk_CSetC1));
     if (!o) return;
     o(self, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
-    mh::track::OnCmdRootConst1(self, false, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
 }
 void STDMETHODCALLTYPE Hk_GSetC1(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT SrcData,
                                  UINT DestOffsetIn32BitValues) {
+    MaybeFlushPending(self);
+    TraceHostRoot(true, RootParameterIndex, "SetGraphicsRoot32BitConstant", self);
+    RestoreHostStateIfEmuActive(self, true, false);
+    mh::track::OnCmdRootConst1(self, true, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
     auto o = ORIG(t_clSetRoot[3], self, decltype(&Hk_GSetC1));
     if (!o) return;
     o(self, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
-    mh::track::OnCmdRootConst1(self, true, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
 }
 void STDMETHODCALLTYPE Hk_CSetCN(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT Num32BitValuesToSet,
                                  const void* pSrcData, UINT DestOffsetIn32BitValues) {
+    MaybeFlushPending(self);
+    TraceHostRoot(false, RootParameterIndex, "SetComputeRoot32BitConstants", self);
+    RestoreHostStateIfEmuActive(self, false, true);
+    mh::track::OnCmdRootConstN(self, false, RootParameterIndex, Num32BitValuesToSet, pSrcData,
+                               DestOffsetIn32BitValues);
     auto o = ORIG(t_clSetRoot[4], self, decltype(&Hk_CSetCN));
     if (!o) return;
     o(self, RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
-    mh::track::OnCmdRootConstN(self, false, RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
 }
 void STDMETHODCALLTYPE Hk_GSetCN(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT Num32BitValuesToSet,
                                  const void* pSrcData, UINT DestOffsetIn32BitValues) {
+    MaybeFlushPending(self);
+    TraceHostRoot(true, RootParameterIndex, "SetGraphicsRoot32BitConstants", self);
+    RestoreHostStateIfEmuActive(self, true, false);
+    mh::track::OnCmdRootConstN(self, true, RootParameterIndex, Num32BitValuesToSet, pSrcData,
+                               DestOffsetIn32BitValues);
     auto o = ORIG(t_clSetRoot[5], self, decltype(&Hk_GSetCN));
     if (!o) return;
     o(self, RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
-    mh::track::OnCmdRootConstN(self, true, RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
 }
 void STDMETHODCALLTYPE Hk_CSetCbv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    MaybeFlushPending(self);
+    TraceHostRoot(false, RootParameterIndex, "SetComputeRootConstantBufferView", self);
+    RestoreHostStateIfEmuActive(self, false, true);
+    mh::track::OnCmdRootVa(self, false, mh::track::kVaCbv, RootParameterIndex, (uint64_t)BufferLocation);
     auto o = ORIG(t_clSetRoot[6], self, decltype(&Hk_CSetCbv));
     if (!o) return;
     o(self, RootParameterIndex, BufferLocation);
-    mh::track::OnCmdRootVa(self, false, mh::track::kVaCbv, RootParameterIndex, (uint64_t)BufferLocation);
 }
 void STDMETHODCALLTYPE Hk_GSetCbv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    MaybeFlushPending(self);
+    TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootConstantBufferView", self);
+    RestoreHostStateIfEmuActive(self, true, false);
+    mh::track::OnCmdRootVa(self, true, mh::track::kVaCbv, RootParameterIndex, (uint64_t)BufferLocation);
     auto o = ORIG(t_clSetRoot[7], self, decltype(&Hk_GSetCbv));
     if (!o) return;
     o(self, RootParameterIndex, BufferLocation);
-    mh::track::OnCmdRootVa(self, true, mh::track::kVaCbv, RootParameterIndex, (uint64_t)BufferLocation);
 }
 void STDMETHODCALLTYPE Hk_CSetSrv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    MaybeFlushPending(self);
+    TraceHostRoot(false, RootParameterIndex, "SetComputeRootShaderResourceView", self);
+    RestoreHostStateIfEmuActive(self, false, true);
+    mh::track::OnCmdRootVa(self, false, mh::track::kVaSrv, RootParameterIndex, (uint64_t)BufferLocation);
     auto o = ORIG(t_clSetRoot[8], self, decltype(&Hk_CSetSrv));
     if (!o) return;
     o(self, RootParameterIndex, BufferLocation);
-    mh::track::OnCmdRootVa(self, false, mh::track::kVaSrv, RootParameterIndex, (uint64_t)BufferLocation);
 }
 void STDMETHODCALLTYPE Hk_GSetSrv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    MaybeFlushPending(self);
+    TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootShaderResourceView", self);
+    RestoreHostStateIfEmuActive(self, true, false);
+    mh::track::OnCmdRootVa(self, true, mh::track::kVaSrv, RootParameterIndex, (uint64_t)BufferLocation);
     auto o = ORIG(t_clSetRoot[9], self, decltype(&Hk_GSetSrv));
     if (!o) return;
     o(self, RootParameterIndex, BufferLocation);
-    mh::track::OnCmdRootVa(self, true, mh::track::kVaSrv, RootParameterIndex, (uint64_t)BufferLocation);
 }
 void STDMETHODCALLTYPE Hk_CSetUav(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    MaybeFlushPending(self);
+    TraceHostRoot(false, RootParameterIndex, "SetComputeRootUnorderedAccessView", self);
+    RestoreHostStateIfEmuActive(self, false, true);
+    mh::track::OnCmdRootVa(self, false, mh::track::kVaUav, RootParameterIndex, (uint64_t)BufferLocation);
     auto o = ORIG(t_clSetRoot[10], self, decltype(&Hk_CSetUav));
     if (!o) return;
     o(self, RootParameterIndex, BufferLocation);
-    mh::track::OnCmdRootVa(self, false, mh::track::kVaUav, RootParameterIndex, (uint64_t)BufferLocation);
 }
 void STDMETHODCALLTYPE Hk_GSetUav(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    MaybeFlushPending(self);
+    TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootUnorderedAccessView", self);
+    RestoreHostStateIfEmuActive(self, true, false);
+    mh::track::OnCmdRootVa(self, true, mh::track::kVaUav, RootParameterIndex, (uint64_t)BufferLocation);
     auto o = ORIG(t_clSetRoot[11], self, decltype(&Hk_GSetUav));
     if (!o) return;
     o(self, RootParameterIndex, BufferLocation);
-    mh::track::OnCmdRootVa(self, true, mh::track::kVaUav, RootParameterIndex, (uint64_t)BufferLocation);
 }
 
 void STDMETHODCALLTYPE Hk_ClIASetIndexBuffer(ID3D12GraphicsCommandList* self, const D3D12_INDEX_BUFFER_VIEW* pView) {
+    MaybeFlushPending(self);
+    RestoreHostStateIfEmuActive(self, true, false);
+    mh::track::OnCmdIndexBuffer(self, pView);
     auto o = ORIG(t_clIASetIndexBuffer, self, decltype(&Hk_ClIASetIndexBuffer));
     if (!o) return;
     o(self, pView);
-    mh::track::OnCmdIndexBuffer(self, pView);
 }
 
 void STDMETHODCALLTYPE Hk_ClIASetVertexBuffers(ID3D12GraphicsCommandList* self, UINT StartSlot, UINT NumViews,
                                                const D3D12_VERTEX_BUFFER_VIEW* pViews) {
+    MaybeFlushPending(self);
+    RestoreHostStateIfEmuActive(self, true, false);
+    mh::track::OnCmdVertexBuffers(self, StartSlot, NumViews, pViews);
     auto o = ORIG(t_clIASetVertexBuffers, self, decltype(&Hk_ClIASetVertexBuffers));
     if (!o) return;
     o(self, StartSlot, NumViews, pViews);
-    mh::track::OnCmdVertexBuffers(self, StartSlot, NumViews, pViews);
 }
 
 void STDMETHODCALLTYPE Hk_ClClearUavUint(ID3D12GraphicsCommandList* self,
@@ -2551,6 +2633,7 @@ mh::emu::EmuClOps GetClOpsCached(ID3D12GraphicsCommandList* self) {
 
 void STDMETHODCALLTYPE Hk_ClDrawInstanced(ID3D12GraphicsCommandList* self, UINT VertexCountPerInstance,
                                           UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation) {
+    MaybeFlushPending(self);
     if (mh::track::AnyEmuActive() || mh::track::AnyPendingDispatches())
         mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
     auto o = ORIG(t_clDrawInstanced, self, decltype(&Hk_ClDrawInstanced));
@@ -2561,6 +2644,7 @@ void STDMETHODCALLTYPE Hk_ClDrawInstanced(ID3D12GraphicsCommandList* self, UINT 
 void STDMETHODCALLTYPE Hk_ClDrawIndexedInstanced(ID3D12GraphicsCommandList* self, UINT IndexCountPerInstance,
                                                  UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation,
                                                  UINT StartInstanceLocation) {
+    MaybeFlushPending(self);
     if (mh::track::AnyEmuActive() || mh::track::AnyPendingDispatches())
         mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
     auto o = ORIG(t_clDrawIndexedInstanced, self, decltype(&Hk_ClDrawIndexedInstanced));
@@ -2570,6 +2654,7 @@ void STDMETHODCALLTYPE Hk_ClDrawIndexedInstanced(ID3D12GraphicsCommandList* self
 
 void STDMETHODCALLTYPE Hk_ClDispatch(ID3D12GraphicsCommandList* self, UINT ThreadGroupCountX, UINT ThreadGroupCountY,
                                      UINT ThreadGroupCountZ) {
+    MaybeFlushPending(self);
     if (mh::track::AnyEmuActive() || mh::track::AnyPendingDispatches())
         mh::emu::FlushEmuStateIfActive(self, GetClOpsCached(self));
     auto o = ORIG(t_clDispatch, self, decltype(&Hk_ClDispatch));
@@ -2581,6 +2666,7 @@ void STDMETHODCALLTYPE Hk_ClExecuteIndirect(ID3D12GraphicsCommandList* self, ID3
                                             UINT MaxCommandCount, ID3D12Resource* pArgumentBuffer,
                                             UINT64 ArgumentBufferOffset, ID3D12Resource* pCountBuffer,
                                             UINT64 CountBufferOffset) {
+    MaybeFlushPending(self);
     if (!pCommandSignature) {
         // Fail-safe: nunca reenviar una command signature nula al ExecuteIndirect
         // nativo (el driver NVIDIA desreferencia rcx=-1 y crashea).

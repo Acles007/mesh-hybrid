@@ -203,6 +203,24 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                                UINT64 argsOff, ID3D12Resource* countBuf, UINT64 countOff,
                                const EmuClOps& ops) noexcept;
 
+// Hotfix v0.10.6 (paridad Rust v0.10.7): aislamiento/restauracion de estado
+// Compute/Graphics del host y trazas opt-in MESH_HYBRID_TRACE_ROOTS=1.
+// Restauracion del estado del host si la emulacion dejo la etapa dirty.
+void RestoreHostComputeStateIfDirty(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept;
+void RestoreHostGraphicsStateIfDirty(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept;
+// Preparacion antes de que el host fije una nueva root signature (solo PSO/IB/
+// topologia; sin replay de root bindings antiguos).
+void PrepareNewComputeRootSignature(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept;
+void PrepareNewGraphicsRootSignature(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) noexcept;
+
+// Trazas opt-in de root signature/bindings (coste cero si off: un atomic).
+bool TraceRootsEnabled() noexcept;
+void TraceRootsEvent(const char* event, const std::string& detail) noexcept;
+void TraceClRsEvent(uintptr_t cl, const char* event, bool graphics, uintptr_t rs) noexcept;
+void TraceHostRootParam(bool graphics, UINT idx, const char* kind, uintptr_t cl) noexcept;
+void TraceRootParam(uintptr_t cl, bool graphics, UINT idx, uint32_t value, const char* kind) noexcept;
+void ResetTraceRootsStateForTest() noexcept;
+
 // M1: estado de upload ring por command list + fence por cola.
 void OnClReset(void* cl) noexcept;
 // Hito 10 (v0.10.1): libera estado asociado a una CL destruida sin enviar

@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "emu.h"
 #include "log.h"
 #include "sha256.h"
 #include "stream.h"
@@ -1038,6 +1039,8 @@ void ClState::emuDirtyReset() noexcept {
         emuActive = false;
         g_activeEmuCls.fetch_sub(1, std::memory_order_relaxed);
     }
+    compute_state_dirty = false;
+    graphics_state_dirty = false;
     emuBoundTopoTri = false;
     emuBoundOffValid = false;
     emuBoundIbSize = 0;
@@ -1054,6 +1057,13 @@ bool AnyEmuActive() noexcept {
 }
 
 void SetEmuActive(ClState& s, bool active) noexcept {
+    if (active) {
+        // Red de seguridad (paridad Rust v0.10.7): activar emulacion marca
+        // ambos stages dirty aunque ya estuviera activa; los call sites
+        // refinan despues el flag concreto.
+        s.compute_state_dirty = true;
+        s.graphics_state_dirty = true;
+    }
     if (s.emuActive == active) return;
     s.emuActive = active;
     if (active)
@@ -1145,16 +1155,25 @@ void OnCmdSetPso(void* cl, void* pso) {
     }
 }
 void OnCmdSetRootSignature(void* cl, bool graphics, void* rs) {
+    if (mh::emu::TraceRootsEnabled()) {
+        mh::emu::TraceClRsEvent(reinterpret_cast<uintptr_t>(cl), graphics ? "host_gfx_rs" : "host_cs_rs",
+                                graphics, reinterpret_cast<uintptr_t>(rs));
+    }
     try {
         if (auto s = FindCl(cl)) {
             (graphics ? s->gfx : s->cmp).reset(rs);
             if (graphics) {
+                s->graphics_state_dirty = false;
                 s->emuBoundGfxRs = nullptr;
                 s->emuBoundArgsVer = 0;
                 s->emuBoundOffValid = false;
             } else {
+                s->compute_state_dirty = false;
                 s->emuBoundComputeRs = nullptr;
                 s->emuBoundOffValid = false;
+            }
+            if (!s->graphics_state_dirty && !s->compute_state_dirty) {
+                SetEmuActive(*s, false);
             }
             s->bump();
         }

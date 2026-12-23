@@ -92,6 +92,12 @@ struct ClState {
     // DispatchMesh consecutivos). Se vacia via FlushEmuStateIfActive antes de
     // cualquier draw/dispatch/executeIndirect no-mesh del juego.
     bool emuActive = false;
+    // Hotfix v0.10.6 (paridad Rust v0.10.7): estado del driver mutado por
+    // emulacion (root signature, bindings, PSO, IB, topologia) pendiente de
+    // restaurar antes de que el host reutilice esa etapa. Se limpian en
+    // emuDirtyReset()/fullReset()/OnCmdClose()/OnCmdSetRootSignature().
+    bool compute_state_dirty = false;
+    bool graphics_state_dirty = false;
     bool emuBoundTopoTri = false;
     bool emuBoundOffValid = false;
     uint32_t emuBoundIbSize = 0;

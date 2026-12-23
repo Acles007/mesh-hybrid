@@ -1016,22 +1016,18 @@ int test_hotfix_v0103_gpu_hooks_main() {
         hr = cl->QueryInterface(__uuidof(ID3D12GraphicsCommandList7), reinterpret_cast<void**>(&l7));
         const bool hasL7 = SUCCEEDED(hr) && l7 != nullptr;
         if (!hasL7) {
-            // En Windows 10 sin Developer Mode ni Agility SDK el runtime inbox no
-            // expone ID3D12GraphicsCommandList7: SKIP limpio, no fallo.
-            if (GetModuleHandleW(L"D3D12Core.dll") == nullptr) {
-                std::printf("GPU: QI ID3D12GraphicsCommandList7 SKIP (runtime inbox sin List7)\n");
-                skippedList7 = true;
-            } else {
-                // Con Agility/D3D12Core cargado la ausencia de List7 es un fallo real.
-                Check(false, "GPU: QI ID3D12GraphicsCommandList7");
-            }
+            // Windows 10 21H2 inbox carga C:\Windows\System32\D3D12Core.dll aunque
+            // no exponga ID3D12GraphicsCommandList7: la presencia del modulo no
+            // es senal fiable. SKIP limpio y continuar validando el resto.
+            std::printf("GPU: SKIP: ID3D12GraphicsCommandList7 unavailable on inbox D3D12\n");
+            skippedList7 = true;
         }
         if (alloc) {
             hr = cl->Reset(alloc, nullptr);
             Check(SUCCEEDED(hr), "GPU: Reset S_OK");
         }
         Check(pt::ClCoreHooksInstalled(cl), "GPU: slots core siguen instalados tras Reset");
-        if (hasL7 && !skippedList7) Check(pt::ClBarrierSlotHooked(cl), "GPU: Barrier slot 80 hookeado tras Reset");
+        if (hasL7) Check(pt::ClBarrierSlotHooked(cl), "GPU: Barrier slot 80 hookeado tras Reset");
         hr = cl->Close();
         Check(hr == S_OK, "GPU: Close S_OK");
         Check(pt::ClCoreHooksInstalled(cl), "GPU: slots core siguen instalados tras Close");
