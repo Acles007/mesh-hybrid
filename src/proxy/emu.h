@@ -29,6 +29,12 @@ struct RootSigRewrite {
     std::vector<uint8_t> computeBlob;
     uint32_t numParams = 0;
     uint32_t nodeMask = 0;
+    // Hotfix v0.10.5 (paridad Rust v0.10.6 Bloque 3): flags originales y
+    // flags usados en las variantes gfx (all DENY_* limpiados + ALLOW_IA) y
+    // compute (solo heap-direct).
+    uint32_t origFlags = 0;
+    uint32_t gfxFlags = 0;
+    uint32_t computeFlags = 0;
     int emuUav = -1;
     int emuSrv = -1;
     int emuArgsGfx = -1;
@@ -120,6 +126,16 @@ void OnDeviceCreated(ID3D12Device* dev) noexcept;
 void LogDriverPsoFailure(const char* stage, const char* source, HRESULT hr, ID3D12Device* dev,
                          const std::string& layoutHex) noexcept;
 bool IsDeviceRemovedHr(ID3D12Device* dev, HRESULT hr) noexcept;
+// Hotfix v0.10.5 (paridad Rust v0.10.6): detalle extendido con subobjetos del
+// stream y flags de root signature usados en el intento fallido.
+void LogDriverPsoFailureDetail(const char* stage, uint64_t layoutHash, const std::vector<char>& stream, size_t psLen,
+                               uint32_t origRsFlags, uint32_t gfxRsFlags) noexcept;
+
+// Hotfix v0.10.5 (paridad Rust v0.10.6 Bloque 3): flags GFX/host de root
+// signature: limpia TODOS los DENY_*_SHADER_ROOT_ACCESS, conserva
+// ALLOW_STREAM_OUTPUT y los flags heap-direct, y fuerza
+// ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.
+uint32_t GfxRootSignatureFlags(uint32_t orig) noexcept;
 
 // Root signatures.
 void SetRootSigApi(PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serialize,

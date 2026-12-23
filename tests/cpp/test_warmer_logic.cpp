@@ -1090,6 +1090,113 @@ void TestPipelineLibCache() {
     fs::remove_all(root, ec);
 }
 
+void TestV0106Block3Helpers() {
+    // GfxRootSignatureFlags: limpia TODO DENY_*, preserva STREAM_OUTPUT/heap,
+    // fuerza ALLOW_IA y descarta LOCAL_ROOT/desconocidos.
+    const uint32_t denyAll = 0x2u | 0x4u | 0x8u | 0x10u | 0x20u | 0x100u | 0x200u;  // 0x33e
+    Check(mh::warmer::GfxRootSignatureFlags(0u) == 0x1u, "v0106 warmer: orig=0 -> 0x1");
+    Check(mh::warmer::GfxRootSignatureFlags(denyAll) == 0x1u, "v0106 warmer: all DENY -> 0x1");
+    const uint32_t origAll = denyAll | 0x80u | 0x40u | 0x400u | 0x800u | 0x10000u;
+    Check(mh::warmer::GfxRootSignatureFlags(origAll) == (0x1u | 0x40u | 0x400u | 0x800u),
+          "v0106 warmer: gfx flags preserva STREAM_OUTPUT + heap, limpia DENY/LOCAL/otros");
+    Check((mh::warmer::GfxRootSignatureFlags(origAll) & denyAll) == 0u, "v0106 warmer: 0 bits DENY");
+
+    // SanitizeGfxPipelineFlags: mascara 0x3.
+    Check(mh::warmer::SanitizeGfxPipelineFlags(0xFFFFu) == 0x3u, "v0106 warmer: flags 0xFFFF -> 0x3");
+    Check(mh::warmer::SanitizeGfxPipelineFlags(0xDEADu) == 0x1u, "v0106 warmer: flags 0xDEAD -> 0x1");
+    Check(mh::warmer::SanitizeGfxPipelineFlags(0x4u) == 0u, "v0106 warmer: DYNAMIC_DEPTH_BIAS -> 0");
+
+    // Orden canonico de subobjetos (paridad Rust build_gfx_stream v0.10.6).
+    Check((mh::warmer::GfxStreamSubobjectOrder(true) ==
+           std::vector<uint32_t>{12u, 0u, 2u, 1u, 14u}),
+          "v0106 warmer: orden minimal INPUT_LAYOUT,RS,PS,VS,TOPOLOGY");
+    Check((mh::warmer::GfxStreamSubobjectOrder(false) ==
+           std::vector<uint32_t>{10u, 8u, 11u, 15u, 17u, 12u, 0u, 2u, 1u, 14u}),
+          "v0106 warmer: orden completo RASTERIZER..SAMPLE_DESC, INPUT_LAYOUT, RS, PS, VS, TOPOLOGY");
+
+    // SanitizeGfxStateFlagsBytes: solo FLAGS cambia; resto byte a byte igual.
+    auto addSub = [](std::vector<uint8_t>& b, uint32_t type, size_t size, uint8_t fill) -> size_t {
+        const size_t off = b.size();
+        b.resize(off + size, fill);
+        uint8_t tb[4] = {static_cast<uint8_t>(type), static_cast<uint8_t>(type >> 8),
+                         static_cast<uint8_t>(type >> 16), static_cast<uint8_t>(type >> 24)};
+        std::memcpy(b.data() + off, tb, 4);
+        return off;
+    };
+    auto writeU32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) {
+        uint8_t vb[4] = {static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8),
+                         static_cast<uint8_t>(v >> 16), static_cast<uint8_t>(v >> 24)};
+        std::memcpy(b.data() + off, vb, 4);
+    };
+    auto readU32 = [](const std::vector<uint8_t>& b, size_t off) -> uint32_t {
+        return static_cast<uint32_t>(b[off]) | (static_cast<uint32_t>(b[off + 1]) << 8) |
+               (static_cast<uint32_t>(b[off + 2]) << 16) | (static_cast<uint32_t>(b[off + 3]) << 24);
+    };
+
+    std::vector<uint8_t> state;
+    addSub(state, 8u, 336u, 0xA5);   // BLEND
+    addSub(state, 9u, 8u, 0x11);     // SAMPLE_MASK
+    addSub(state, 10u, 48u, 0x22);   // RASTERIZER
+    addSub(state, 11u, 56u, 0x33);   // DEPTH_STENCIL
+    addSub(state, 12u, 24u, 0x44);   // INPUT_LAYOUT
+    addSub(state, 13u, 8u, 0x55);    // IB_STRIP_CUT_VALUE
+    addSub(state, 15u, 40u, 0x66);   // RENDER_TARGET_FORMATS
+    addSub(state, 16u, 8u, 0x77);    // DEPTH_STENCIL_FORMAT
+    addSub(state, 17u, 16u, 0x88);   // SAMPLE_DESC
+    addSub(state, 18u, 8u, 0x99);    // NODE_MASK
+    const size_t flagsOff = addSub(state, 20u, 8u, 0x00);  // FLAGS
+    writeU32(state, flagsOff + 4, 0xDEADu);
+    addSub(state, 21u, 64u, 0xAA);   // DEPTH_STENCIL1
+    addSub(state, 22u, 32u, 0xBB);   // VIEW_INSTANCING
+    addSub(state, 26u, 64u, 0xCC);   // DEPTH_STENCIL2
+    addSub(state, 27u, 48u, 0xDD);   // RASTERIZER1
+    addSub(state, 28u, 48u, 0xEE);   // RASTERIZER2
+    Check((state.size() & 7u) == 0u, "v0106 warmer: gfx_state alineado");
+
+    const auto sanitized = mh::warmer::SanitizeGfxStateFlagsBytes(state);
+    Check(sanitized.has_value() && sanitized->size() == state.size(),
+          "v0106 warmer: sanitize gfx_state OK mismo tamano");
+    if (sanitized) {
+        Check(readU32(*sanitized, flagsOff + 4) == (0xDEADu & 0x3u),
+              "v0106 warmer: FLAGS saneado a 0xDEAD & 3 = 1");
+        bool othersIntact = true;
+        for (size_t i = 0; i < state.size(); ++i) {
+            if (i >= flagsOff + 4 && i < flagsOff + 8) continue;
+            if ((*sanitized)[i] != state[i]) {
+                othersIntact = false;
+                break;
+            }
+        }
+        Check(othersIntact, "v0106 warmer: resto de subobjetos intacto byte a byte");
+    }
+
+    // Sin FLAGS: identidad exacta.
+    std::vector<uint8_t> noFlags;
+    addSub(noFlags, 10u, 48u, 0x22);
+    addSub(noFlags, 17u, 16u, 0x88);
+    const auto sanNoFlags = mh::warmer::SanitizeGfxStateFlagsBytes(noFlags);
+    Check(sanNoFlags.has_value() && *sanNoFlags == noFlags, "v0106 warmer: sin FLAGS identidad");
+
+    // Streams invalidos -> nullopt.
+    Check(!mh::warmer::SanitizeGfxStateFlagsBytes(std::vector<uint8_t>{}).has_value(),
+          "v0106 warmer: vacio -> nullopt");
+    Check(!mh::warmer::SanitizeGfxStateFlagsBytes(std::vector<uint8_t>(7, 0)).has_value(),
+          "v0106 warmer: len 7 no multiplo de 8 -> nullopt");
+    std::vector<uint8_t> unknown;
+    addSub(unknown, 99u, 8u, 0);
+    Check(!mh::warmer::SanitizeGfxStateFlagsBytes(unknown).has_value(),
+          "v0106 warmer: tipo desconocido -> nullopt");
+    std::vector<uint8_t> rootSigSub;
+    addSub(rootSigSub, 0u, 8u, 0);
+    Check(!mh::warmer::SanitizeGfxStateFlagsBytes(rootSigSub).has_value(),
+          "v0106 warmer: ROOT_SIGNATURE no permitido -> nullopt");
+    std::vector<uint8_t> truncated;
+    addSub(truncated, 8u, 16u, 0);
+    truncated.resize(16);
+    Check(!mh::warmer::SanitizeGfxStateFlagsBytes(truncated).has_value(),
+          "v0106 warmer: BLEND truncado -> nullopt");
+}
+
 }  // namespace
 
 int test_warmer_logic_main() {
@@ -1103,6 +1210,7 @@ int test_warmer_logic_main() {
     TestFailureAndReportJson();
     TestPsoCacheHeader();
     TestPipelineLibCache();
+    TestV0106Block3Helpers();
     if (g_failures) {
         std::fprintf(stderr, "%d fallo(s) en test_warmer_logic\n", g_failures);
         return 1;

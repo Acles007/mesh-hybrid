@@ -117,6 +117,15 @@ bool RunD3D12DebugSmoke(const WarmerOptions& opts, const std::wstring& exeDir, D
 // <dir>\rs\<hash16>.{orig,gfx,compute}.bin y rellena outJson (linea JSON).
 bool EmitSampleRootSignatures(const std::wstring& dir, std::string& outJson, std::string& err);
 
+// Hotfix v0.10.5 (paridad Rust v0.10.6 Bloque 3): reescribe flags de un blob
+// de root signature con D3D12CreateVersionedRootSignatureDeserializer +
+// GetRootSignatureDescAtVersion(1.1) + D3D12SerializeVersionedRootSignature.
+std::optional<std::vector<uint8_t>> RewriteRootSignatureFlags(
+    const std::vector<uint8_t>& blob, const std::function<uint32_t(uint32_t)>& mapFlags, std::string& err);
+// Normaliza un sidecar .gfx.bin con GfxRootSignatureFlags.
+std::optional<std::vector<uint8_t>> NormalizeGfxRootSignatureBlob(const std::vector<uint8_t>& blob,
+                                                                   std::string& err);
+
 // Crea device oculto, root signatures (sidecars o minimas), compila los jobs en
 // paralelo con `threads` hilos y ejecuta el commit de cache del driver con
 // timeout. `artifacts` se indexa por PlannedJob::bundleIndex.

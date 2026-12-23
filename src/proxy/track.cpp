@@ -1107,7 +1107,15 @@ void OnCmdClearState(void* cl, void* pso) {
 }
 void OnCmdClose(void* cl) {
     try {
-        if (auto s = FindCl(cl)) s->fullReset(nullptr);
+        bool evicted = false;
+        if (auto s = ClForWrite(cl, &evicted)) s->fullReset(nullptr);
+        (void)evicted;
+    } catch (...) {
+    }
+}
+void OnClEnhancedBarrier(void* cl) noexcept {
+    try {
+        if (auto s = GetClState(cl)) s->enhancedBarriersSeen = true;
     } catch (...) {
     }
 }

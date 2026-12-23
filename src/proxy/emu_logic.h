@@ -433,6 +433,31 @@ bool IndirectNormRange(uint32_t maxCommandCount, uint32_t byteStride, uint64_t c
                        uint64_t* outBytes) noexcept;
 
 // ---------------------------------------------------------------------------
+// Hotfix v0.10.5 (paridad Rust v0.10.6): validacion pura previa al driver de
+// ExecuteIndirect(DISPATCH_MESH), PSO emulado e firmas internas con prefijos.
+// ---------------------------------------------------------------------------
+// Valida layout soportado, stride 4..=512 multiplo de 4, maxCount <= 4096 y
+// mesh_offset + 12 dentro del record. Devuelve nullptr si es valido o el
+// motivo estatico de rechazo.
+const char* ValidateIndirectLayout(const CommandSignatureLayout& layout, uint32_t maxCount) noexcept;
+
+// Valida que el PSO emulado no este rechazado/degradado, que su root signature
+// coincida con la activa de la CL y que exista al menos una variante emulada.
+bool IndirectPsoReady(bool rejected, const void* clGfxRs, const void* psoGameRs, const void* computeRs,
+                      const void* gfxRs, const int32_t emuIndices[6], bool hasFast, bool hasFallback) noexcept;
+
+// Valida la forma de una command signature interna con prefijos + tail
+// (DISPATCH=12, DRAW_INDEXED=20), stride prefixBytes + tailBytes en 1..=512
+// multiplo de 4. Si es valida escribe el stride en outStride (si no es nulo).
+bool ValidateInternalSignatureLayout(const CommandSignatureLayout& layout, uint32_t tailType,
+                                     uint32_t tailBytes, uint32_t* outStride) noexcept;
+
+// Fingerprint FNV-1a 64 del layout (stride/prefix/tail y cada prefix arg) usado
+// en la clave del mapa de firmas internas cacheadas.
+uint64_t InternalSigLayoutFingerprint(const CommandSignatureLayout& layout, uint32_t tailType,
+                                      uint32_t tailBytes) noexcept;
+
+// ---------------------------------------------------------------------------
 // Hito 8A: Barrier Fusion y anillo scratch multi-slot
 // (paridad exacta con refs/mesh-hybrid-rs/crates/mh-emu/src/logic.rs).
 // ---------------------------------------------------------------------------

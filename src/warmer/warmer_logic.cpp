@@ -874,6 +874,84 @@ std::string BuildReportJson(const WarmerReport& r) {
     return s;
 }
 
+uint32_t GfxRootSignatureFlags(uint32_t orig) noexcept {
+    constexpr uint32_t kAllowIa = 0x1u;
+    constexpr uint32_t kDenyAny = 0x2u | 0x4u | 0x8u | 0x10u | 0x20u | 0x100u | 0x200u;
+    constexpr uint32_t kKept = 0x40u | 0x400u | 0x800u;  // STREAM_OUTPUT | CBV/SRV/UAV heap | sampler heap
+    return ((orig & ~kDenyAny) & kKept) | kAllowIa;
+}
+
+uint32_t SanitizeGfxPipelineFlags(uint32_t flags) noexcept { return flags & 0x3u; }
+
+namespace {
+int GfxStateSubobjSize(uint32_t t) noexcept {
+    // Tamanios alineados a 8 de subobjetos POD-safe (mismos que
+    // IsSafePodGfxSubobject en shared/pso_cache.h).
+    switch (t) {
+    case 8u: return 336;    // BLEND
+    case 9u: return 8;      // SAMPLE_MASK
+    case 10u: return 48;    // RASTERIZER
+    case 11u: return 56;    // DEPTH_STENCIL
+    case 12u: return 24;    // INPUT_LAYOUT
+    case 13u: return 8;     // IB_STRIP_CUT_VALUE
+    case 15u: return 40;    // RENDER_TARGET_FORMATS
+    case 16u: return 8;     // DEPTH_STENCIL_FORMAT
+    case 17u: return 16;    // SAMPLE_DESC
+    case 18u: return 8;     // NODE_MASK
+    case 20u: return 8;     // FLAGS
+    case 21u: return 64;    // DEPTH_STENCIL1
+    case 22u: return 32;    // VIEW_INSTANCING
+    case 26u: return 64;    // DEPTH_STENCIL2
+    case 27u: return 48;    // RASTERIZER1
+    case 28u: return 48;    // RASTERIZER2
+    default: return 0;
+    }
+}
+}  // namespace
+
+std::optional<std::vector<uint8_t>> SanitizeGfxStateFlagsBytes(const std::vector<uint8_t>& gfxState) noexcept {
+    try {
+        if (gfxState.empty() || (gfxState.size() & 7u) != 0u) return std::nullopt;
+        std::vector<uint8_t> out = gfxState;
+        size_t off = 0;
+        while (off < out.size()) {
+            if (off + 4 > out.size()) return std::nullopt;
+            uint32_t typ = 0;
+            std::memcpy(&typ, out.data() + off, sizeof typ);
+            const int sz = GfxStateSubobjSize(typ);
+            if (sz < 8 || off + static_cast<size_t>(sz) > out.size()) return std::nullopt;
+            if (typ == 20u) {  // FLAGS
+                uint32_t oldVal = 0;
+                std::memcpy(&oldVal, out.data() + off + 4, sizeof oldVal);
+                const uint32_t newVal = SanitizeGfxPipelineFlags(oldVal);
+                std::memcpy(out.data() + off + 4, &newVal, sizeof newVal);
+            }
+            off += static_cast<size_t>(sz);
+        }
+        if (off != out.size()) return std::nullopt;
+        return out;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::vector<uint32_t> GfxStreamSubobjectOrder(bool minimal) {
+    std::vector<uint32_t> order;
+    if (!minimal) {
+        order.push_back(10u);  // RASTERIZER
+        order.push_back(8u);   // BLEND
+        order.push_back(11u);  // DEPTH_STENCIL
+        order.push_back(15u);  // RENDER_TARGET_FORMATS
+        order.push_back(17u);  // SAMPLE_DESC
+    }
+    order.push_back(12u);  // INPUT_LAYOUT (vacio canonico)
+    order.push_back(0u);   // ROOT_SIGNATURE
+    order.push_back(2u);   // PS
+    order.push_back(1u);   // VS
+    order.push_back(14u);  // PRIMITIVE_TOPOLOGY
+    return order;
+}
+
 std::wstring JoinPathW(const std::wstring& dir, const std::wstring& name) {
     if (dir.empty()) return name;
     const wchar_t last = dir.back();

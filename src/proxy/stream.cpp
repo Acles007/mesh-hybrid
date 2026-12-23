@@ -5,6 +5,61 @@
 
 namespace mh {
 
+// Verificacion de constantes contra d3d12.h (SDK 10.0.26100).
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG) == 0x1u,
+              "D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG == 0x1");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS) == 0x4u,
+              "D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS == 0x4");
+// D3D12_PIPELINE_STATE_FLAG_ALLOW_DERIVATION no existe en d3d12.h; valor documentado (Rust 0x2).
+constexpr uint32_t kPipelineStateFlagAllowDerivation = 0x2u;
+
+const char* SubobjectTypeName(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t) noexcept {
+    switch (t) {
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: return "ROOT_SIGNATURE";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: return "VS";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: return "PS";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: return "DS";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS: return "HS";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: return "GS";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: return "CS";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: return "STREAM_OUTPUT";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: return "BLEND";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK: return "SAMPLE_MASK";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER: return "RASTERIZER";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: return "DEPTH_STENCIL";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: return "INPUT_LAYOUT";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE: return "IB_STRIP_CUT_VALUE";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY: return "PRIMITIVE_TOPOLOGY";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: return "RT_FORMATS";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT: return "DEPTH_STENCIL_FORMAT";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC: return "SAMPLE_DESC";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK: return "NODE_MASK";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: return "CACHED_PSO";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: return "FLAGS";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: return "DEPTH_STENCIL1";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: return "VIEW_INSTANCING";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS: return "AS";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS: return "MS";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2: return "DEPTH_STENCIL2";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1: return "RASTERIZER1";
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2: return "RASTERIZER2";
+    default: return "UNKNOWN";
+    }
+}
+
+uint32_t SanitizeGfxPipelineFlags(uint32_t flags) noexcept {
+    constexpr uint32_t kKeep =
+        static_cast<uint32_t>(D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG) | kPipelineStateFlagAllowDerivation;
+    return flags & kKeep;
+}
+
+void AppendEmptyInputLayout(std::vector<char>& out) {
+    char raw[24] = {};
+    const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT;
+    std::memcpy(raw, &t, sizeof t);
+    out.insert(out.end(), raw, raw + sizeof raw);
+}
+
 size_t SubObjSize(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t) {
     switch (t) {
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: return SubObjSizeOf<ID3D12RootSignature*>();
@@ -87,6 +142,65 @@ ID3D12RootSignature* StreamView::rootSignature() const {
     const StreamItem* i = find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE);
     if (!i || i->size < SubObjSizeOf<ID3D12RootSignature*>()) return nullptr;
     return ((const SubObj<ID3D12RootSignature*>*)i->ptr)->inner;
+}
+
+std::vector<uint32_t> StreamView::SubobjectTypes() const {
+    std::vector<uint32_t> out;
+    out.reserve(items.size());
+    for (const StreamItem& i : items) out.push_back(static_cast<uint32_t>(i.type));
+    return out;
+}
+
+std::string StreamView::DescribeSubobjects() const {
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += SubobjectTypeName(items[i].type);
+    }
+    return out;
+}
+
+bool StreamView::HasInputLayout() const noexcept {
+    return find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) != nullptr;
+}
+
+std::optional<uint32_t> StreamView::ReadFlags() const noexcept {
+    const StreamItem* i = find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS);
+    if (!i || !i->ptr || i->size < 8) return std::nullopt;
+    uint32_t v = 0;
+    std::memcpy(&v, i->ptr + 4, sizeof v);
+    return v;
+}
+
+std::optional<std::pair<const void*, uint32_t>> StreamView::InputLayoutInfo() const noexcept {
+    const StreamItem* i = find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT);
+    if (!i || !i->ptr || i->size < 24) return std::nullopt;
+    const void* p = nullptr;
+    uint32_t n = 0;
+    std::memcpy(&p, i->ptr + 8, sizeof p);
+    std::memcpy(&n, i->ptr + 16, sizeof n);
+    return std::make_pair(p, n);
+}
+
+StreamDiag InspectStreamBytes(const uint8_t* bytes, size_t len) noexcept {
+    try {
+        StreamDiag diag;
+        if (!bytes || len == 0 || (len & 7u) != 0u) return diag;
+        D3D12_PIPELINE_STATE_STREAM_DESC desc{};
+        desc.SizeInBytes = len;
+        desc.pPipelineStateSubobjectStream = const_cast<uint8_t*>(bytes);
+        StreamView sv(&desc);
+        if (!sv.ok) return diag;
+        diag.ok = true;
+        diag.types = sv.SubobjectTypes();
+        diag.description = sv.DescribeSubobjects();
+        diag.flags = sv.ReadFlags();
+        diag.hasInputLayout = sv.HasInputLayout();
+        if (const auto info = sv.InputLayoutInfo(); info.has_value()) diag.inputLayoutElements = info->second;
+        return diag;
+    } catch (...) {
+        return StreamDiag{};
+    }
 }
 
 namespace {

@@ -25,7 +25,29 @@
 #include "../../shared/mesh_registry.h"
 #include "../../src/proxy/registry_loader.h"
 
+// Agility SDK: el loader de D3D12 lee D3D12SDKVersion/D3D12SDKPath del EXE. Se
+// activan en main() solo si existe <exeDir>\D3D12\D3D12Core.dll; si no, quedan
+// neutralizados (0/"") para no alterar hosts sin Agility (Windows 10 inbox).
+extern "C" {
+__declspec(dllexport) UINT D3D12SDKVersion = 0;
+__declspec(dllexport) const char* D3D12SDKPath = "";
+}
+
 namespace {
+
+void ConfigureAgilitySdkExportsAtStartup() {
+    wchar_t exePath[2048] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, exePath, 2048);
+    if (n == 0 || n >= 2048) return;
+    std::wstring exeDir(exePath, n);
+    const size_t slash = exeDir.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return;
+    exeDir.resize(slash);
+    const std::wstring corePath = exeDir + L"\\D3D12\\D3D12Core.dll";
+    if (GetFileAttributesW(corePath.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    D3D12SDKVersion = 618;       // Agility SDK 1.618.3
+    D3D12SDKPath = ".\\D3D12\\";  // relativo al directorio del EXE
+}
 
 using namespace mh::registry;
 
@@ -1350,21 +1372,27 @@ int test_hotfix_v0103_hooks_main();
 int test_hotfix_v0103_gpu_hooks_main();
 int test_v0104_vtable_main();
 int test_v0104_swapchain_gpu_main();
+int test_v0105_contract_main();
+int test_v0105_gpu_execute_indirect_main();
+int test_v0105_gpu_topo_debug_layer_main();
 int test_warmer_debug_smoke_main();
 int test_warmer_logic_main();
 int test_log_sync_main();
 
 int main(int argc, char** argv) {
+    ConfigureAgilitySdkExportsAtStartup();
     if (argc >= 2) {
         if (std::strcmp(argv[1], "--gpu-hooks") == 0) return test_hotfix_v0103_gpu_hooks_main();
         if (std::strcmp(argv[1], "--gpu-swapchain") == 0) return test_v0104_swapchain_gpu_main();
+        if (std::strcmp(argv[1], "--gpu-execute-indirect") == 0) return test_v0105_gpu_execute_indirect_main();
+        if (std::strcmp(argv[1], "--gpu-topo-debug-layer") == 0) return test_v0105_gpu_topo_debug_layer_main();
         if (std::strcmp(argv[1], "--warmer-debug-smoke") == 0) return test_warmer_debug_smoke_main();
         if (std::strcmp(argv[1], "--dump-registry") == 0 && argc == 3) {
             const std::wstring path = WidenArg(argv[2]);
             return DumpRegistry(path.c_str());
         }
-        std::fprintf(stderr, "uso: mesh_registry_tests [--gpu-hooks | --gpu-swapchain | --warmer-debug-smoke | "
-                             "--dump-registry <path>]\n");
+        std::fprintf(stderr, "uso: mesh_registry_tests [--gpu-hooks | --gpu-swapchain | --gpu-execute-indirect | "
+                             "--gpu-topo-debug-layer | --warmer-debug-smoke | --dump-registry <path>]\n");
         return 2;
     }
     int rc = test_proxy_utils_main();
@@ -1392,6 +1420,8 @@ int main(int argc, char** argv) {
     rc = test_hotfix_v0103_hooks_main();
     if (rc != 0) return rc;
     rc = test_v0104_vtable_main();
+    if (rc != 0) return rc;
+    rc = test_v0105_contract_main();
     if (rc != 0) return rc;
     rc = test_warmer_logic_main();
     if (rc != 0) return rc;

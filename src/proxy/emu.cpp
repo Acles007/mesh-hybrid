@@ -39,6 +39,49 @@
 #endif
 
 namespace mh::emu {
+
+// Verificacion de constantes contra d3d12.h (SDK 10.0.26100).
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT) == 0x1u,
+              "ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT == 0x1");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS) == 0x2u,
+              "DENY_VERTEX_SHADER_ROOT_ACCESS == 0x2");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS) == 0x4u,
+              "DENY_HULL_SHADER_ROOT_ACCESS == 0x4");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS) == 0x8u,
+              "DENY_DOMAIN_SHADER_ROOT_ACCESS == 0x8");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS) == 0x10u,
+              "DENY_GEOMETRY_SHADER_ROOT_ACCESS == 0x10");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS) == 0x20u,
+              "DENY_PIXEL_SHADER_ROOT_ACCESS == 0x20");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT) == 0x40u,
+              "ALLOW_STREAM_OUTPUT == 0x40");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS) == 0x100u,
+              "DENY_AMPLIFICATION_SHADER_ROOT_ACCESS == 0x100");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS) == 0x200u,
+              "DENY_MESH_SHADER_ROOT_ACCESS == 0x200");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) == 0x400u,
+              "CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED == 0x400");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) == 0x800u,
+              "SAMPLER_HEAP_DIRECTLY_INDEXED == 0x800");
+
+uint32_t GfxRootSignatureFlags(uint32_t orig) noexcept {
+    constexpr uint32_t kDenyAny =
+        static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS) |
+        static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS) |
+        static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS) |
+        static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS) |
+        static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS) |
+        static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS) |
+        static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS);
+    constexpr uint32_t kKept =
+        static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT) |
+        static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) |
+        static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
+    constexpr uint32_t kAllowIa =
+        static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+    return ((orig & ~kDenyAny) & kKept) | kAllowIa;
+}
+
 namespace {
 
 // RAII COM minimo (C4): adopta o toma referencia y libera en destructor.
@@ -149,6 +192,8 @@ struct RsEmuInfo {
     bool variantsBuilt = false;  // gfxVariantRs + computeRs + params listos
     bool variantsDisabled = false;  // aux ausente: no reconstruir perezosamente
     std::vector<uint8_t> originalBlob;  // para construir variantes perezosas (sample ALL)
+    uint32_t origFlags = 0;             // flags originales (paridad Rust v0.10.6)
+    uint32_t gfxFlags = 0;              // flags variante GFX/host (all DENY_* limpiados + ALLOW_IA)
     std::vector<RsParamLayout> params;
     ComPtr<ID3D12RootSignature> gfxVariantRs;  // variante gfx (propia o game rs reescrita)
     ComPtr<ID3D12RootSignature> computeRs;     // variante compute (propia)
@@ -282,6 +327,10 @@ struct DeferredFallback {
     // desde disco (<cacheRoot>/v11/<layout16>/fallback_{cs,vs}.dxil).
     bool lazyLoadFromDisk = false;
     bool isLine = false;
+    // Hotfix v0.10.5 (paridad Rust v0.10.6 Bloque 3): flags para diagnostico
+    // driver_pso_failure_detail de la variante GFX diferida.
+    uint32_t origRsFlags = 0;
+    uint32_t gfxRsFlags = 0;
     std::wstring cacheRoot;
     std::mutex mu;
     bool attempted = false;
@@ -494,8 +543,11 @@ struct InternalSigKey {
     const void* rootSig = nullptr;
     const void* gameSig = nullptr;
     uint32_t commandType = 0;
+    uint32_t commandBytes = 0;
+    uint64_t layoutFingerprint = 0;
     bool operator==(const InternalSigKey& o) const noexcept {
-        return rootSig == o.rootSig && gameSig == o.gameSig && commandType == o.commandType;
+        return rootSig == o.rootSig && gameSig == o.gameSig && commandType == o.commandType &&
+               commandBytes == o.commandBytes && layoutFingerprint == o.layoutFingerprint;
     }
 };
 
@@ -503,7 +555,10 @@ struct InternalSigKeyHash {
     size_t operator()(const InternalSigKey& k) const noexcept {
         uint64_t h = reinterpret_cast<uintptr_t>(k.rootSig);
         h = registry::Mix64(h ^ (reinterpret_cast<uintptr_t>(k.gameSig) * 0x9E3779B97F4A7C15ull));
-        return static_cast<size_t>(registry::Mix64(h ^ k.commandType));
+        const uint64_t tail = (static_cast<uint64_t>(k.commandType) << 32) |
+                              static_cast<uint64_t>(k.commandBytes);
+        h = registry::Mix64(h ^ tail);
+        return static_cast<size_t>(registry::Mix64(h ^ k.layoutFingerprint));
     }
 };
 
@@ -752,6 +807,10 @@ struct EmuDevice {
     ComPtr<ID3D12Fence> topoFence;
     // Contador monotonico u64 de topoFence; se incrementa SOLO bajo submitMu.
     uint64_t topoFenceNext = 0;
+    // Hotfix v0.10.5 (paridad Rust v0.10.6): ultimo fence value senalado en
+    // `fence` por ExecuteCommandLists (protegido por recordMu). Se usa para
+    // estampar los recursos retirados de TopologyCache (retencion diferida).
+    uint64_t submittedFence = 0;
     // Hito 5B: firmas internas {DISPATCH} stride 12 y {DRAW_INDEXED} stride 20.
     ComPtr<ID3D12CommandSignature> dispatchSig;
     ComPtr<ID3D12CommandSignature> drawIndexedSig;
@@ -822,8 +881,31 @@ struct EmuDevice {
     ~EmuDevice() {
         if (upload && uploadPtr) upload->Unmap(0, nullptr);
         uploadPtr = nullptr;
+        // Teardown del dispositivo: soltar recursos retenidos por TopologyCache.
+        try {
+            topoCache.ClearPendingRelease();
+        } catch (...) {
+        }
     }
 };
+
+// Hotfix v0.10.5 (paridad Rust v0.10.6): fence de retencion diferida del
+// TopologyCache. Sin fence de dispositivo => UINT64_MAX (retener hasta teardown).
+static uint64_t NextTopoRetireFence(const EmuDevice& d) noexcept {
+    if (!d.fence) return ~0ull;
+    const uint64_t n = d.submittedFence == ~0ull ? 0ull : (d.submittedFence + 1ull);
+    return n < 1ull ? 1ull : n;
+}
+
+// Estampa el retire fence y drena entradas retiradas cuyo fence ya completo.
+// Debe llamarse con recordMu tomado y ANTES de SyncGlobalInvalidations().
+static void RefreshTopoRetire(EmuDevice& d) {
+    d.topoCache.SetRetireFence(NextTopoRetireFence(d));
+    const uint64_t completed = d.fence ? d.fence->GetCompletedValue() : 0ull;
+    (void)d.topoCache.DrainReleased(completed);
+}
+
+static void LogTopoResolvedClamped(uint32_t resolved, uint32_t maxIndices);
 
 struct ProfSampleRef {
     uint32_t slot = 0;
@@ -911,9 +993,22 @@ LogThrottle g_topoPartialLog;
 LogThrottle g_topoRbFullLog;
 LogThrottle g_topoRbStaleLog;
 LogThrottle g_topoSignalFailLog;
+// Hotfix v0.10.5 (paridad Rust v0.10.6): fail-safe Enhanced Barriers, plan de
+// miss invalido y clamp de resolved_index_count.
+LogThrottle g_topoEnhancedBarrierLog;
+LogThrottle g_topoPlanSkipLog;
+LogThrottle g_topoResolvedClampLog;
 // Contador monotono de eventos topo_cache (sufijo seq= bajo captura para que
 // el dedupe interno de DiagLog no suprima eventos identicos).
 std::atomic<uint64_t> g_topoCacheSeq{0};
+
+static void LogTopoResolvedClamped(uint32_t resolved, uint32_t maxIndices) {
+    if (g_topoResolvedClampLog.Allow()) {
+        mh::DiagLog("warn", std::string("emu: TopologyCache resolved_index_count fuera de rango (resolved=") +
+                                std::to_string(resolved) + " max=" + std::to_string(maxIndices) +
+                                "); se usa max_indices");
+    }
+}
 
 static void WarnMultiQueueOnce(EmuDevice& d) {
     if (!d.multiQueueWarned.exchange(true) && g_multiQueueLog.Allow()) {
@@ -1183,8 +1278,22 @@ bool SplitMeshPipelineStream(const StreamView& sv, MeshStreamParts& out) noexcep
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
                 break;
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
                 AppendRaw(out.baseStream, it.ptr, it.size);
                 break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: {
+                AppendRaw(out.baseStream, it.ptr, it.size);
+                uint32_t f = 0;
+                if (it.size >= 8) std::memcpy(&f, it.ptr + 4, sizeof f);
+                AppendSubobj(out.emuBaseStream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS,
+                             mh::SanitizeGfxPipelineFlags(f));
+                if (mh::pso_cache::IsSafePodGfxSubobject(static_cast<uint32_t>(it.type))) {
+                    AppendRaw(out.podBaseStream, it.ptr, it.size);
+                } else {
+                    out.podGfxStreamSafe = false;
+                }
+                break;
+            }
             default:
                 AppendRaw(out.baseStream, it.ptr, it.size);
                 AppendRaw(out.emuBaseStream, it.ptr, it.size);
@@ -1197,6 +1306,9 @@ bool SplitMeshPipelineStream(const StreamView& sv, MeshStreamParts& out) noexcep
             }
         }
         if (out.podBaseStream.empty() || (out.podBaseStream.size() & 7u) != 0u) out.podGfxStreamSafe = false;
+        // Converted graphics PSO: empty INPUT_LAYOUT canonico antes de que el
+        // llamador anada ROOT_SIGNATURE (variante gfx) y PS/VS/topologia.
+        mh::AppendEmptyInputLayout(out.emuBaseStream);
         return true;
     } catch (...) {
         out = MeshStreamParts{};
@@ -1442,6 +1554,7 @@ const char* PsoStageName(mh::pso_cache::PsoStage stage) noexcept {
     case mh::pso_cache::PsoStage::GfxFast: return "gfx_fast";
     case mh::pso_cache::PsoStage::GfxFallback: return "gfx_fallback";
     case mh::pso_cache::PsoStage::AsCs: return "as_cs";
+    case mh::pso_cache::PsoStage::GfxTier0: return "gfx_tier0";
     }
     return "unknown";
 }
@@ -1993,7 +2106,8 @@ ID3D12PipelineState* CreateGfxPso(ID3D12Device2* dev, const std::vector<char>& b
                                   HRESULT& hr, const EmuDeviceOps& ops, uint64_t layoutHash = 0,
                                   uint32_t bundleCrc32 = 0,
                                   mh::pso_cache::PsoStage stage = mh::pso_cache::PsoStage::GfxFast,
-                                  uint64_t auxHash = 0, bool useCache = false, bool isLine = false) {
+                                  uint64_t auxHash = 0, bool useCache = false, bool isLine = false,
+                                  uint32_t origRsFlags = 0, uint32_t gfxRsFlags = 0) {
     if (!dev || !ops.createGfxPso || vsBytes.empty()) {
         hr = E_INVALIDARG;
         return nullptr;
@@ -2031,6 +2145,7 @@ ID3D12PipelineState* CreateGfxPso(ID3D12Device2* dev, const std::vector<char>& b
             if (psoLib) psoLib->Release();
             const HRESULT effLhr = FAILED(lhr) ? lhr : E_FAIL;
             LogDriverPsoFailure(PsoStageName(stage), "pipeline_lib", effLhr, dev, Hex64(layoutHash));
+            LogDriverPsoFailureDetail(PsoStageName(stage), layoutHash, buf, psBytes.size(), origRsFlags, gfxRsFlags);
             if (IsDeviceRemovedHr(dev, effLhr)) {
                 hr = effLhr;
                 return nullptr;
@@ -2066,6 +2181,8 @@ ID3D12PipelineState* CreateGfxPso(ID3D12Device2* dev, const std::vector<char>& b
             const std::string reasonSuffix = removed ? std::string() : std::string("; reintento sin CachedPSO");
             Diag("warn", "emu: pso_cache rechazado stage=" + std::string(PsoStageName(stage)) + " hr=" + hrb +
                              " (" + HrSymbolicName(effHr) + ")" + rrField + reasonSuffix);
+            LogDriverPsoFailureDetail(PsoStageName(stage), layoutHash, cachedBuf, psBytes.size(), origRsFlags,
+                                      gfxRsFlags);
             if (IsDeviceRemovedHr(dev, effHr)) return nullptr;
         }
     }
@@ -2076,6 +2193,7 @@ ID3D12PipelineState* CreateGfxPso(ID3D12Device2* dev, const std::vector<char>& b
         if (pso) pso->Release();
         hr = FAILED(hr) ? hr : E_FAIL;
         LogDriverPsoFailure(PsoStageName(stage), "live", hr, dev, Hex64(layoutHash));
+        LogDriverPsoFailureDetail(PsoStageName(stage), layoutHash, buf, psBytes.size(), origRsFlags, gfxRsFlags);
         return nullptr;
     }
     return pso;
@@ -2360,7 +2478,8 @@ static bool EnsureFallbackVariant(EmuPso& e, const EmuDeviceOps& ops) noexcept {
         ComPtr<ID3D12PipelineState> gfx;
         gfx.Attach(CreateGfxPso(df->dev, df->baseStream, df->psBytes, df->vsBytes, hrGfx, ops,
                                 df->layoutHash, df->bundleCrc, mh::pso_cache::PsoStage::GfxFallback,
-                                df->gfxAuxHash, df->podGfxStreamSafe, df->isLine));
+                                df->gfxAuxHash, df->podGfxStreamSafe, df->isLine, df->origRsFlags,
+                                df->gfxRsFlags));
         if (!gfx) {
             char hrb[24];
             std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hrGfx)));
@@ -2427,6 +2546,32 @@ void LogDriverPsoFailure(const char* stage, const char* source, HRESULT hr, ID3D
         if (!layoutHex.empty()) msg += " layout=" + layoutHex;
         const bool deviceRemoved = removed || hr == DXGI_ERROR_DEVICE_REMOVED;
         Diag(deviceRemoved ? "error" : "warn", msg);
+    } catch (...) {
+    }
+}
+
+void LogDriverPsoFailureDetail(const char* stage, uint64_t layoutHash, const std::vector<char>& stream, size_t psLen,
+                               uint32_t origRsFlags, uint32_t gfxRsFlags) noexcept {
+    try {
+        const uint8_t* p = stream.empty() ? nullptr : reinterpret_cast<const uint8_t*>(stream.data());
+        const mh::StreamDiag diag = mh::InspectStreamBytes(p, stream.size());
+        const std::string subobjs = diag.ok ? diag.description : std::string("invalid");
+        const std::string flags = diag.flags.has_value() ? Hex32(*diag.flags) : std::string("none");
+        char layoutb[24];
+        std::snprintf(layoutb, sizeof layoutb, "%016llx", static_cast<unsigned long long>(layoutHash));
+        char gfxb[16];
+        std::snprintf(gfxb, sizeof gfxb, "0x%x", static_cast<unsigned>(gfxRsFlags));
+        char origb[16];
+        std::snprintf(origb, sizeof origb, "0x%x", static_cast<unsigned>(origRsFlags));
+        // Paridad Rust v0.10.6 (Debug de Option<u32>): Some(n) / None.
+        std::string il = "None";
+        if (diag.inputLayoutElements.has_value())
+            il = "Some(" + std::to_string(*diag.inputLayoutElements) + ")";
+        const std::string msg = std::string("emu: driver_pso_failure_detail stage=") +
+                                (stage && *stage ? stage : "unknown") + " layout=" + layoutb + " subobjs=[" +
+                                subobjs + "] rs_flags=" + gfxb + " orig_rs_flags=" + origb + " flags=" + flags +
+                                " ps_len=" + std::to_string(psLen) + " input_layout_elems=" + il;
+        Diag("warn", msg);
     } catch (...) {
     }
 }
@@ -2709,9 +2854,11 @@ static bool BuildRootSignatureVariantsInternal(const void* blob, SIZE_T len, boo
         out.emuOffGfx = static_cast<int>(gfxParams.size());
         gfxParams.push_back(off);
 
-        const D3D12_ROOT_SIGNATURE_FLAGS cflags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
-            static_cast<UINT>(d.Flags) & (D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
-                                          D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED));
+        const uint32_t origFlags = static_cast<uint32_t>(d.Flags);
+        const uint32_t cflagsVal =
+            origFlags & (static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) |
+                         static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED));
+        const D3D12_ROOT_SIGNATURE_FLAGS cflags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(cflagsVal);
         D3D12_ROOT_SIGNATURE_DESC1 cd{};
         cd.NumParameters = static_cast<UINT>(computeParams.size());
         cd.pParameters = computeParams.data();
@@ -2725,9 +2872,8 @@ static bool BuildRootSignatureVariantsInternal(const void* blob, SIZE_T len, boo
             return false;
         }
 
-        const D3D12_ROOT_SIGNATURE_FLAGS gflags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
-            static_cast<UINT>(d.Flags) & ~static_cast<UINT>(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |
-                                                              D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS));
+        const uint32_t gflagsVal = GfxRootSignatureFlags(origFlags);
+        const D3D12_ROOT_SIGNATURE_FLAGS gflags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(gflagsVal);
         D3D12_ROOT_SIGNATURE_DESC1 gd{};
         gd.NumParameters = static_cast<UINT>(gfxParams.size());
         gd.pParameters = gfxParams.data();
@@ -2743,6 +2889,9 @@ static bool BuildRootSignatureVariantsInternal(const void* blob, SIZE_T len, boo
         out.rewriteGfx = true;
         out.numParams = d.NumParameters;
         out.offIsCbv = offIsCbv;
+        out.origFlags = origFlags;
+        out.gfxFlags = gflagsVal;
+        out.computeFlags = cflagsVal;
         out.gfxParamMap = std::move(gfxParamMap);
         out.computeParamMap = std::move(computeParamMap);
         out.params = std::move(origLayouts);
@@ -2790,8 +2939,7 @@ bool BuildHostRootSignatureBlob(const void* blob, SIZE_T len, std::vector<uint8_
         for (D3D12_ROOT_PARAMETER1& p : params) p.ShaderVisibility = RemapVis(p.ShaderVisibility);
         for (D3D12_STATIC_SAMPLER_DESC& s : samplers) s.ShaderVisibility = RemapVis(s.ShaderVisibility);
         const D3D12_ROOT_SIGNATURE_FLAGS flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
-            static_cast<UINT>(d.Flags) & ~static_cast<UINT>(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |
-                                                              D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS));
+            GfxRootSignatureFlags(static_cast<uint32_t>(d.Flags)));
         D3D12_ROOT_SIGNATURE_DESC1 hd{};
         hd.NumParameters = static_cast<UINT>(params.size());
         hd.pParameters = params.empty() ? nullptr : params.data();
@@ -2883,6 +3031,8 @@ static void FillRsOriginalIdentity(RsEmuInfo& info, const void* originalBlob, SI
 static void ApplyRsRewriteFields(RsEmuInfo& info, uint32_t nodeMask, const RootSigRewrite& rw) {
     info.nodeMask = nodeMask;
     info.numParams = rw.numParams;
+    info.origFlags = rw.origFlags;
+    info.gfxFlags = rw.gfxFlags;
     info.emuUav = rw.emuUav;
     info.emuSrv = rw.emuSrv;
     info.emuArgsGfx = rw.emuArgsGfx;
@@ -3056,6 +3206,8 @@ static bool EnsureRsVariants(ID3D12Device* dev, const std::shared_ptr<RsEmuInfo>
     info->gfxVariantRs.Attach(gfx);
     info->computeRs.Attach(comp);
     info->numParams = rw.numParams;
+    info->origFlags = rw.origFlags;
+    info->gfxFlags = rw.gfxFlags;
     info->emuUav = rw.emuUav;
     info->emuSrv = rw.emuSrv;
     info->emuArgsGfx = rw.emuArgsGfx;
@@ -3161,6 +3313,8 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
         const int emuOffGfx = rsReady && rsInfo ? rsInfo->emuOffGfx : -1;
         const int emuOffCompute = rsReady && rsInfo ? rsInfo->emuOffCompute : -1;
         const bool offIsCbv = rsReady && rsInfo ? rsInfo->offIsCbv : false;
+        const uint32_t origRsFlags = rsInfo ? rsInfo->origFlags : 0u;
+        const uint32_t gfxRsFlags = rsInfo ? rsInfo->gfxFlags : 0u;
         auto gfxMapCopy = [&]() {
             return rsReady && rsInfo ? std::make_shared<const std::vector<int32_t>>(rsInfo->gfxParamMap)
                                      : std::shared_ptr<const std::vector<int32_t>>();
@@ -3324,6 +3478,8 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                         zeroParseAbortLayout = Hex64(mi->layout_hash);
                                         LogDriverPsoFailure("gfx_fast", "pipeline_lib", effGhr, dev,
                                                             zeroParseAbortLayout);
+                                        LogDriverPsoFailureDetail("gfx_fast", mi->layout_hash, gfxBuf, psLen,
+                                                                  origRsFlags, gfxRsFlags);
                                         if (IsDeviceRemovedHr(dev, effGhr)) {
                                             zeroParseAbortHr = effGhr;
                                         }
@@ -3369,7 +3525,8 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                                 tier0Pso.Attach(CreateGfxPso(
                                                     dev, emuBaseStream, psVec, *tier0Blob, t0CreateHr, ops,
                                                     mi->layout_hash, mi->bundle_crc32,
-                                                    mh::pso_cache::PsoStage::GfxTier0, mi->gfx_aux_hash, true));
+                                                    mh::pso_cache::PsoStage::GfxTier0, mi->gfx_aux_hash, true,
+                                                    false, origRsFlags, gfxRsFlags));
                                             }
                                         }
                                     }
@@ -3453,6 +3610,8 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                 df->podGfxStreamSafe = true;
                                 df->lazyLoadFromDisk = true;
                                 df->isLine = false;
+                                df->origRsFlags = origRsFlags;
+                                df->gfxRsFlags = gfxRsFlags;
                                 df->cacheRoot = cacheRootSnapshot;
                                 emu->deferredFallback = std::move(df);
                             }
@@ -3997,7 +4156,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                 ComPtr<ID3D12PipelineState> gfx;
                 gfx.Attach(CreateGfxPso(dev, emuBaseStream, psUsed, conv.fast_vs, hrGfx, ops,
                                         layoutHash, psoBundleCrc, mh::pso_cache::PsoStage::GfxFast,
-                                        gfxAuxHash, podGfxStreamSafe));
+                                        gfxAuxHash, podGfxStreamSafe, false, origRsFlags, gfxRsFlags));
                 if (prof) dtGfxFast = QpcNowMs() - tGfx0;
                 if (!gfx) {
                     const HRESULT ab = AbortIfDeviceRemoved(hrGfx);
@@ -4035,7 +4194,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                         ComPtr<ID3D12PipelineState> t0Gfx;
                         t0Gfx.Attach(CreateGfxPso(dev, emuBaseStream, psUsed, conv.tier0_vs, hrT0, ops,
                                                   layoutHash, psoBundleCrc, mh::pso_cache::PsoStage::GfxTier0,
-                                                  gfxAuxHash, podGfxStreamSafe));
+                                                  gfxAuxHash, podGfxStreamSafe, false, origRsFlags, gfxRsFlags));
                         if (!t0Gfx) {
                             const HRESULT ab = AbortIfDeviceRemoved(hrT0);
                             if (FAILED(ab)) return ab;
@@ -4113,6 +4272,8 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                 df->variantFlags = conv.meta.fallback.flags;
                 df->gfxAuxHash = gfxAuxHash;
                 df->podGfxStreamSafe = podGfxStreamSafe;
+                df->origRsFlags = origRsFlags;
+                df->gfxRsFlags = gfxRsFlags;
                 emu->deferredFallback = std::move(df);
             } else {
                 HRESULT hrCs = E_FAIL;
@@ -4137,7 +4298,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                     ComPtr<ID3D12PipelineState> gfx;
                     gfx.Attach(CreateGfxPso(dev, emuBaseStream, psUsed, conv.fallback_vs, hrGfx, ops,
                                             layoutHash, psoBundleCrc, mh::pso_cache::PsoStage::GfxFallback,
-                                            gfxAuxHash, podGfxStreamSafe, emu->isLine));
+                                            gfxAuxHash, podGfxStreamSafe, emu->isLine, origRsFlags, gfxRsFlags));
                     if (!gfx) {
                         const HRESULT ab = AbortIfDeviceRemoved(hrGfx);
                         if (FAILED(ab)) {
@@ -4306,34 +4467,38 @@ void RegisterCommandSignature(void* sig, const D3D12_COMMAND_SIGNATURE_DESC* des
         MeshSigInfo info;
         info.rootSig = static_cast<const void*>(rootSig);
         if (desc) {
-            std::vector<IndirectArgDescInput> inputs;
             const UINT n = desc->NumArgumentDescs;
-            if (n && n <= 64 && desc->pArgumentDescs) inputs.reserve(n);
-            for (UINT i = 0; i < n && desc->pArgumentDescs; ++i) {
-                const D3D12_INDIRECT_ARGUMENT_DESC& d = desc->pArgumentDescs[i];
-                IndirectArgDescInput in;
-                in.type = static_cast<uint32_t>(d.Type);
-                switch (d.Type) {
-                case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
-                    in.rootParamIndex = d.Constant.RootParameterIndex;
-                    in.destOffsetDwords = d.Constant.DestOffsetIn32BitValues;
-                    in.numDwords = d.Constant.Num32BitValuesToSet;
-                    break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
-                    in.rootParamIndex = d.ConstantBufferView.RootParameterIndex;
-                    break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
-                    in.rootParamIndex = d.ShaderResourceView.RootParameterIndex;
-                    break;
-                case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
-                    in.rootParamIndex = d.UnorderedAccessView.RootParameterIndex;
-                    break;
-                default: break;
+            if (desc->pArgumentDescs && n > 0 && n <= 64) {
+                std::vector<IndirectArgDescInput> inputs;
+                inputs.reserve(n);
+                for (UINT i = 0; i < n && desc->pArgumentDescs; ++i) {
+                    const D3D12_INDIRECT_ARGUMENT_DESC& d = desc->pArgumentDescs[i];
+                    IndirectArgDescInput in;
+                    in.type = static_cast<uint32_t>(d.Type);
+                    switch (d.Type) {
+                    case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+                        in.rootParamIndex = d.Constant.RootParameterIndex;
+                        in.destOffsetDwords = d.Constant.DestOffsetIn32BitValues;
+                        in.numDwords = d.Constant.Num32BitValuesToSet;
+                        break;
+                    case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+                        in.rootParamIndex = d.ConstantBufferView.RootParameterIndex;
+                        break;
+                    case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+                        in.rootParamIndex = d.ShaderResourceView.RootParameterIndex;
+                        break;
+                    case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+                        in.rootParamIndex = d.UnorderedAccessView.RootParameterIndex;
+                        break;
+                    default: break;
+                    }
+                    inputs.push_back(in);
                 }
-                inputs.push_back(in);
+                info.layout = AnalyzeCommandSignature(inputs.empty() ? nullptr : inputs.data(),
+                                                      static_cast<uint32_t>(inputs.size()), desc->ByteStride);
+            } else {
+                info.layout.reason = "invalid_desc";
             }
-            info.layout = AnalyzeCommandSignature(inputs.empty() ? nullptr : inputs.data(),
-                                                  static_cast<uint32_t>(inputs.size()), desc->ByteStride);
         } else {
             info.layout.reason = "null_desc";
         }
@@ -5066,6 +5231,7 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
         }
         if (!disabled) {
             std::lock_guard<std::mutex> rl(d->recordMu);
+            if (signalValue != 0) d->submittedFence = signalValue;
             for (const auto& s : emuStates) {
                 if (s->emuScratchRecorded) d->committedScratchState = s->emuScratchStateAfter;
                 if (s->emuTouchedNorm) d->committedNormState = s->emuNormStateAfter;
@@ -5749,9 +5915,16 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
         // En MISS (Frame 1): FAST CS (+ compactor de 3 pasos si hay degenerados)
         // hacia un buffer DEFAULT persistente.
         // -------------------------------------------------------------------
+        const bool topoTier0SkippedEnhanced =
+            choice == VariantChoice::kFast && e->fast.available && !e->hasAs && !e->isLine &&
+            !e->fast.compacted && e->fast.indexR16 && e->fast.maxGroups > 0u && e->fast.maxPrims > 0u &&
+            TopoCacheEnabled() && s->enhancedBarriersSeen;
+        if (topoTier0SkippedEnhanced && g_topoEnhancedBarrierLog.Allow()) {
+            Diag("warn", "emu: TopologyCache omitido (enhanced_barriers); fallback a FAST dinamico");
+        }
         if (choice == VariantChoice::kFast && e->fast.available && !e->hasAs && !e->isLine &&
             !e->fast.compacted && e->fast.indexR16 && e->fast.maxGroups > 0u && e->fast.maxPrims > 0u &&
-            TopoCacheEnabled()) {
+            TopoCacheEnabled() && !s->enhancedBarriersSeen) {
             TopoDeps deps{};
             {
                 std::lock_guard<std::mutex> tlk(e->topoMu);
@@ -5785,6 +5958,10 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                     uint32_t cxT = 0, cyT = 0, czT = 0;
                     ComputeChunkDims(x, y, z, e->fast.maxGroups, cxT, cyT, czT);
                     if (cxT > 0 && cyT > 0 && czT > 0) {
+                        // Orden critico (paridad Rust v0.10.6): estampar el
+                        // retire fence ANTES de que cualquier invalidacion
+                        // retire entradas, y drenar las ya completadas.
+                        RefreshTopoRetire(*dp);
                         dp->topoCache.SyncGlobalInvalidations();
                         ID3D12GraphicsCommandList* cl = static_cast<ID3D12GraphicsCommandList*>(self);
                         ID3D12CommandSignature* drawSigPtr = dp->drawIndexedSig.Get();
@@ -5798,18 +5975,34 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     const UINT nx = (std::min)(cxT, x - ox);
                                     const UINT ny = (std::min)(cyT, y - oy);
                                     const UINT nz = (std::min)(czT, z - oz);
-                                    const uint64_t groups64 = static_cast<uint64_t>(nx) * ny * nz;
-                                    const uint64_t maxPrims64 = groups64 * static_cast<uint64_t>(e->fast.maxPrims);
-                                    const uint64_t maxIndices64 = maxPrims64 * 3ull;
-                                    if (groups64 == 0ull || maxPrims64 == 0ull || maxIndices64 > 0xFFFFFFFFull ||
-                                        maxIndices64 * 2ull > static_cast<uint64_t>(kScratchCap)) {
+                                    const std::optional<TopoMissPlan> planOpt = PlanTopoMiss(
+                                        nx, ny, nz, e->fast.maxPrims, deps.maxVerts, e->fast.maxGroups,
+                                        e->fast.indexR16, needCompact);
+                                    if (!planOpt.has_value()) {
+                                        if (g_topoPlanSkipLog.Allow()) {
+                                            Diag("warn",
+                                                 std::string("emu: TopologyCache omitido (limites/plan invalido nx=") +
+                                                     std::to_string(nx) + " ny=" + std::to_string(ny) +
+                                                     " nz=" + std::to_string(nz) +
+                                                     " max_prims=" + std::to_string(e->fast.maxPrims) +
+                                                     " max_verts=" + std::to_string(deps.maxVerts) +
+                                                     " max_groups=" + std::to_string(e->fast.maxGroups) +
+                                                     "); fallback a FAST dinamico");
+                                        }
                                         handledAll = false;
                                         break;
                                     }
+                                    const TopoMissPlan& plan = *planOpt;
+                                    const uint64_t maxIndices64 = plan.maxIndices;
                                     const TopologyCacheKey key{psoKey, ox, oy, oz, nx, ny, nz, depsHash};
                                     const UINT off6[6] = {ox, oy, oz, nx, ny, nz};
                                     TopoGpuEntry* hitEntry = dp->topoCache.Get(key);
-                                    if (hitEntry) {
+                                    const bool hitEntryValid = hitEntry && hitEntry->ibRes.Get() != nullptr &&
+                                                               hitEntry->ibVa != 0 && hitEntry->dimsVa != 0 &&
+                                                               hitEntry->offVa != 0 && hitEntry->ibSizeBytes != 0 &&
+                                                               hitEntry->ibFmt ==
+                                                                   static_cast<uint32_t>(DXGI_FORMAT_R16_UINT);
+                                    if (hitEntryValid) {
                                         // Promocion asincrona (sin esperas): solo si el slot
                                         // fue enviado y su fence propia completo.
                                         if (!hitEntry->resolvedIndexCount.has_value() &&
@@ -5876,9 +6069,10 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                             s->emuBoundOffValid = true;
                                             std::memcpy(s->emuBoundOff, off6, sizeof(off6));
                                         }
-                                        const uint32_t drawCnt =
-                                            resolved.has_value() ? *resolved
-                                                                 : static_cast<uint32_t>(maxIndices64);
+                                        const uint32_t maxIdxU32 = static_cast<uint32_t>(maxIndices64);
+                                        const auto sanitized = SanitizeResolvedIndexCount(resolved, maxIdxU32);
+                                        const uint32_t drawCnt = sanitized.first;
+                                        if (sanitized.second) LogTopoResolvedClamped(resolved.value_or(0u), maxIdxU32);
                                         ops.drawIndexedInstanced(cl, drawCnt, 1, 0, 0, 0);
                                         emittedAny = true;
                                         {
@@ -5914,13 +6108,11 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         handledAll = false;
                                         break;
                                     }
-                                    const uint64_t idxBytesAligned = (maxIndices64 * 2ull + 255ull) & ~255ull;
-                                    const uint64_t argsOff = idxBytesAligned;
-                                    const uint64_t numBlocks = (maxPrims64 + 255ull) / 256ull;
-                                    const uint64_t blocksOff = argsOff + 256ull;
-                                    const uint64_t allocBytes = needCompact
-                                        ? blocksOff + ((numBlocks * 4ull + 255ull) & ~255ull)
-                                        : (idxBytesAligned > 256ull ? idxBytesAligned : 256ull);
+                                    const uint64_t idxBytesAligned = plan.idxBytesAligned;
+                                    const uint64_t argsOff = plan.argsOff;
+                                    const uint64_t numBlocks = plan.numBlocks;
+                                    const uint64_t blocksOff = plan.blocksOff;
+                                    const uint64_t allocBytes = plan.allocBytes;
                                     ID3D12Resource* rawIb = nullptr;
                                     const HRESULT hrIb = ops.createBuffer(
                                         dp->dev.Get(), D3D12_HEAP_TYPE_DEFAULT, allocBytes,
@@ -5943,6 +6135,10 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         ops.resourceBarrier(cl, 1, &tbInit);
                                     }
                                     const uint64_t ibVa = ibRes->GetGPUVirtualAddress();
+                                    if (ibVa == 0ull) {
+                                        handledAll = false;
+                                        break;
+                                    }
                                     ID3D12Resource* rawDims = nullptr;
                                     const HRESULT hrDm = ops.createBuffer(
                                         dp->dev.Get(), D3D12_HEAP_TYPE_UPLOAD, 256ull, D3D12_RESOURCE_FLAG_NONE,
@@ -5976,6 +6172,10 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         dimsRes->Unmap(0, nullptr);
                                     }
                                     const uint64_t baseVa = dimsRes->GetGPUVirtualAddress();
+                                    if (baseVa == 0ull) {
+                                        handledAll = false;
+                                        break;
+                                    }
                                     const uint64_t dimsVa = baseVa + kUploadDimsOffset;
                                     const uint64_t offVa = baseVa;
 
@@ -6035,7 +6235,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         ID3D12PipelineState* pCnt = dp->topoCompactor.psoCount.Get();
                                         ID3D12PipelineState* pScn = dp->topoCompactor.psoScan.Get();
                                         ID3D12PipelineState* pSct = dp->topoCompactor.psoScatter.Get();
-                                        const UINT cfg[4] = {static_cast<UINT>(maxPrims64),
+                                        const UINT cfg[4] = {static_cast<UINT>(plan.maxPrimsTotal),
                                                              static_cast<UINT>(numBlocks),
                                                              static_cast<UINT>(argsOff),
                                                              static_cast<UINT>(blocksOff)};
@@ -6101,10 +6301,13 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     }
                                     (void)BindGraphicsOffImpl(cl, ops, static_cast<UINT>(e->emuOffGfx), off6,
                                                               offVa, e->offIsCbv);
-                                    const uint32_t drawCnt = resolvedCnt.has_value()
-                                        ? *resolvedCnt
-                                        : static_cast<uint32_t>(maxIndices64);
-                                    ops.drawIndexedInstanced(cl, drawCnt, 1, 0, 0, 0);
+                                    const uint32_t missMaxIdxU32 = static_cast<uint32_t>(maxIndices64);
+                                    const auto missSanitized =
+                                        SanitizeResolvedIndexCount(resolvedCnt, missMaxIdxU32);
+                                    if (missSanitized.second) {
+                                        LogTopoResolvedClamped(resolvedCnt.value_or(0u), missMaxIdxU32);
+                                    }
+                                    ops.drawIndexedInstanced(cl, missSanitized.first, 1, 0, 0, 0);
                                     emittedAny = true;
 
                                     s->emuBoundComputeRs = nullptr;
@@ -6930,8 +7133,14 @@ ID3D12CommandSignature* GetOrCreateInternalSignature(EmuDevice& d, ID3D12Device*
                                                      ID3D12RootSignature* rootSig,
                                                      D3D12_INDIRECT_ARGUMENT_TYPE commandType,
                                                      uint32_t commandBytes) {
-    if (!dev || !ops.createCommandSignature || !rootSig) return nullptr;
-    const InternalSigKey key{static_cast<const void*>(rootSig), gameSig, static_cast<uint32_t>(commandType)};
+    if (!dev || !ops.createCommandSignature || !rootSig || !gameSig) return nullptr;
+    uint32_t stride = 0;
+    if (!ValidateInternalSignatureLayout(layout, static_cast<uint32_t>(commandType), commandBytes, &stride))
+        return nullptr;
+    const uint64_t fingerprint =
+        InternalSigLayoutFingerprint(layout, static_cast<uint32_t>(commandType), commandBytes);
+    const InternalSigKey key{static_cast<const void*>(rootSig), gameSig,
+                             static_cast<uint32_t>(commandType), commandBytes, fingerprint};
     auto it = d.internalSigs.find(key);
     if (it != d.internalSigs.end()) return it->second.Get();
     if (d.internalSigs.size() >= 4096) return nullptr;
@@ -6968,14 +7177,14 @@ ID3D12CommandSignature* GetOrCreateInternalSignature(EmuDevice& d, ID3D12Device*
         cmd.Type = commandType;
         descs.push_back(cmd);
         D3D12_COMMAND_SIGNATURE_DESC csd{};
-        csd.ByteStride = layout.prefixBytes + commandBytes;
+        csd.ByteStride = stride;
         csd.NumArgumentDescs = static_cast<UINT>(descs.size());
         csd.pArgumentDescs = descs.data();
         csd.NodeMask = 0;
         ID3D12CommandSignature* created = nullptr;
         const HRESULT hr = ops.createCommandSignature(dev, &csd, rootSig, IID_PPV_ARGS(&created));
-        if (FAILED(hr) || !created) {
-            if (created) created->Release();
+        if (FAILED(hr)) {
+            // Nunca leer `created` en fallo (el puntero de salida no es valido).
             if (g_indirectSkipLog.Allow()) {
                 char hrb[24];
                 std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hr)));
@@ -6984,6 +7193,7 @@ ID3D12CommandSignature* GetOrCreateInternalSignature(EmuDevice& d, ID3D12Device*
             }
             return nullptr;
         }
+        if (!created) return nullptr;
         try {
             auto ins = d.internalSigs.try_emplace(key);
             ins.first->second.Attach(created);
@@ -6991,7 +7201,7 @@ ID3D12CommandSignature* GetOrCreateInternalSignature(EmuDevice& d, ID3D12Device*
         } catch (...) {
             // B1 (Hito 6): si try_emplace/Attach lanza (p.ej. bad_alloc), liberar
             // la firma recien creada antes de propagar al catch externo.
-            if (created) created->Release();
+            created->Release();
             throw;
         }
     } catch (...) {
@@ -7021,13 +7231,9 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
         if (!GetMeshCommandSignatureInfo(sig, &layout, &sigRoot)) return skip("firma no mesh");
         // MaxCommandCount == 0: ExecuteIndirect no ejecuta nada (no-op GPU puro).
         if (maxCount == 0) return true;
-        if (!layout.supported)
-            return skipStr(std::string("firma no soportada: ") + (layout.reason ? layout.reason : "?"));
-        if (layout.byteStride == 0 || (layout.byteStride & 3u) != 0 ||
-            layout.byteStride > kMaxIndirectRecordStride)
-            return skip("stride de firma fuera de limite/alineacion");
-        if (maxCount > kMaxIndirectCommands)
-            return skip("maxCount excede limite practico 4096");
+        if (const char* layoutWhy = ValidateIndirectLayout(layout, maxCount)) {
+            return skip(layoutWhy);
+        }
         if (!args) return skip("argument buffer nulo");
         if ((argsOff & 3ull) != 0) return skip("ArgumentBufferOffset no alineado a 4");
         const D3D12_RESOURCE_DESC argsDesc = args->GetDesc();
@@ -7095,22 +7301,24 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             if (!found) return skip("PSO no emulado");
             e = found.get();
         }
-        if (e->rejected || (!e->fast.available && !e->fallback.available)) return skip("emulacion no lista");
-        if (s->gfx.rs != e->gameRs) return skip("root signature activa distinta a la del PSO");
-        if (e->emuUav < 0 || e->emuSrv < 0 || e->emuArgsGfx < 0 || e->emuArgsCompute < 0 || e->emuOffGfx < 0 ||
-            e->emuOffCompute < 0 || !e->computeRs || !e->gfxRs)
-            return skip("indices/root signatures emu invalidos");
+        const int32_t emuIndices[6] = {e->emuUav, e->emuSrv, e->emuArgsGfx, e->emuArgsCompute, e->emuOffGfx,
+                                       e->emuOffCompute};
+        if (!IndirectPsoReady(e->rejected, s->gfx.rs, e->gameRs, e->computeRs, e->gfxRs, emuIndices,
+                              e->fast.available, e->fallback.available)) {
+            return skip("PSO degradado/sin variante o root signature no coincide");
+        }
         if (e->offIsCbv && (!ops.setComputeRootConstantBufferView || !ops.setGraphicsRootConstantBufferView))
             return skip("off_is_cbv sin setters CBV");
+        if (sigRoot && sigRoot != static_cast<const void*>(e->gameRs))
+            return skip("root signature de firma no coincide con el PSO");
 
         // Hito 6: argumentos prefijo (root constants/CBV/SRV/UAV) requieren que
         // la firma apunte a la misma root signature del juego y que cada
         // argumento sea compatible con el tipo del root parameter.
         const bool hasPrefix = layout.hasPrefixArgs;
         if (hasPrefix) {
-            if (!sigRoot) return skip("firma con prefijos sin pRootSignature");
-            if (sigRoot != static_cast<const void*>(e->gameRs))
-                return skip("pRootSignature de firma no coincide con el PSO");
+            if (!sigRoot || sigRoot != static_cast<const void*>(e->gameRs))
+                return skip("firma con prefijos sin pRootSignature coincidente");
             if (!e->rsInfo) return skip("sin layout de root signature para prefijos");
             std::vector<RootParamSigInfo> pinfo;
             pinfo.reserve(e->rsInfo->params.size());
@@ -7151,7 +7359,6 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             WarnMultiQueueOnce(*dp);
             return skip("multi-cola deshabilitado");
         }
-        if (!dp->dispatchSig || !dp->drawIndexedSig) return skip("command signatures internas no listas");
 
         VariantSelection sel;
         if (cacheHit) {
@@ -7193,47 +7400,49 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             Diag("warn", "emu: sin evidencia de index_size/UVI por-draw (root constants b1[0]); no se promociona FAST");
         }
         if (sel.choice == VariantChoice::kNone) return skip("sin variante FAST/FALLBACK valida");
-        const VariantInfo* vp = (sel.choice == VariantChoice::kFast) ? &e->fast : &e->fallback;
-        if (!vp->cs || !vp->gfx || vp->maxGroups == 0 || vp->maxPrims == 0)
-            return skip("variante seleccionada incompleta");
         // Hito 6: FAST compacted escribe multiples records DRAW_INDEXED por
         // grupo; no admite prefijos root por comando sin corromper args. Se
         // degrada fail-safe a FALLBACK legacy non-compacted (R32) y se loguea.
-        if (hasPrefix && vp->compacted) {
-            if (!e->fallback.available && e->deferredFallback) {
-                EmuDeviceOps devOps;
-                devOps.createComputePso = ops.createComputePso;
-                devOps.createGfxPso = ops.createGfxPso;
-                (void)EnsureFallbackVariant(*e, devOps);
-            }
-            const VariantInfo& fb = e->fallback;
-            if (!fb.available || !fb.cs || !fb.gfx || fb.compacted || fb.indexR16 || fb.maxGroups == 0 ||
-                fb.maxPrims == 0) {
-                return skip("FAST compacted con prefijos y sin FALLBACK legacy non-compacted");
-            }
-            if (g_indirectCompactedPrefixLog.Allow()) {
-                Diag("warn", "emu: ExecuteIndirect(DISPATCH_MESH) FAST compacted incompatible con prefijos; "
-                             "degradado a FALLBACK legacy non-compacted");
-            }
-            vp = &fb;
+        const bool useFbForPrefix =
+            hasPrefix && sel.choice == VariantChoice::kFast && e->fast.compacted;
+        if (useFbForPrefix && !e->fallback.available && e->deferredFallback) {
+            EmuDeviceOps devOps;
+            devOps.createComputePso = ops.createComputePso;
+            devOps.createGfxPso = ops.createGfxPso;
+            (void)EnsureFallbackVariant(*e, devOps);
+        }
+        const VariantInfo* vp =
+            (useFbForPrefix || sel.choice == VariantChoice::kFallback) ? &e->fallback : &e->fast;
+        if (!vp->available || (useFbForPrefix && (vp->compacted || vp->indexR16)))
+            return skip("variante seleccionada invalida");
+        if (!vp->cs || !vp->gfx || vp->maxGroups == 0 || vp->maxPrims == 0)
+            return skip("variante seleccionada incompleta");
+        if (useFbForPrefix && g_indirectCompactedPrefixLog.Allow()) {
+            Diag("warn", "emu: ExecuteIndirect(DISPATCH_MESH) FAST compacted incompatible con prefijos; "
+                         "degradado a FALLBACK legacy non-compacted");
         }
         const VariantInfo& v = *vp;
-        if (!dp->zeroBlob) return skip("zeroBlob no disponible");
+        if (!dp->scratch || dp->scratchVA == 0 || !dp->zeroBlob || dp->zeroVA == 0 || !dp->dispatchSig ||
+            !dp->drawIndexedSig) {
+            return skip("recursos emu/command signatures internas no disponibles");
+        }
         if (e->hasAs && (!e->asCsPso || !dp->asDispatchArgBuf)) return skip("variante AS+MS incompleta");
-        if (v.compacted && !dp->drawIndexedSig) return skip("variante compacted sin drawIndexedSig");
         if (countBuf) {
-            if (!EnsureNormBuffer(*dp, ops)) return skip("buffer normalizado no disponible");
             uint64_t normBytes = 0;
             if (!IndirectNormRange(maxCount, layout.byteStride, kIndirectNormBytes, &normBytes))
                 return skip("registros exceden buffer normalizado");
-            if (!EnsureCountPrepass(*dp, ops)) return skip("count pre-pass PSO no disponible");
+            if (!EnsureNormBuffer(*dp, ops) || !EnsureCountPrepass(*dp, ops))
+                return skip("norm buffer / count prepass no disponible");
+            if (!dp->normBuf || dp->normVA == 0 || !dp->countPrepRs || !dp->countPrepPso || !ops.dispatch)
+                return skip("count prepass incompleto");
         }
         if (hasPrefix) {
             if (!ops.createCommandSignature) return skip("sin createCommandSignature para prefijos");
-            if (!EnsureDrawRecBuffer(*dp, ops)) return skip("buffer draw-record combinado no disponible");
             if (static_cast<uint64_t>(layout.prefixBytes) + sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) >
                 kIndirectDrawRecBytes)
                 return skip("prefijo excede buffer draw-record");
+            if (!EnsureDrawRecBuffer(*dp, ops)) return skip("buffer draw-record combinado no disponible");
+            if (!dp->drawRecBuf) return skip("draw_rec_buf no disponible");
         }
 
         // Firmas internas: simple sin prefijos usa las del dispositivo

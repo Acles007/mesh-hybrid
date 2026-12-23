@@ -687,6 +687,84 @@ bool IndirectNormRange(uint32_t maxCommandCount, uint32_t byteStride, uint64_t c
     return true;
 }
 
+namespace {
+
+constexpr uint32_t kV0105MaxIndirectCommands = 4096u;
+constexpr uint32_t kV0105MaxIndirectRecordStride = 512u;
+constexpr uint32_t kV0105MeshArgBytes = 12u;
+constexpr uint32_t kV0105DrawIndexedBytes = 20u;
+constexpr uint64_t kFnv1a64Offset = 0xCBF29CE484222325ull;
+constexpr uint64_t kFnv1a64Prime = 0x100000001B3ull;
+
+inline void FeedU32Le(uint64_t& h, uint32_t v) noexcept {
+    for (int i = 0; i < 4; ++i) {
+        h ^= static_cast<uint64_t>((v >> (8 * i)) & 0xFFu);
+        h *= kFnv1a64Prime;
+    }
+}
+
+}  // namespace
+
+const char* ValidateIndirectLayout(const CommandSignatureLayout& layout, uint32_t maxCount) noexcept {
+    if (!layout.supported) return "firma no soportada";
+    if (layout.byteStride < 4u || layout.byteStride > kV0105MaxIndirectRecordStride ||
+        (layout.byteStride & 3u) != 0u)
+        return "stride de firma fuera de limite/alineacion";
+    if (maxCount > kV0105MaxIndirectCommands) return "maxCount excede limite practico 4096";
+    const uint64_t meshEnd = static_cast<uint64_t>(layout.meshOffset) + kV0105MeshArgBytes;
+    if (meshEnd > static_cast<uint64_t>(layout.byteStride)) return "mesh_offset fuera del record";
+    return nullptr;
+}
+
+bool IndirectPsoReady(bool rejected, const void* clGfxRs, const void* psoGameRs, const void* computeRs,
+                      const void* gfxRs, const int32_t emuIndices[6], bool hasFast, bool hasFallback) noexcept {
+    if (rejected || psoGameRs == nullptr || clGfxRs != psoGameRs) return false;
+    if (computeRs == nullptr || gfxRs == nullptr) return false;
+    if (!emuIndices) return false;
+    for (int i = 0; i < 6; ++i) {
+        if (emuIndices[i] < 0) return false;
+    }
+    if (!hasFast && !hasFallback) return false;
+    return true;
+}
+
+bool ValidateInternalSignatureLayout(const CommandSignatureLayout& layout, uint32_t tailType,
+                                     uint32_t tailBytes, uint32_t* outStride) noexcept {
+    if (!layout.supported) return false;
+    const uint32_t kDispatch = static_cast<uint32_t>(IndirectArgType::kDispatch);
+    const uint32_t kDrawIndexed = static_cast<uint32_t>(IndirectArgType::kDrawIndexed);
+    const bool tailOk = (tailType == kDispatch && tailBytes == kV0105MeshArgBytes) ||
+                        (tailType == kDrawIndexed && tailBytes == kV0105DrawIndexedBytes);
+    if (!tailOk) return false;
+    if (layout.numArgs == 0u || layout.numArgs > 64u || layout.prefixBytes == 0u) return false;
+    if (layout.prefixArgs.size() + 1u != static_cast<size_t>(layout.numArgs)) return false;
+    const uint64_t stride64 = static_cast<uint64_t>(layout.prefixBytes) + static_cast<uint64_t>(tailBytes);
+    if (stride64 == 0ull || stride64 > static_cast<uint64_t>(kV0105MaxIndirectRecordStride) ||
+        (stride64 & 3ull) != 0ull)
+        return false;
+    if (outStride) *outStride = static_cast<uint32_t>(stride64);
+    return true;
+}
+
+uint64_t InternalSigLayoutFingerprint(const CommandSignatureLayout& layout, uint32_t tailType,
+                                      uint32_t tailBytes) noexcept {
+    uint64_t h = kFnv1a64Offset;
+    FeedU32Le(h, layout.byteStride);
+    FeedU32Le(h, layout.prefixBytes);
+    FeedU32Le(h, tailType);
+    FeedU32Le(h, tailBytes);
+    FeedU32Le(h, static_cast<uint32_t>(layout.prefixArgs.size()));
+    for (const IndirectPrefixArg& p : layout.prefixArgs) {
+        FeedU32Le(h, p.type);
+        FeedU32Le(h, p.offset);
+        FeedU32Le(h, p.size);
+        FeedU32Le(h, p.rootParamIndex);
+        FeedU32Le(h, p.destOffsetDwords);
+        FeedU32Le(h, p.numDwords);
+    }
+    return h;
+}
+
 void ComputeChunkDims(uint32_t x, uint32_t y, uint32_t z, uint32_t maxGroups, uint32_t& cx, uint32_t& cy,
                       uint32_t& cz) noexcept {
     cx = x;

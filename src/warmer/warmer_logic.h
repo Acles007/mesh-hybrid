@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -332,6 +333,24 @@ struct WarmerReport {
 
 // JSON UTF-8 con claves ordenadas alfabeticamente (arrays en el orden dado).
 std::string BuildReportJson(const WarmerReport& r);
+
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.5 (paridad Rust v0.10.6 Bloque 3): flags y streams gfx
+// ---------------------------------------------------------------------------
+// Flags GFX/host de root signature: limpia TODOS los DENY_*_ROOT_ACCESS,
+// conserva ALLOW_STREAM_OUTPUT y los flags heap-direct, y fuerza
+// ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.
+uint32_t GfxRootSignatureFlags(uint32_t orig) noexcept;
+// D3D12_PIPELINE_STATE_FLAGS saneados: solo TOOL_DEBUG (0x1) y
+// ALLOW_DERIVATION (0x2 documentado, sin macro en d3d12.h).
+uint32_t SanitizeGfxPipelineFlags(uint32_t flags) noexcept;
+// Sanea el subobjeto FLAGS de un gfx_state.bin (resto de bytes intacto).
+// nullopt si el stream no es parseable o contiene un subobjeto no permitido.
+std::optional<std::vector<uint8_t>> SanitizeGfxStateFlagsBytes(const std::vector<uint8_t>& gfxState) noexcept;
+// Orden canonico de subobjetos del stream gfx del warmer (tipos
+// D3D12_PIPELINE_STATE_SUBOBJECT_TYPE): [estado POD], INPUT_LAYOUT, RS, PS, VS,
+// TOPOLOGY (paridad Rust build_gfx_stream v0.10.6).
+std::vector<uint32_t> GfxStreamSubobjectOrder(bool minimal);
 
 // Helper de rutas Windows (sin D3D12).
 std::wstring JoinPathW(const std::wstring& dir, const std::wstring& name);

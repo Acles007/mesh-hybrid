@@ -19,6 +19,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../../src/proxy/emu_logic.h"
@@ -39,6 +40,10 @@ bool RiidIsDeviceQi(const GUID& g);
 bool RiidIsHookableClQi(const GUID& g);
 void ScanBarrierGroupsForTest(const D3D12_BARRIER_GROUP* groups, UINT numGroups);
 void ResetTraceClStateForTest();
+std::string FormatClTraceLineForTest(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAfter,
+                                     uint32_t type, bool hasList6, bool hasList7, bool hooked);
+void EmitClTraceForTest(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAfter, uint32_t type,
+                        bool hasList6, bool hasList7, bool hooked);
 void HookSlotTest(void* obj, int slot, void* hook);
 void* OrigForTest(void* obj);
 }  // namespace mh::proxy_test
@@ -55,6 +60,22 @@ void Check(bool cond, const char* what) {
 }
 
 inline bool GuidEq(const GUID& a, const GUID& b) { return std::memcmp(&a, &b, sizeof(GUID)) == 0; }
+
+size_t CountNeedle(const std::string& s, const std::string& needle) {
+    size_t n = 0;
+    if (needle.empty()) return 0;
+    for (size_t pos = 0; (pos = s.find(needle, pos)) != std::string::npos; pos += needle.size()) ++n;
+    return n;
+}
+
+std::string FindLineContaining(const std::string& text, const std::string& needle) {
+    const size_t at = text.find(needle);
+    if (at == std::string::npos) return std::string();
+    size_t start = text.rfind('\n', at);
+    start = (start == std::string::npos) ? 0 : start + 1;
+    const size_t end = text.find('\n', at);
+    return text.substr(start, end == std::string::npos ? end : end - start);
+}
 
 inline mh::emu::GuidValue ToGv(const GUID& g) {
     mh::emu::GuidValue v{};
@@ -444,7 +465,8 @@ void TestClQiFilteringAndReentrancy() {
     mainObj.alt = nullptr;
     const int qiBefore = g_clQiCalls;
     HookCommandList(&mainObj);
-    Check(g_clQiCalls - qiBefore == 4, "CL QI reentrancia: 4 QIs internas con guarda");
+    Check(g_clQiCalls - qiBefore == 7,
+          "CL QI reentrancia: 7 QIs internas con guarda (List + List8/9/10 sizing)");
     Check(vtMain->s[0] != (void*)&FakeClQi, "CL QI reentrancia: sigue hookeada");
 }
 
@@ -762,9 +784,24 @@ void TestTraceClEnvToggle() {
               active.find("\"has_list7\":true") != std::string::npos &&
               active.find("\"hooked\":true") != std::string::npos,
           "trace: incluye flags has_list6/has_list7/hooked");
-    Check(active.find("\"type\":0") != std::string::npos, "trace: incluye tipo numerico de CL");
+    const std::string traceLine = FindLineContaining(active, "\"event\":\"reset_vtable_change\"");
+    Check(!traceLine.empty(), "trace: linea cl_trace localizada");
+    Check(CountNeedle(traceLine, "\"type\":") == 1 && traceLine.find("\"type\":\"cl_trace\"") != std::string::npos,
+          "trace: exactamente una clave type (solo type cl_trace)");
+    Check(traceLine.find("\"cl_type\":0") != std::string::npos, "trace: clave cl_type con tipo numerico");
+    Check(traceLine.find("\"type\":0") == std::string::npos, "trace: sin clave duplicada type numerica");
     Check(active.find("\"type\":\"session_start\"") != std::string::npos,
           "trace: append sobre capture.jsonl existente con captura off");
+
+    // Funcion pura de formateo (paridad Rust cl_trace_line).
+    const std::string fmt = mh::proxy_test::FormatClTraceLineForTest(
+        "reset_vtable_change", reinterpret_cast<void*>(static_cast<uintptr_t>(0x1234)), 0x1000, 0x2000, 3, true,
+        true, true);
+    Check(!fmt.empty() && fmt.back() == '\n', "trace: FormatClTraceLine termina en newline");
+    Check(CountNeedle(fmt, "\"type\":") == 1 && fmt.find("\"type\":\"cl_trace\"") != std::string::npos,
+          "trace: FormatClTraceLine unica clave type cl_trace");
+    Check(fmt.find("\"cl_type\":3") != std::string::npos && fmt.find("\"type\":3") == std::string::npos,
+          "trace: FormatClTraceLine usa cl_type numerico");
 
     // Apagado: no debe escribir nuevas lineas.
     SetEnvironmentVariableW(L"MESH_HYBRID_TRACE_CL", L"0");
@@ -776,6 +813,83 @@ void TestTraceClEnvToggle() {
     SetEnvironmentVariableW(L"MESH_HYBRID_TRACE_CL", nullptr);
     ResetTraceClStateForTest();
 
+    (void)mh::LogInit(L"", false, false, std::wstring(), false);
+    fs::remove_all(dir, ec);
+}
+
+void TestTraceClConcurrency() {
+    using namespace mh::proxy_test;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path dir = fs::temp_directory_path(ec) / ("mesh_hybrid_trace_conc_" + std::to_string(stamp));
+    if (ec) {
+        Check(false, "trace conc: temp_directory_path");
+        return;
+    }
+    fs::remove_all(dir, ec);
+    const bool initOk = mh::LogInit(dir.wstring(), false, true, std::wstring(), false);
+    Check(initOk, "trace conc: LogInit");
+    const fs::path capture = dir / "capture.jsonl";
+
+    SetEnvironmentVariableW(L"MESH_HYBRID_TRACE_CL", L"1");
+    ResetTraceClStateForTest();
+    constexpr int kLinesPerThread = 120;
+    auto worker = [](int tid) {
+        for (int i = 0; i < kLinesPerThread; ++i) {
+            EmitClTraceForTest(
+                "reset_vtable_change",
+                reinterpret_cast<void*>(static_cast<uintptr_t>(0x10000 + tid * 0x1000 + i)), 0x100, 0x200,
+                static_cast<uint32_t>(tid), true, true, true);
+        }
+    };
+    std::thread t0(worker, 0);
+    std::thread t1(worker, 1);
+    t0.join();
+    t1.join();
+
+    std::ifstream in(capture, std::ios::binary);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();
+    bool allLinesValid = !text.empty() && text.back() == '\n';
+    size_t totalLines = 0;
+    size_t clLines = 0;
+    size_t clType0 = 0;
+    size_t clType1 = 0;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) {
+            allLinesValid = false;
+            break;
+        }
+        const std::string line = text.substr(pos, nl - pos);
+        pos = nl + 1;
+        ++totalLines;
+        if (line.size() < 2 || line.front() != '{' || line.back() != '}') {
+            allLinesValid = false;
+            continue;
+        }
+        if (line.find("\"type\":\"cl_trace\"") != std::string::npos) {
+            ++clLines;
+            if (CountNeedle(line, "\"type\":") != 1 || line.find("\"cl_type\":0") != std::string::npos) ++clType0;
+            if (line.find("\"cl_type\":1") != std::string::npos) ++clType1;
+            if (CountNeedle(line, "\"type\":") != 1 || line.find("\"cl_type\":") == std::string::npos ||
+                line.find("\"event\":\"reset_vtable_change\"") == std::string::npos) {
+                allLinesValid = false;
+            }
+        } else if (line.find("\"type\":") == std::string::npos) {
+            allLinesValid = false;
+        }
+    }
+    Check(allLinesValid, "trace conc: todas las lineas completas/JSON valido sin interleaving");
+    Check(clLines == static_cast<size_t>(2 * kLinesPerThread) && clType0 == kLinesPerThread &&
+              clType1 == kLinesPerThread && totalLines >= static_cast<size_t>(1 + 2 * kLinesPerThread),
+          "trace conc: 240 lineas cl_trace completas desde 2 hilos");
+
+    SetEnvironmentVariableW(L"MESH_HYBRID_TRACE_CL", nullptr);
+    ResetTraceClStateForTest();
     (void)mh::LogInit(L"", false, false, std::wstring(), false);
     fs::remove_all(dir, ec);
 }
@@ -793,6 +907,7 @@ int test_hotfix_v0103_hooks_main() {
     TestFactoryAndSdkCoverage();
     TestEnhancedBarrierTopoInvalidation();
     TestTraceClEnvToggle();
+    TestTraceClConcurrency();
     if (g_failures == 0) {
         std::printf("test_hotfix_v0103_hooks: OK\n");
         return 0;
@@ -891,6 +1006,7 @@ int test_hotfix_v0103_gpu_hooks_main() {
                                       __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&cl));
         Check(SUCCEEDED(hr) && cl, "GPU: CreateCommandList1");
     }
+    bool skippedList7 = false;
     if (cl) {
         Check(pt::ClCoreHooksInstalled(cl), "GPU: CL hookeada tras CreateCommandList1");
         ID3D12GraphicsCommandList6* l6 = nullptr;
@@ -899,13 +1015,23 @@ int test_hotfix_v0103_gpu_hooks_main() {
         ID3D12GraphicsCommandList7* l7 = nullptr;
         hr = cl->QueryInterface(__uuidof(ID3D12GraphicsCommandList7), reinterpret_cast<void**>(&l7));
         const bool hasL7 = SUCCEEDED(hr) && l7 != nullptr;
-        Check(hasL7, "GPU: QI ID3D12GraphicsCommandList7");
+        if (!hasL7) {
+            // En Windows 10 sin Developer Mode ni Agility SDK el runtime inbox no
+            // expone ID3D12GraphicsCommandList7: SKIP limpio, no fallo.
+            if (GetModuleHandleW(L"D3D12Core.dll") == nullptr) {
+                std::printf("GPU: QI ID3D12GraphicsCommandList7 SKIP (runtime inbox sin List7)\n");
+                skippedList7 = true;
+            } else {
+                // Con Agility/D3D12Core cargado la ausencia de List7 es un fallo real.
+                Check(false, "GPU: QI ID3D12GraphicsCommandList7");
+            }
+        }
         if (alloc) {
             hr = cl->Reset(alloc, nullptr);
             Check(SUCCEEDED(hr), "GPU: Reset S_OK");
         }
         Check(pt::ClCoreHooksInstalled(cl), "GPU: slots core siguen instalados tras Reset");
-        if (hasL7) Check(pt::ClBarrierSlotHooked(cl), "GPU: Barrier slot 80 hookeado tras Reset");
+        if (hasL7 && !skippedList7) Check(pt::ClBarrierSlotHooked(cl), "GPU: Barrier slot 80 hookeado tras Reset");
         hr = cl->Close();
         Check(hr == S_OK, "GPU: Close S_OK");
         Check(pt::ClCoreHooksInstalled(cl), "GPU: slots core siguen instalados tras Close");
@@ -920,7 +1046,7 @@ int test_hotfix_v0103_gpu_hooks_main() {
     SetEnvironmentVariableW(L"MESH_HYBRID_NO_PSO_CACHE", nullptr);
 
     if (g_failures == 0) {
-        std::printf("test_hotfix_v0103_gpu_hooks: OK\n");
+        std::printf("test_hotfix_v0103_gpu_hooks: OK%s\n", skippedList7 ? " (List7 SKIP inbox)" : "");
         return 0;
     }
     std::fprintf(stderr, "test_hotfix_v0103_gpu_hooks: %d fallo(s)\n", g_failures);

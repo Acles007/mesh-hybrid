@@ -86,7 +86,8 @@ void TestHundredsOfHeapVtablesWithoutLimit() {
               "320 vtables: OrigFor devuelve el original");
     }
     Check(SlotTabHookPublished(), "SlotTab: hook/canonical publicados");
-    Check(SlotTabDynamicCount() == 0, "SlotTab: mismo original no usa mapa dinamico");
+    Check(SlotTabDynamicCount() == kCount,
+          "SlotTab: registra el original exacto de cada vtable parcheada (sin tope)");
     Check(VirtualProtectCallCount() == vpBefore, "SlotTab: heap RW no llama VirtualProtect");
 }
 
@@ -161,12 +162,40 @@ void TestDynamicOriginalsAndUnregister() {
     HookSlotTest(&ob, 2, reinterpret_cast<void*>(&FakeHook));
     Check(OrigForTest(&oa) == reinterpret_cast<void*>(&FakeOrigA), "dinamico: A resuelve canonical");
     Check(OrigForTest(&ob) == reinterpret_cast<void*>(&FakeOrigB), "dinamico: B resuelve override");
-    Check(SlotTabDynamicCount() == 1, "dinamico: 1 override registrado");
+    Check(SlotTabDynamicCount() == 2, "dinamico: original exacto registrado por vtable (2)");
     UnregisterVtableTest(tb.s);
-    Check(SlotTabDynamicCount() == 0, "unregister_vtable: override eliminado");
+    Check(SlotTabDynamicCount() == 1, "unregister_vtable: solo elimina la entrada de tb");
     Check(OrigForTest(&ob) == reinterpret_cast<void*>(&FakeOrigA),
           "unregister_vtable: cae a canonicalOrig");
     Check(tb.s[2] == reinterpret_cast<void*>(&FakeHook), "unregister_vtable: slot sigue hookeado");
+}
+
+void TestReusedVtableUpdatesExactOriginal() {
+    using namespace mh::proxy_test;
+    ResetSlotTabTest();
+    DummyTable vt;
+    FillTable(vt, reinterpret_cast<void*>(&FakeOrigA));
+    DummyObj obj{vt.s};
+    HookSlotTest(&obj, 2, reinterpret_cast<void*>(&FakeHook));
+    Check(OrigForTest(&obj) == reinterpret_cast<void*>(&FakeOrigA), "reuso: original A inicial");
+    Check(SlotTabDynamicCount() == 1, "reuso: entrada exacta registrada");
+
+    // Misma direccion de vtable reutilizada (COPY -> DIRECT) con contenido nuevo.
+    vt.s[2] = reinterpret_cast<void*>(&FakeOrigB);
+    HookSlotTest(&obj, 2, reinterpret_cast<void*>(&FakeHook));
+    Check(vt.s[2] == reinterpret_cast<void*>(&FakeHook), "reuso: slot re-parcheado");
+    Check(OrigForTest(&obj) == reinterpret_cast<void*>(&FakeOrigB),
+          "reuso: resuelve el original exacto nuevo B");
+    Check(SlotTabDynamicCount() == 1, "reuso: actualiza entrada (no duplica)");
+
+    // Tras unregister y reescritura fresca no debe resolver el original obsoleto.
+    UnregisterVtableTest(vt.s);
+    Check(SlotTabDynamicCount() == 0, "reuso: unregister limpia la entrada");
+    vt.s[2] = reinterpret_cast<void*>(&FakeOrigA);
+    HookSlotTest(&obj, 2, reinterpret_cast<void*>(&FakeHook));
+    Check(OrigForTest(&obj) == reinterpret_cast<void*>(&FakeOrigA),
+          "reuso: tras unregister+reescritura resuelve A");
+    Check(SlotTabDynamicCount() == 1, "reuso: re-registra original exacto");
 }
 
 void TestUnknownVtableReturnsOwnSlot() {
@@ -470,6 +499,7 @@ int test_v0104_vtable_main() {
     TestHeapRwVtableNoVirtualProtect();
     TestReadOnlyVtableUsesVirtualProtect();
     TestDynamicOriginalsAndUnregister();
+    TestReusedVtableUpdatesExactOriginal();
     TestUnknownVtableReturnsOwnSlot();
     TestUnregisterClVtableOnReleaseZero();
     TestClCoreHooksInstalledFailsForGraphicsListQiFailure();

@@ -8,12 +8,28 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace mh {
 
 // Tamanio total del subobjeto en el stream (struct CD3DX12 alineado a puntero).
 size_t SubObjSize(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t);
+
+// Nombre legible de D3D12_PIPELINE_STATE_SUBOBJECT_TYPE para diagnosticos
+// (paridad Rust stream::subobject_type_name).
+const char* SubobjectTypeName(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t) noexcept;
+
+// Sanea D3D12_PIPELINE_STATE_FLAGS para un PSO grafico convertido: conserva
+// solo TOOL_DEBUG (0x1) y ALLOW_DERIVATION (0x2 documentado; no existe macro
+// en d3d12.h). paridad Rust stream::sanitize_gfx_pipeline_flags.
+uint32_t SanitizeGfxPipelineFlags(uint32_t flags) noexcept;
+
+// Append de un subobjeto INPUT_LAYOUT vacio canonico (24 bytes:
+// type=INPUT_LAYOUT, pad, p_input_element_descs=null, num_elements=0, pad).
+void AppendEmptyInputLayout(std::vector<char>& out);
 
 // Layout identico a `struct alignas(void*) { type; T inner; }` (patron de
 // refs/MeshEmu/proxy/proxy.cpp:415), pero sin `alignas` en la struct para
@@ -50,7 +66,29 @@ struct StreamView {
     const StreamItem* find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t) const;
     const D3D12_SHADER_BYTECODE* shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t) const;
     ID3D12RootSignature* rootSignature() const;
+
+    // Helpers de inspeccion (paridad Rust StreamView v0.10.6).
+    std::vector<uint32_t> SubobjectTypes() const;
+    std::string DescribeSubobjects() const;
+    bool HasInputLayout() const noexcept;
+    // Valor u32 del subobjeto FLAGS (offset +4) si existe y mide >= 8.
+    std::optional<uint32_t> ReadFlags() const noexcept;
+    // (p_input_element_descs, num_elements) del subobjeto INPUT_LAYOUT.
+    std::optional<std::pair<const void*, uint32_t>> InputLayoutInfo() const noexcept;
 };
+
+// Snapshot de diagnostico sin punteros colgantes de un stream crudo alineado.
+struct StreamDiag {
+    bool ok = false;
+    std::vector<uint32_t> types;
+    std::string description;
+    std::optional<uint32_t> flags;
+    bool hasInputLayout = false;
+    std::optional<uint32_t> inputLayoutElements;
+};
+
+// Parsea bytes crudos (multiplo de 8) sin retener punteros al buffer.
+StreamDiag InspectStreamBytes(const uint8_t* bytes, size_t len) noexcept;
 
 // ---------------------------------------------------------------------------
 // Layout de root signature (para resolver space/slot de cada root param y de

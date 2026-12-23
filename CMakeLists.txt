@@ -422,6 +422,8 @@ if(MESH_HYBRID_BUILD_TESTS)
         add_test(NAME mesh_registry_tests COMMAND mesh_registry_tests)
         add_test(NAME mesh_hooks_gpu COMMAND mesh_registry_tests --gpu-hooks)
         add_test(NAME mesh_swapchain_gpu COMMAND mesh_registry_tests --gpu-swapchain)
+        add_test(NAME mesh_execute_indirect_gpu COMMAND mesh_registry_tests --gpu-execute-indirect)
+        add_test(NAME mesh_topo_debug_layer COMMAND mesh_registry_tests --gpu-topo-debug-layer)
         add_test(NAME mesh_warmer_debug_smoke COMMAND mesh_registry_tests --warmer-debug-smoke)
         add_test(NAME mesh_coldstart_debug_layer
                  COMMAND powershell -NoProfile -ExecutionPolicy Bypass

@@ -836,8 +836,10 @@ void TestStreamFlagsSubobject() {
         mh::StreamView esv(&ed);
         Check(esv.ok, "stream flags: emuBaseStream reparseable");
         const mh::StreamItem* ef = esv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS);
-        Check(ef && ef->size == 8 && ReadSubU32(ef) == 0x4000u,
-              "stream flags: emuBaseStream conserva FLAGS 0x4000");
+        Check(ef && ef->size == 8 && ReadSubU32(ef) == 0u,
+              "stream flags: emuBaseStream sanea FLAGS (0x4000 & 3 = 0)");
+        Check(esv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) != nullptr,
+              "stream flags: emuBaseStream anade INPUT_LAYOUT vacio");
         Check(esv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) == nullptr &&
                   esv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) == nullptr &&
                   esv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) == nullptr &&
@@ -862,7 +864,7 @@ void TestStreamFlagsSubobject() {
         mh::StreamView fsv(&fd);
         Check(fsv.ok, "stream flags: emu stream final reparseable");
         const mh::StreamItem* ff = fsv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS);
-        Check(ff && ReadSubU32(ff) == 0x4000u, "stream flags: emu stream final conserva FLAGS 0x4000");
+        Check(ff && ReadSubU32(ff) == 0u, "stream flags: emu stream final sanea FLAGS (0)");
     }
     // FLAGS moderno real (DYNAMIC_DEPTH_BIAS=0x4) y caso 100% POD-safe.
     {
@@ -884,8 +886,8 @@ void TestStreamFlagsSubobject() {
         mh::emu::MeshStreamParts p2;
         Check(mh::emu::SplitMeshPipelineStream(sv2, p2), "stream flags: split stream POD-safe OK");
         Check(p2.podGfxStreamSafe, "stream flags: stream solo-POD -> podGfxStreamSafe=true");
-        Check(p2.podBaseStream.size() == p2.emuBaseStream.size(),
-              "stream flags: podBaseStream == emuBaseStream sin ROOT_SIGNATURE");
+        Check(p2.emuBaseStream.size() == p2.podBaseStream.size() + 24u,
+              "stream flags: emuBaseStream == podBaseStream + INPUT_LAYOUT vacio");
         D3D12_PIPELINE_STATE_STREAM_DESC p2d{};
         p2d.SizeInBytes = p2.podBaseStream.size();
         p2d.pPipelineStateSubobjectStream = p2.podBaseStream.data();
@@ -893,6 +895,215 @@ void TestStreamFlagsSubobject() {
         Check(p2sv.ok, "stream flags: podBaseStream reparseable");
         const mh::StreamItem* pf = p2sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS);
         Check(pf && ReadSubU32(pf) == 0x4u, "stream flags: podBaseStream conserva FLAGS=0x4");
+        D3D12_PIPELINE_STATE_STREAM_DESC e2d{};
+        e2d.SizeInBytes = p2.emuBaseStream.size();
+        e2d.pPipelineStateSubobjectStream = p2.emuBaseStream.data();
+        mh::StreamView e2sv(&e2d);
+        Check(e2sv.ok, "stream flags: emuBaseStream POD reparseable");
+        const mh::StreamItem* e2f = e2sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS);
+        Check(e2f && ReadSubU32(e2f) == 0u, "stream flags: emuBaseStream sanea FLAGS=0x4 -> 0");
+    }
+}
+
+void TestV0106FlagsAndStreamHelpers() {
+    // --- Hotfix v0.10.5 (paridad Rust v0.10.6 Bloque 3) ---
+    // Flags GFX/host: limpia TODOS los DENY_*, conserva stream-output/heap y
+    // fuerza ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.
+    const uint32_t allDeny = 0x2u | 0x4u | 0x8u | 0x10u | 0x20u | 0x100u | 0x200u;  // 0x33e
+    Check(mh::emu::GfxRootSignatureFlags(0u) == 0x1u, "v0106 flags: orig=0 -> 0x1 (ALLOW_IA)");
+    Check(mh::emu::GfxRootSignatureFlags(allDeny) == 0x1u, "v0106 flags: todo DENY -> 0x1");
+    const uint32_t origAll =
+        allDeny | 0x80u /* LOCAL_ROOT (no se conserva) */ | 0x40u | 0x400u | 0x800u;
+    Check(mh::emu::GfxRootSignatureFlags(origAll) == (0x1u | 0x40u | 0x400u | 0x800u),
+          "v0106 flags: preserva STREAM_OUTPUT/heap y limpia DENY/LOCAL_ROOT");
+    Check((mh::emu::GfxRootSignatureFlags(origAll) & allDeny) == 0u, "v0106 flags: sin DENY_*");
+
+    // Helpers de stream (stream.{h,cpp}).
+    Check(std::string(mh::SubobjectTypeName(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)) ==
+              std::string("ROOT_SIGNATURE"),
+          "v0106 stream: nombre ROOT_SIGNATURE");
+    Check(std::string(mh::SubobjectTypeName(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT)) ==
+              std::string("INPUT_LAYOUT"),
+          "v0106 stream: nombre INPUT_LAYOUT");
+    Check(std::string(mh::SubobjectTypeName(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS)) == std::string("FLAGS"),
+          "v0106 stream: nombre FLAGS");
+    Check(std::string(mh::SubobjectTypeName(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2)) ==
+              std::string("DEPTH_STENCIL2"),
+          "v0106 stream: nombre DEPTH_STENCIL2");
+    Check(std::string(mh::SubobjectTypeName(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2)) ==
+              std::string("RASTERIZER2"),
+          "v0106 stream: nombre RASTERIZER2");
+    Check(std::string(mh::SubobjectTypeName(static_cast<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE>(999))) ==
+              std::string("UNKNOWN"),
+          "v0106 stream: nombre UNKNOWN");
+    Check(mh::SanitizeGfxPipelineFlags(0xFFFFu) == 0x3u && mh::SanitizeGfxPipelineFlags(0xDEADu) == 0x1u &&
+              mh::SanitizeGfxPipelineFlags(0x4u) == 0u,
+          "v0106 stream: SanitizeGfxPipelineFlags mascara 0x3");
+
+    std::vector<char> emptyIl;
+    mh::AppendEmptyInputLayout(emptyIl);
+    Check(emptyIl.size() == 24u, "v0106 stream: AppendEmptyInputLayout 24 B");
+    uint32_t emptyIlType = 0;
+    if (emptyIl.size() >= 4u) std::memcpy(&emptyIlType, emptyIl.data(), 4);
+    bool emptyIlZero = true;
+    for (size_t i = 4; i < emptyIl.size(); ++i)
+        if (emptyIl[i] != 0) emptyIlZero = false;
+    Check(emptyIlType == static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) &&
+              emptyIlZero,
+          "v0106 stream: AppendEmptyInputLayout type INPUT_LAYOUT + resto cero");
+
+    // Stream crudo con FLAGS no saneado, INPUT_LAYOUT no vacio, POD y mesh.
+    ID3D12RootSignature* fakeRs = reinterpret_cast<ID3D12RootSignature*>(static_cast<uintptr_t>(0x1000));
+    D3D12_INPUT_ELEMENT_DESC elem{};
+    D3D12_INPUT_LAYOUT_DESC il{};
+    il.pInputElementDescs = &elem;
+    il.NumElements = 1;
+    DXGI_SAMPLE_DESC sd{1, 0};
+    uint8_t msData[16] = {};
+    D3D12_SHADER_BYTECODE msBc{msData, sizeof msData};
+    std::vector<char> raw;
+    AddSub(raw, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS,
+           static_cast<D3D12_PIPELINE_STATE_FLAGS>(0xDEADu));
+    AddSub(raw, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, il);
+    AddSub(raw, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, sd);
+    AddSub(raw, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, fakeRs);
+    AddSub(raw, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, msBc);
+    Check((raw.size() & 7u) == 0u, "v0106 stream: raw alineado");
+
+    D3D12_PIPELINE_STATE_STREAM_DESC rd{};
+    rd.SizeInBytes = raw.size();
+    rd.pPipelineStateSubobjectStream = raw.data();
+    mh::StreamView rsv(&rd);
+    Check(rsv.ok, "v0106 stream: StreamView parsea raw");
+    Check(rsv.HasInputLayout(), "v0106 stream: HasInputLayout true");
+    const std::vector<uint32_t> expectedTypes = {
+        static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS),
+        static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT),
+        static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC),
+        static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE),
+        static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS),
+    };
+    Check(rsv.SubobjectTypes() == expectedTypes, "v0106 stream: SubobjectTypes ordenado");
+    Check(rsv.DescribeSubobjects() == "FLAGS,INPUT_LAYOUT,SAMPLE_DESC,ROOT_SIGNATURE,MS",
+          "v0106 stream: DescribeSubobjects");
+    const std::optional<uint32_t> flagsOpt = rsv.ReadFlags();
+    Check(flagsOpt.has_value() && *flagsOpt == 0xDEADu, "v0106 stream: ReadFlags raw 0xDEAD");
+    const auto ilInfo = rsv.InputLayoutInfo();
+    Check(ilInfo.has_value() && ilInfo->first == static_cast<const void*>(&elem) && ilInfo->second == 1u,
+          "v0106 stream: InputLayoutInfo ptr/numElements");
+
+    const mh::StreamDiag diag = mh::InspectStreamBytes(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+    Check(diag.ok && diag.flags.has_value() && *diag.flags == 0xDEADu && diag.hasInputLayout &&
+              diag.inputLayoutElements.has_value() && *diag.inputLayoutElements == 1u &&
+              diag.description == rsv.DescribeSubobjects() && diag.types == expectedTypes,
+          "v0106 stream: InspectStreamBytes snapshot completo");
+    uint8_t bad8[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0};
+    Check(!mh::InspectStreamBytes(nullptr, 0).ok && !mh::InspectStreamBytes(bad8, 7).ok &&
+              !mh::InspectStreamBytes(bad8, 8).ok,
+          "v0106 stream: InspectStreamBytes rechaza null/desalineado/tipo invalido");
+
+    mh::emu::MeshStreamParts parts;
+    Check(mh::emu::SplitMeshPipelineStream(rsv, parts), "v0106 split: OK");
+    Check(parts.podGfxStreamSafe, "v0106 split: INPUT_LAYOUT/RS/MS excluidos -> pod seguro");
+    {
+        D3D12_PIPELINE_STATE_STREAM_DESC bd{};
+        bd.SizeInBytes = parts.baseStream.size();
+        bd.pPipelineStateSubobjectStream = parts.baseStream.data();
+        mh::StreamView bsv(&bd);
+        Check(bsv.ok, "v0106 split: baseStream reparseable");
+        const mh::StreamItem* bif = bsv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT);
+        Check(bif != nullptr && bif->size == 24u, "v0106 split: baseStream conserva INPUT_LAYOUT raw");
+        const auto bil = bsv.InputLayoutInfo();
+        Check(bil.has_value() && bil->first == static_cast<const void*>(&elem) && bil->second == 1u,
+              "v0106 split: baseStream INPUT_LAYOUT ptr/num intactos");
+        const mh::StreamItem* bf = bsv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS);
+        Check(bf != nullptr && ReadSubU32(bf) == 0xDEADu, "v0106 split: baseStream FLAGS raw intacto");
+        Check(bsv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) == nullptr,
+              "v0106 split: baseStream excluye MS");
+        Check(bsv.rootSignature() == fakeRs, "v0106 split: baseStream conserva ROOT_SIGNATURE");
+    }
+    {
+        D3D12_PIPELINE_STATE_STREAM_DESC ed{};
+        ed.SizeInBytes = parts.emuBaseStream.size();
+        ed.pPipelineStateSubobjectStream = parts.emuBaseStream.data();
+        mh::StreamView esv(&ed);
+        Check(esv.ok, "v0106 split: emuBaseStream reparseable");
+        Check(esv.SubobjectTypes() ==
+                  std::vector<uint32_t>{
+                      static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS),
+                      static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC),
+                      static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT)},
+              "v0106 split: emuBaseStream orden FLAGS,SAMPLE_DESC,INPUT_LAYOUT vacio");
+        const mh::StreamItem* ef = esv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS);
+        Check(ef != nullptr && ReadSubU32(ef) == (0xDEADu & 0x3u), "v0106 split: emuBaseStream FLAGS saneado");
+        const auto eil = esv.InputLayoutInfo();
+        Check(eil.has_value() && eil->first == nullptr && eil->second == 0u,
+              "v0106 split: emuBaseStream INPUT_LAYOUT vacio (null,0)");
+        Check(esv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) == nullptr &&
+                  esv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) == nullptr &&
+                  esv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) != nullptr,
+              "v0106 split: emuBaseStream excluye RS/MS y anade INPUT_LAYOUT");
+        const mh::StreamDiag ediag = mh::InspectStreamBytes(
+            reinterpret_cast<const uint8_t*>(parts.emuBaseStream.data()), parts.emuBaseStream.size());
+        Check(ediag.ok && ediag.flags.has_value() && *ediag.flags == 1u && ediag.hasInputLayout &&
+                  ediag.inputLayoutElements.has_value() && *ediag.inputLayoutElements == 0u,
+              "v0106 split: InspectStreamBytes emu flags=1 input_layout=0");
+    }
+    {
+        D3D12_PIPELINE_STATE_STREAM_DESC pd{};
+        pd.SizeInBytes = parts.podBaseStream.size();
+        pd.pPipelineStateSubobjectStream = parts.podBaseStream.data();
+        mh::StreamView psv(&pd);
+        Check(psv.ok, "v0106 split: podBaseStream reparseable");
+        Check(psv.SubobjectTypes() ==
+                  std::vector<uint32_t>{
+                      static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS),
+                      static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC)},
+              "v0106 split: podBaseStream FLAGS,SAMPLE_DESC (sin INPUT_LAYOUT)");
+        const mh::StreamItem* pf = psv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS);
+        Check(pf != nullptr && ReadSubU32(pf) == 0xDEADu, "v0106 split: podBaseStream FLAGS raw intacto");
+    }
+
+    // --- Root flags reales con serialize/deserialize (si hay d3d12.dll) ---
+    RsTestApi& api = GetRsTestApi();
+    if (api.ok) {
+        const D3D12_ROOT_PARAMETER1 params[] = {
+            RsConstParam(0, 4, D3D12_SHADER_VISIBILITY_MESH),
+            RsConstParam(1, 4, D3D12_SHADER_VISIBILITY_PIXEL),
+        };
+        const uint32_t origFlags = allDeny | 0x40u;  // todos DENY_* + ALLOW_STREAM_OUTPUT
+        std::vector<uint8_t> blob;
+        Check(SerializeRsBlob(api, params, 2, nullptr, 0,
+                              static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(origFlags), blob),
+              "v0106 rs: serializa con DENY_* + STREAM_OUTPUT");
+        mh::emu::RootSigRewrite rw;
+        Check(mh::emu::BuildRootSignatureVariants(blob.data(), blob.size(), rw, false),
+              "v0106 rs: BuildRootSignatureVariants");
+        const uint32_t expectedGfx = mh::emu::GfxRootSignatureFlags(origFlags);
+        Check(expectedGfx == 0x41u, "v0106 rs: gfx esperado 0x41 (ALLOW_IA|STREAM_OUTPUT)");
+        Check(rw.origFlags == origFlags && rw.gfxFlags == expectedGfx && rw.computeFlags == 0u,
+              "v0106 rs: orig/gfx/compute flags propagados");
+        InspectedRs g;
+        Check(InspectRsBlob(api, rw.gfxBlob, g), "v0106 rs: gfx blob deserializable");
+        Check((static_cast<uint32_t>(g.flags) & allDeny) == 0u &&
+                  static_cast<uint32_t>(g.flags) == expectedGfx,
+              "v0106 rs: gfx blob limpia DENY y activa ALLOW_IA/STREAM_OUTPUT");
+        InspectedRs c;
+        Check(InspectRsBlob(api, rw.computeBlob, c) && static_cast<uint32_t>(c.flags) == 0u,
+              "v0106 rs: compute blob solo heap flags (0)");
+        std::vector<uint8_t> host;
+        Check(mh::emu::BuildHostRootSignatureBlob(blob.data(), blob.size(), host), "v0106 rs: host blob");
+        InspectedRs h;
+        Check(InspectRsBlob(api, host, h) && static_cast<uint32_t>(h.flags) == expectedGfx,
+              "v0106 rs: host blob misma politica gfx");
+        // orig NONE -> gfx 0x1
+        std::vector<uint8_t> blobNone;
+        Check(SerializeRsBlob(api, params, 2, nullptr, 0, D3D12_ROOT_SIGNATURE_FLAG_NONE, blobNone),
+              "v0106 rs: serializa NONE");
+        mh::emu::RootSigRewrite rwNone;
+        Check(mh::emu::BuildRootSignatureVariants(blobNone.data(), blobNone.size(), rwNone, false) &&
+                  rwNone.origFlags == 0u && rwNone.gfxFlags == 0x1u,
+              "v0106 rs: orig NONE -> gfxFlags/0x1");
     }
 }
 
@@ -908,6 +1119,7 @@ int test_hito10_v0102_main() {
     TestRootSignatureVariants();
     TestVariantPolicyAndFailureFlags();
     TestStreamFlagsSubobject();
+    TestV0106FlagsAndStreamHelpers();
     if (g_failures == 0) {
         std::printf("test_hito10_v0102: OK\n");
         return 0;

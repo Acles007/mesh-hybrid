@@ -160,6 +160,10 @@ struct ClState {
     // Hito 9 (Bloque 2): slots de readback asincrono del TopologyCache
     // (slot, token de generacion) reservados por esta grabacion.
     std::vector<std::pair<uint32_t, uint64_t>> topoRbSlots;
+    // Hotfix v0.10.5 (paridad Rust v0.10.6): la CL uso Enhanced Barriers
+    // (ID3D12GraphicsCommandList7::Barrier); TopologyCache se desactiva
+    // fail-safe para no mezclar barreras legacy/enhanced en la misma CL.
+    bool enhancedBarriersSeen = false;
 
     void bump() { ++stateVer; }
 
@@ -176,6 +180,7 @@ struct ClState {
         cmp.reset(nullptr);
         clearPendingDispatches();
         emuDirtyReset();
+        enhancedBarriersSeen = false;
         bump();
         // emuUploadSlots/emuDevice se conservan tras Close para que el hook de
         // ExecuteCommandLists asigne el fence; Reset/ClearState los limpian via
@@ -194,6 +199,7 @@ struct ClState {
         profSamples.clear();
         topoRbSlots.clear();
         emuDirtyReset();
+        enhancedBarriersSeen = false;
     }
 };
 
@@ -236,6 +242,9 @@ void OnUavCreated(ID3D12Resource* res, const D3D12_UNORDERED_ACCESS_VIEW_DESC* d
 void OnCmdReset(void* cl, void* pso);
 void OnCmdClearState(void* cl, void* pso);
 void OnCmdClose(void* cl);
+// Hotfix v0.10.5: marca la CL como usuaria de Enhanced Barriers (TopologyCache
+// fail-safe a FAST dinamico; paridad Rust on_cl_enhanced_barrier).
+void OnClEnhancedBarrier(void* cl) noexcept;
 void OnCmdDestroyed(void* cl) noexcept;
 void OnCmdSetPso(void* cl, void* pso);
 void OnCmdSetRootSignature(void* cl, bool graphics, void* rs);

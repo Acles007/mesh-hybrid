@@ -35,6 +35,42 @@ inline constexpr uint32_t COMPACT_MAX_COUNT_SLOTS = 4096u;
 // Tope del mapa de buffers rastreados para invalidacion (fail-safe al superarlo).
 inline constexpr size_t kMaxTrackedBuffers = 16384u;
 
+// ---------------------------------------------------------------------------
+// Limites / plan de miss de TopologyCache (paridad Rust v0.10.6, puro)
+// ---------------------------------------------------------------------------
+// D3D12: maximo de thread groups por dimension de Dispatch.
+inline constexpr uint32_t kMaxDispatchDim = 65535u;
+inline constexpr uint32_t kMaxComputeGroupsPerDim = 65535u;
+// Indices R16: el chunk completo debe caber en 0..=65535 (65536 valores).
+inline constexpr uint64_t kR16IndexLimit = 65536ull;
+// Capacidad maxima del scratch de indices/vertices (256 MiB, contrato DXIL).
+inline constexpr uint64_t kTopoScratchCapBytes = 256ull << 20;
+
+struct TopoMissPlan {
+    uint64_t groups = 0;
+    uint64_t maxPrimsTotal = 0;
+    uint64_t maxIndices = 0;
+    uint64_t numBlocks = 0;
+    uint64_t idxBytesAligned = 0;
+    uint64_t argsOff = 0;
+    uint64_t blocksOff = 0;
+    uint64_t blocksBytes = 0;
+    uint64_t allocBytes = 0;
+    bool operator==(const TopoMissPlan& o) const noexcept = default;
+};
+
+// Plan valido para un chunk de miss de TopologyCache; nullopt si algun limite
+// D3D12, alineacion, overflow u contrato R16 no se puede garantizar.
+std::optional<TopoMissPlan> PlanTopoMiss(uint32_t nx, uint32_t ny, uint32_t nz, uint32_t maxPrims,
+                                         uint32_t maxVerts, uint32_t maxGroups, bool indexR16,
+                                         bool needCompact) noexcept;
+
+// Ajusta `resolved` (conteo de indices del readback asincrono) a
+// [1..max_indices]; devuelve (draw_count, clamped). Un valor 0/fuera de rango
+// se ignora y se usa max_indices (paridad Rust sanitize_resolved_index_count).
+std::pair<uint32_t, bool> SanitizeResolvedIndexCount(std::optional<uint32_t> resolved,
+                                                     uint32_t maxIndices) noexcept;
+
 // Referencia (slot + token de generacion) a un slot de readback del compactor.
 struct TopoRbHandle {
     uint32_t slot = 0;
@@ -168,11 +204,21 @@ class TopoCacheStore {
     static uint64_t SatSub(uint64_t a, uint64_t b) noexcept { return (a < b) ? 0ull : a - b; }
 
     std::unordered_map<TopologyCacheKey, Entry, TopologyCacheKeyHash> entries_;
+    // Valores retirados esperando que la GPU complete antes de soltar recursos
+    // COM (evita UAF/hang al evictar/invalidar). Cada uno guarda el fence value
+    // que debe completarse primero.
+    std::vector<std::pair<V, uint64_t>> pendingRelease_;
+    // Fence value estampado en los valores retirados desde ahora.
+    // UINT64_MAX = retener hasta reset/teardown (sin fence de dispositivo util).
+    uint64_t retireFence_ = ~0ull;
     uint64_t maxBytes_ = kMinTopoEntryBytes;
     uint64_t totalBytes_ = 0;
     uint64_t tick_ = 0;
     uint64_t seenAllGen_ = 0;
     uint64_t seenPendingSeq_ = 0;
+
+    // Mueve un valor retirado del mapa a la cola de liberacion diferida.
+    void RetireValue(V&& v) { pendingRelease_.emplace_back(std::move(v), retireFence_); }
 
 public:
     uint64_t hits = 0;
@@ -193,6 +239,44 @@ public:
     bool empty() const noexcept { return entries_.empty(); }
     uint64_t totalBytes() const noexcept { return totalBytes_; }
     uint64_t maxBytes() const noexcept { return maxBytes_; }
+
+    // Fence value estampado en los valores retirados desde ahora. El motor lo
+    // fija al siguiente fence de submission para no destruir recursos aun en
+    // vuelo. `max(1)` por paridad Rust (0 no es un fence valido).
+    void SetRetireFence(uint64_t fence) noexcept { retireFence_ = fence < 1ull ? 1ull : fence; }
+
+    // Numero de valores retirados esperando finalizacion de GPU.
+    size_t PendingReleaseLen() const noexcept { return pendingRelease_.size(); }
+
+    // Menor fence entre los valores retirados (diagnostico/tests).
+    std::optional<uint64_t> PendingReleaseMinFence() const noexcept {
+        std::optional<uint64_t> m;
+        for (const auto& p : pendingRelease_) {
+            if (!m.has_value() || p.second < *m) m = p.second;
+        }
+        return m;
+    }
+
+    // Libera los valores retirados cuyo fence ya completo (fence <= completed).
+    // Los estampados UINT64_MAX se conservan hasta ClearPendingRelease().
+    size_t DrainReleased(uint64_t completedFence) {
+        if (pendingRelease_.empty()) return 0;
+        const size_t before = pendingRelease_.size();
+        std::vector<std::pair<V, uint64_t>> kept;
+        kept.reserve(before);
+        for (auto& p : pendingRelease_) {
+            if (p.second != ~0ull && p.second <= completedFence) {
+                // p.first se destruye al salir del scope.
+            } else {
+                kept.emplace_back(std::move(p.first), p.second);
+            }
+        }
+        pendingRelease_ = std::move(kept);
+        return before - pendingRelease_.size();
+    }
+
+    // Suelta todos los valores retenidos (teardown/reset de dispositivo).
+    void ClearPendingRelease() { pendingRelease_.clear(); }
 
     void SyncGlobalInvalidations() {
         const uint64_t allGen = topo_detail::LoadGlobalAllGen();
@@ -220,7 +304,8 @@ public:
         if (it != entries_.end() && it->second.hasTableDep &&
             (it->second.createdDescGen != descGen || it->second.createdTableBufGen != tbGen)) {
             totalBytes_ = SatSub(totalBytes_, it->second.byteSize);
-            entries_.erase(it);
+            auto nh = entries_.extract(it);
+            RetireValue(std::move(nh.mapped().value));
             ++invalidations;
             ++misses;
             return nullptr;
@@ -244,7 +329,8 @@ public:
         auto old = entries_.find(key);
         if (old != entries_.end()) {
             totalBytes_ = SatSub(totalBytes_, old->second.byteSize);
-            entries_.erase(old);
+            auto nh = entries_.extract(old);
+            RetireValue(std::move(nh.mapped().value));
         }
         while (SatAdd(totalBytes_, cost) > maxBytes_ && !entries_.empty()) {
             auto lru = entries_.end();
@@ -253,7 +339,8 @@ public:
             }
             if (lru == entries_.end()) break;
             totalBytes_ = SatSub(totalBytes_, lru->second.byteSize);
-            entries_.erase(lru);
+            auto nh = entries_.extract(lru);
+            RetireValue(std::move(nh.mapped().value));
             ++evictions;
         }
         ++tick_;
@@ -272,52 +359,61 @@ public:
     void InvalidateVaRange(uint64_t va, uint64_t size) {
         const uint64_t len = size == 0 ? 1ull : size;
         const uint64_t end = SatAdd(va, len);
-        uint64_t freed = 0;
-        uint64_t removed = 0;
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            bool hit = false;
-            for (uint64_t t : it->second.trackedVas) {
+        std::vector<TopologyCacheKey> hitKeys;
+        for (const auto& kv : entries_) {
+            for (uint64_t t : kv.second.trackedVas) {
                 if (t >= va && t < end) {
-                    hit = true;
+                    hitKeys.push_back(kv.first);
                     break;
                 }
             }
-            if (hit) {
-                freed = SatAdd(freed, it->second.byteSize);
-                ++removed;
-                it = entries_.erase(it);
-            } else {
-                ++it;
-            }
         }
-        if (removed > 0u) {
+        uint64_t freed = 0;
+        for (const TopologyCacheKey& k : hitKeys) {
+            auto it = entries_.find(k);
+            if (it == entries_.end()) continue;
+            freed = SatAdd(freed, it->second.byteSize);
+            auto nh = entries_.extract(it);
+            RetireValue(std::move(nh.mapped().value));
+        }
+        if (!hitKeys.empty()) {
             totalBytes_ = SatSub(totalBytes_, freed);
-            invalidations += removed;
+            invalidations += hitKeys.size();
         }
     }
 
     void InvalidatePso(uint64_t psoKey) {
-        uint64_t freed = 0;
-        uint64_t removed = 0;
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            if (it->first.psoKey == psoKey) {
-                freed = SatAdd(freed, it->second.byteSize);
-                ++removed;
-                it = entries_.erase(it);
-            } else {
-                ++it;
-            }
+        std::vector<TopologyCacheKey> hitKeys;
+        for (const auto& kv : entries_) {
+            if (kv.first.psoKey == psoKey) hitKeys.push_back(kv.first);
         }
-        if (removed > 0u) {
+        uint64_t freed = 0;
+        for (const TopologyCacheKey& k : hitKeys) {
+            auto it = entries_.find(k);
+            if (it == entries_.end()) continue;
+            freed = SatAdd(freed, it->second.byteSize);
+            auto nh = entries_.extract(it);
+            RetireValue(std::move(nh.mapped().value));
+        }
+        if (!hitKeys.empty()) {
             totalBytes_ = SatSub(totalBytes_, freed);
-            invalidations += removed;
+            invalidations += hitKeys.size();
         }
     }
 
     void InvalidateAll() {
         if (!entries_.empty()) {
-            invalidations += entries_.size();
-            entries_.clear();
+            const uint64_t n = static_cast<uint64_t>(entries_.size());
+            std::vector<TopologyCacheKey> keys;
+            keys.reserve(entries_.size());
+            for (const auto& kv : entries_) keys.push_back(kv.first);
+            for (const TopologyCacheKey& k : keys) {
+                auto it = entries_.find(k);
+                if (it == entries_.end()) continue;
+                auto nh = entries_.extract(it);
+                RetireValue(std::move(nh.mapped().value));
+            }
+            invalidations += n;
             totalBytes_ = 0;
         }
     }

@@ -8,7 +8,9 @@ test_coldstart_debug_layer.ps1 - CTest determinista y autocontenido (v0.10.4):
   4) ejecuta bench_harness.exe en frio (cold 1) con Debug Layer activa
      (MESH_HYBRID_D3D12_DEBUG=1) y exige:
        exit 0, ID3D12InfoQueue errors=0 (warnings=0 si es posible),
-       pixel_hash=0xc8ac65937b9d7649 y ruta cold por pipeline_lib/meta_index.
+       pixel_hash valido y PASS de pixeles contra la referencia CPU
+       determinista (bench_reference.py, GPU-agnostica), y ruta cold por
+       pipeline_lib/meta_index.
 Todo lo temporal se crea bajo <BuildDir>\test_coldstart_debug_layer (fuera de refs/).
 #>
 [CmdletBinding()]
@@ -27,7 +29,6 @@ $LogsDir = Join-Path $WorkDir 'logs'
 $ShadersDir = Join-Path $WorkDir 'shaders'
 $RunDir = Join-Path $WorkDir 'run'
 $WarmerDir = Join-Path $WorkDir 'warmer'
-$ExpectedHash = '0xc8ac65937b9d7649'
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -238,6 +239,8 @@ $RunDll = Join-Path $RunDir 'd3d12.dll'
 $CacheRoot = Join-Path $RunDir 'cache\translated'
 $RegistryPath = Join-Path $RunDir 'logs\mesh_registry.bin'
 $MakeRegistry = Join-Path $RepoRoot 'scripts\bench_make_registry.py'
+$ScriptRefCpu = Join-Path $RepoRoot 'scripts\bench_reference.py'
+$CpuRefRgba = Join-Path $WorkDir 'reference_cpu.rgba'
 
 # ---------------------------------------------------------------------------
 # 3) Generacion de bundle + registry + sidecars (proxy, sin caches PSO)
@@ -337,6 +340,12 @@ foreach ($f in @($PsoCachePath, $PipelineLibPath, $MetaIndexPath)) {
 # ---------------------------------------------------------------------------
 # 5) ColdStart con Debug Layer + InfoQueue
 # ---------------------------------------------------------------------------
+# Referencia CPU determinista y GPU-agnostica (mismo grid por defecto 9x9 que
+# bench_harness cold). Sustituye al antiguo hash fijo dependiente de AMD.
+[void](Invoke-Exe -File $pyExe -ArgLine ('"{0}" --out "{1}"' -f $ScriptRefCpu, $CpuRefRgba) `
+    -WorkDir $RepoRoot -LogBase (Join-Path $LogsDir 'cpu_reference'))
+Assert-True (Test-Path $CpuRefRgba) "no se genero referencia CPU: $CpuRefRgba"
+
 $ColdLogDir = Join-Path $RunDir 'logs\cold'
 if (Test-Path $ColdLogDir) { Remove-Item -Recurse -Force $ColdLogDir }
 New-Item -ItemType Directory -Force -Path $ColdLogDir | Out-Null
@@ -354,8 +363,8 @@ $coldRes = Invoke-Exe -File $HarnessRun -ArgLine ('"{0}" gpu cold 1 "{1}"' -f $R
     -WorkDir $RunDir -Env $ColdEnv -LogBase (Join-Path $LogsDir 'harness_cold') -TimeoutMs 600000
 $hj = Get-JsonFromText -Text $coldRes.StdOut -What 'harness cold'
 Assert-True ([string]$hj.mode -eq 'cold') ("harness cold mode={0}" -f $hj.mode)
-Assert-True ([string]$hj.pixel_hash -eq $ExpectedHash) `
-    ("harness cold pixel_hash={0} != {1}" -f $hj.pixel_hash, $ExpectedHash)
+Assert-True ([string]$hj.pixel_hash -match '^0x[0-9a-fA-F]{16}$') `
+    ("harness cold pixel_hash invalido: {0}" -f $hj.pixel_hash)
 Assert-True ($hj.PSObject.Properties.Name -contains 'd3d12_infoqueue_errors') 'JSON cold sin d3d12_infoqueue_errors'
 Assert-True ([int]$hj.d3d12_debug_layer -eq 1 -or [string]$hj.d3d12_debug_layer -eq 'true') `
     ("harness cold d3d12_debug_layer={0}" -f $hj.d3d12_debug_layer)
@@ -369,6 +378,18 @@ Assert-True ($coldRes.StdErr -match 'warnings=0') `
     ("stderr cold con warnings!=0`n{0}" -f $coldRes.StdErr)
 Assert-True (Test-Path $ColdRgba) 'no se genero cold.rgba'
 
+# Criterio GPU-agnostico (mismo que run_benchmark.ps1): big>2 == 0 y cobertura
+# identica contra la referencia CPU determinista.
+$ColdCmpLog = Join-Path $LogsDir 'cold.compare'
+$cmpRes = Invoke-Exe -File $pyExe -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptRefCpu, $CpuRefRgba, $ColdRgba) `
+    -WorkDir $RepoRoot -LogBase $ColdCmpLog
+$cmp = Get-JsonFromText -Text $cmpRes.StdOut -What 'cpu reference compare'
+Assert-True ([bool]$cmp.pass -and [int]$cmp.big_pixels_gt2 -eq 0 -and
+             [int]$cmp.coverage_test -eq [int]$cmp.coverage_reference) `
+    ("MISMATCH cold vs CPU reference: big>2={0} diff={1} max_delta={2} cov={3}/{4} (log={5})" -f `
+        $cmp.big_pixels_gt2, $cmp.differing_pixels, $cmp.max_channel_delta, `
+        $cmp.coverage_test, $cmp.coverage_reference, $ColdCmpLog)
+
 $ColdCapture = Join-Path $ColdLogDir 'capture.jsonl'
 Assert-True (Test-Path $ColdCapture) "no se genero $ColdCapture"
 $capText = Get-Content -Raw -Path $ColdCapture
@@ -378,6 +399,6 @@ Assert-True (($capText -match 'emu: pipeline_lib hit') -or ($capText -match 'emu
 Assert-True (-not ($capText -match 'driver_pso_failure')) 'cold: driver_pso_failure en capture.jsonl'
 Assert-True (-not ($capText -match 'emu: pso_cache rechazado')) 'cold: pso_cache rechazado en capture.jsonl'
 
-Write-Host ("test_coldstart_debug_layer: PASS hash={0} errors=0 warnings=0 debug_layer=1 pipeline_lib=1 meta_index=1" -f $hj.pixel_hash)
+Write-Host ("test_coldstart_debug_layer: PASS hash={0} errors=0 warnings=0 debug_layer=1 pipeline_lib=1 meta_index=1 cpu_ref_pass=1" -f $hj.pixel_hash)
 exit 0
 

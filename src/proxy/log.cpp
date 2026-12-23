@@ -231,6 +231,7 @@ bool WriteFileSyncAtomic(const std::wstring& path, const char* data, size_t len)
 
 bool AppendCaptureLineSync(const std::wstring& path, const std::string& line) {
     try {
+        std::lock_guard<std::mutex> lk(CaptureFileMutex());
         FILE* f = _wfsopen(path.c_str(), L"ab", _SH_DENYNO);
         if (!f) return false;
         const bool ok = line.empty() || fwrite(line.data(), 1, line.size(), f) == line.size();
@@ -281,30 +282,33 @@ void FlushLoop(LoggerState* st) {
         } catch (...) {
         }
         if (lines.empty() && !dropped) continue;
-        FILE* f = OpenAppend(st->capturePath);
-        if (!f) {
-            // no se puede escribir: desactivar para no acumular memoria
-            st->enabled.store(false);
-            continue;
-        }
-        if (dropped) {
-            // B1: misma forma que cualquier linea (time_us, qpc, type).
-            LARGE_INTEGER c;
-            QueryPerformanceCounter(&c);
-            uint64_t qpc = (uint64_t)c.QuadPart;
-            uint64_t tUs = 0;
-            const int64_t delta = c.QuadPart - st->origin.QuadPart;
-            if (delta > 0) {
-                const uint64_t fq = (uint64_t)st->freq.QuadPart;
-                const uint64_t du = (uint64_t)delta;
-                tUs = (du / fq) * 1000000ull + ((du % fq) * 1000000ull) / fq;
+        {
+            std::lock_guard<std::mutex> flk(CaptureFileMutex());
+            FILE* f = OpenAppend(st->capturePath);
+            if (!f) {
+                // no se puede escribir: desactivar para no acumular memoria
+                st->enabled.store(false);
+                continue;
             }
-            fprintf(f, "{\"time_us\":%llu,\"qpc\":%llu,\"type\":\"log_dropped\",\"count\":%llu}\n",
-                    (unsigned long long)tUs, (unsigned long long)qpc, (unsigned long long)dropped);
+            if (dropped) {
+                // B1: misma forma que cualquier linea (time_us, qpc, type).
+                LARGE_INTEGER c;
+                QueryPerformanceCounter(&c);
+                uint64_t qpc = (uint64_t)c.QuadPart;
+                uint64_t tUs = 0;
+                const int64_t delta = c.QuadPart - st->origin.QuadPart;
+                if (delta > 0) {
+                    const uint64_t fq = (uint64_t)st->freq.QuadPart;
+                    const uint64_t du = (uint64_t)delta;
+                    tUs = (du / fq) * 1000000ull + ((du % fq) * 1000000ull) / fq;
+                }
+                fprintf(f, "{\"time_us\":%llu,\"qpc\":%llu,\"type\":\"log_dropped\",\"count\":%llu}\n",
+                        (unsigned long long)tUs, (unsigned long long)qpc, (unsigned long long)dropped);
+            }
+            for (const std::string& l : lines) fwrite(l.data(), 1, l.size(), f);
+            fflush(f);
+            fclose(f);
         }
-        for (const std::string& l : lines) fwrite(l.data(), 1, l.size(), f);
-        fflush(f);
-        fclose(f);
     }
 }
 
@@ -372,6 +376,11 @@ void EnqueueDump(const std::wstring& dir, const std::string& shaHex, const char*
 }
 
 }  // namespace
+
+std::mutex& CaptureFileMutex() noexcept {
+    static std::mutex m;
+    return m;
+}
 
 bool LogInit(const std::wstring& logDir, bool dumpEnabled, bool deferred, const std::wstring& registryPath,
              bool captureEnabled) {
@@ -676,6 +685,10 @@ void LogFlushBestEffort() noexcept {
         }
         if (st->lines.empty() && st->droppedLines == 0) return;
         if (st->capturePath.empty()) return;
+        // No bloquear en best-effort (crash handler): si otro writer tiene el
+        // mutex de captura, las lineas quedan en cola para el flusher.
+        std::unique_lock<std::mutex> capLk(CaptureFileMutex(), std::try_to_lock);
+        if (!capLk.owns_lock()) return;
         FILE* f = OpenAppend(st->capturePath);
         if (!f) return;
         if (st->droppedLines) {

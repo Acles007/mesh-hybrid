@@ -464,6 +464,188 @@ void TestPendingRbSlots() {
     }
 }
 
+void TestPlanTopoMiss() {
+    // Caso forense v0.10.5: x=130, max_prims=128, R16, compact => bytes=100608.
+    const std::optional<TopoMissPlan> p = PlanTopoMiss(130, 1, 1, 128, 64, 1024, true, true);
+    Check(p.has_value(), "plan: 130 chunk valido");
+    if (p.has_value()) {
+        Check(p->groups == 130, "plan: groups=130");
+        Check(p->maxPrimsTotal == 130ull * 128ull, "plan: max_prims_total=130*128");
+        Check(p->maxIndices == 130ull * 128ull * 3ull, "plan: max_indices=130*128*3");
+        Check(p->numBlocks == 65, "plan: num_blocks=65");
+        Check(p->idxBytesAligned == ((130ull * 128ull * 3ull * 2ull + 255ull) & ~255ull),
+              "plan: idx_bytes_aligned");
+        Check(p->argsOff == p->idxBytesAligned, "plan: args_off=idx_bytes_aligned");
+        Check(p->blocksOff == p->idxBytesAligned + 256ull, "plan: blocks_off=args_off+256");
+        Check(p->allocBytes == 100608ull, "plan: alloc_bytes=100608 (caso forense)");
+    }
+    const std::optional<TopoMissPlan> p52 = PlanTopoMiss(52, 1, 1, 128, 64, 1024, true, true);
+    Check(p52.has_value(), "plan: 52 chunk valido");
+    if (p52.has_value()) Check(p52->allocBytes == 40448ull, "plan: 52 chunk alloc_bytes=40448");
+
+    Check(!PlanTopoMiss(0, 1, 1, 128, 64, 1024, true, true).has_value(), "plan: nx=0 rechazado");
+    Check(!PlanTopoMiss(65536, 1, 1, 128, 64, 1024, true, true).has_value(), "plan: nx=65536 rechazado");
+    Check(!PlanTopoMiss(1, 70000, 1, 128, 64, 1024, true, true).has_value(), "plan: ny=70000 rechazado");
+    Check(!PlanTopoMiss(130, 1, 1, 128, 64, 129, true, true).has_value(),
+          "plan: groups > max_groups rechazado");
+    Check(!PlanTopoMiss(130, 1, 1, 128, 505, 1024, true, true).has_value(),
+          "plan: R16 verts > 65536 rechazado");
+    Check(PlanTopoMiss(130, 1, 1, 128, 504, 1024, true, true).has_value(),
+          "plan: R16 verts == 65536 permitido");
+    Check(!PlanTopoMiss(130, 1, 1, 128, 0, 1024, true, true).has_value(),
+          "plan: R16 max_verts=0 rechazado");
+    Check(PlanTopoMiss(130, 1, 1, 128, 0, 1024, false, true).has_value(),
+          "plan: non-R16 no aplica limite de vertices");
+    const uint32_t maxPrimsHuge = 20000000u;
+    Check(((static_cast<uint64_t>(maxPrimsHuge) + 255ull) / 256ull) > 65535ull,
+          "plan: fixture max_prims_huge excede dispatch");
+    Check(!PlanTopoMiss(1, 1, 1, maxPrimsHuge, 64, 1024, false, true).has_value(),
+          "plan: num_blocks > 65535 rechazado");
+    const uint32_t maxPrimsEdge = 65535u * 256u;
+    const std::optional<TopoMissPlan> pe = PlanTopoMiss(1, 1, 1, maxPrimsEdge, 64, 1024, false, true);
+    Check(pe.has_value(), "plan: 65535 bloques permitido");
+    if (pe.has_value()) Check(pe->numBlocks == 65535, "plan: num_blocks borde=65535");
+    Check(!PlanTopoMiss(1290, 1, 1, 1000000, 64, 65535, false, true).has_value(),
+          "plan: overflow max_indices/scratch rechazado");
+    Check(!PlanTopoMiss(1, 1, 1, 1500000000u, 64, 1, false, true).has_value(),
+          "plan: max_indices > u32 rechazado");
+    const std::optional<TopoMissPlan> pn = PlanTopoMiss(130, 1, 1, 128, 64, 1024, true, false);
+    Check(pn.has_value(), "plan: non-compact valido");
+    if (pn.has_value()) {
+        Check(pn->allocBytes == (pn->idxBytesAligned > 256ull ? pn->idxBytesAligned : 256ull),
+              "plan: non-compact alloc_bytes sin region de bloques");
+    }
+}
+
+void TestSanitizeResolvedIndexCount() {
+    Check(SanitizeResolvedIndexCount(std::optional<uint32_t>{120u}, 200u) == std::make_pair(120u, false),
+          "sanitize: 120/200 sin clamp");
+    Check(SanitizeResolvedIndexCount(std::optional<uint32_t>{200u}, 200u) == std::make_pair(200u, false),
+          "sanitize: 200/200 sin clamp");
+    Check(SanitizeResolvedIndexCount(std::optional<uint32_t>{201u}, 200u) == std::make_pair(200u, true),
+          "sanitize: 201/200 clamp");
+    Check(SanitizeResolvedIndexCount(std::optional<uint32_t>{0xFFFFFFFFu}, 200u) == std::make_pair(200u, true),
+          "sanitize: u32::MAX/200 clamp");
+    Check(SanitizeResolvedIndexCount(std::optional<uint32_t>{0u}, 200u) == std::make_pair(200u, true),
+          "sanitize: 0/200 clamp");
+    Check(SanitizeResolvedIndexCount(std::nullopt, 200u) == std::make_pair(200u, false),
+          "sanitize: None => max sin clamp");
+}
+
+void TestDeferredPendingRelease() {
+    const InvSnapshot inv = CurrentInvSnapshot();
+    TopoCacheStore<uint32_t> store(2048);
+    store.SetRetireFence(11);
+    const TopologyCacheKey k1 = MkKey(301, 1, 1, 1);
+    const TopologyCacheKey k2 = MkKey(301, 2, 1, 1);
+    const TopologyCacheKey k3 = MkKey(301, 3, 1, 1);
+    const TopologyCacheKey k4 = MkKey(301, 4, 1, 1);
+    store.Insert(k1, 1u, {0x1000}, false, 1024, inv);
+    store.Insert(k2, 2u, {0x2000}, false, 1024, inv);
+    Check(store.PendingReleaseLen() == 0 && store.len() == 2, "deferred: estado inicial");
+
+    // Insertar k3 evicta k1 -> moving a pending (no se destruye aun).
+    store.Insert(k3, 3u, {}, false, 1024, inv);
+    Check(store.evictions == 1 && store.len() == 2 && store.totalBytes() == 2048,
+          "deferred: eviction conserva contadores");
+    Check(store.PendingReleaseLen() == 1, "deferred: eviction a pending");
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{11u}, "deferred: min fence=11");
+
+    // Fence incompleto no libera.
+    Check(store.DrainReleased(10) == 0 && store.PendingReleaseLen() == 1,
+          "deferred: fence incompleto no libera");
+
+    // Invalidaciones tambien retiran en lugar de destruir.
+    store.InvalidateVaRange(0x2000, 0x100);
+    Check(store.PendingReleaseLen() == 2, "deferred: invalidate_va_range retira");
+    store.InvalidatePso(301);
+    Check(store.PendingReleaseLen() == 3, "deferred: invalidate_pso retira (k2+k3)");
+    Check(store.len() == 0, "deferred: sin entradas activas");
+
+    // Fence completado libera todo lo estampado <= 11.
+    Check(store.DrainReleased(11) == 3 && store.PendingReleaseLen() == 0,
+          "deferred: fence completo libera");
+
+    // Default retire_fence=UINT64_MAX retiene hasta ClearPendingRelease.
+    TopoCacheStore<uint32_t> hold(1024);
+    hold.Insert(k4, 4u, {}, false, 512, inv);
+    hold.InvalidateAll();
+    Check(hold.PendingReleaseLen() == 1, "deferred: invalidate_all retira");
+    Check(hold.DrainReleased(~0ull - 1ull) == 0, "deferred: UINT64_MAX retiene");
+    hold.ClearPendingRelease();
+    Check(hold.PendingReleaseLen() == 0, "deferred: ClearPendingRelease libera");
+}
+
+void TestTrackClStateCloseAndEnhancedBarriers() {
+    using track::ClState;
+    // OnCmdClose conserva slots de upload y resetea estado/dirty-tracking.
+    {
+        void* cl = reinterpret_cast<void*>(static_cast<uintptr_t>(0xC105E001ull));
+        track::OnCmdReset(cl, nullptr);
+        auto s = track::GetClState(cl);
+        Check(s != nullptr, "track: ClState creado");
+        if (s) {
+            s->emuUploadSlots.push_back(mh::emu::UploadSlotRef{7u, 99ull});
+            s->pso = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1111ull));
+            s->topo = 5u;
+            track::SetEmuActive(*s, true);
+            s->emuBoundGfxRs = reinterpret_cast<void*>(static_cast<uintptr_t>(0x3333ull));
+            s->enhancedBarriersSeen = true;
+            track::OnCmdClose(cl);
+            Check(s->pso == nullptr && s->topo == 0u, "track close: pso/topo reset");
+            Check(!s->emuActive && !s->emuBoundOffValid, "track close: emu state reset");
+            Check(s->emuBoundGfxRs == nullptr, "track close: bound rs reset");
+            Check(!s->enhancedBarriersSeen, "track close: enhanced flag reset");
+            Check(s->emuUploadSlots.size() == 1u, "track close: conserva upload slots");
+        }
+        track::OnCmdDestroyed(cl);
+    }
+    // OnCmdSetRootSignature limpia bindings cacheados (graphics/compute).
+    {
+        void* cl = reinterpret_cast<void*>(static_cast<uintptr_t>(0xC105E002ull));
+        track::OnCmdReset(cl, nullptr);
+        auto s = track::GetClState(cl);
+        if (s) {
+            s->emuBoundGfxRs = reinterpret_cast<void*>(static_cast<uintptr_t>(0x10ull));
+            s->emuBoundComputeRs = reinterpret_cast<void*>(static_cast<uintptr_t>(0x20ull));
+            s->emuBoundArgsVer = 7u;
+            s->emuBoundOffValid = true;
+            void* rsA = reinterpret_cast<void*>(static_cast<uintptr_t>(0xAAull));
+            track::OnCmdSetRootSignature(cl, true, rsA);
+            Check(s->gfx.rs == rsA, "track rs: gfx rs actualizado");
+            Check(s->emuBoundGfxRs == nullptr && s->emuBoundArgsVer == 0u && !s->emuBoundOffValid,
+                  "track rs: graphics limpia bindings gfx/args/off");
+            Check(s->emuBoundComputeRs == reinterpret_cast<void*>(static_cast<uintptr_t>(0x20ull)),
+                  "track rs: graphics conserva cache compute");
+            s->emuBoundComputeRs = reinterpret_cast<void*>(static_cast<uintptr_t>(0x30ull));
+            s->emuBoundArgsVer = 9u;
+            s->emuBoundOffValid = true;
+            void* rsB = reinterpret_cast<void*>(static_cast<uintptr_t>(0xBBull));
+            track::OnCmdSetRootSignature(cl, false, rsB);
+            Check(s->cmp.rs == rsB, "track rs: compute rs actualizado");
+            Check(s->emuBoundComputeRs == nullptr && !s->emuBoundOffValid,
+                  "track rs: compute limpia bindings compute/off");
+            Check(s->emuBoundGfxRs == nullptr, "track rs: compute conserva gfx (ya limpio)");
+        }
+        track::OnCmdDestroyed(cl);
+    }
+    // OnClEnhancedBarrier marca y reset/emuUploadReset limpian.
+    {
+        void* cl = reinterpret_cast<void*>(static_cast<uintptr_t>(0xC105E003ull));
+        track::OnCmdReset(cl, nullptr);
+        auto s = track::GetClState(cl);
+        Check(s && !s->enhancedBarriersSeen, "track eb: flag inicial false");
+        track::OnClEnhancedBarrier(cl);
+        Check(s && s->enhancedBarriersSeen, "track eb: flag true tras barrier");
+        track::OnCmdReset(cl, nullptr);
+        Check(s && !s->enhancedBarriersSeen, "track eb: reset limpia flag");
+        track::OnClEnhancedBarrier(cl);
+        if (s) s->emuUploadReset();
+        Check(s && !s->enhancedBarriersSeen, "track eb: emuUploadReset limpia flag");
+        track::OnCmdDestroyed(cl);
+    }
+}
+
 void TestCompactHlslString() {
     const std::string src = COMPACT_IB_HLSL ? COMPACT_IB_HLSL : "";
     Check(src.find("void cs_count(") != std::string::npos, "COMPACT_IB_HLSL contiene cs_count");
@@ -491,6 +673,10 @@ int test_hito9_topo_cache_main() {
     TestPendingRbSlots();
     TestBuildTopoDepsKey();
     TestResolveTopoDeps();
+    TestPlanTopoMiss();
+    TestSanitizeResolvedIndexCount();
+    TestDeferredPendingRelease();
+    TestTrackClStateCloseAndEnhancedBarriers();
     TestCompactHlslString();
     if (g_failures) {
         std::fprintf(stderr, "%d fallo(s) en test_hito9_topo_cache\n", g_failures);

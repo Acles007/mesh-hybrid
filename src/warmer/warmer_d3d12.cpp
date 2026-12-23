@@ -31,6 +31,7 @@ namespace {
 using PFN_CreateDeviceDyn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 using PFN_SerializeVrsDyn =
     HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+using PFN_CreateVersionedRsDeserializerDyn = PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER;
 using PFN_GetInterfaceDyn = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
 using PFN_GetDebugInterfaceDyn = HRESULT(WINAPI*)(REFIID, void**);
 
@@ -38,6 +39,7 @@ struct D3D12RealApi {
     HMODULE mod = nullptr;
     PFN_CreateDeviceDyn createDevice = nullptr;
     PFN_SerializeVrsDyn serializeVrs = nullptr;
+    PFN_CreateVersionedRsDeserializerDyn createVersionedRsDeserializer = nullptr;
     PFN_GetInterfaceDyn getInterface = nullptr;
     PFN_GetDebugInterfaceDyn getDebugInterface = nullptr;
 };
@@ -62,6 +64,8 @@ const D3D12RealApi& RealD3D12() {
         api.createDevice = reinterpret_cast<PFN_CreateDeviceDyn>(GetProcAddress(m, "D3D12CreateDevice"));
         api.serializeVrs = reinterpret_cast<PFN_SerializeVrsDyn>(
             GetProcAddress(m, "D3D12SerializeVersionedRootSignature"));
+        api.createVersionedRsDeserializer = reinterpret_cast<PFN_CreateVersionedRsDeserializerDyn>(
+            GetProcAddress(m, "D3D12CreateVersionedRootSignatureDeserializer"));
         api.getInterface = reinterpret_cast<PFN_GetInterfaceDyn>(GetProcAddress(m, "D3D12GetInterface"));
         api.getDebugInterface =
             reinterpret_cast<PFN_GetDebugInterfaceDyn>(GetProcAddress(m, "D3D12GetDebugInterface"));
@@ -556,6 +560,53 @@ bool SerializeMinimalRs(std::vector<uint8_t>& out, std::string& err) {
 // ---------------------------------------------------------------------------
 // Stream de PSO grafico (patron SubObj alineado a 8, igual que proxy)
 // ---------------------------------------------------------------------------
+// Verificacion de constantes contra d3d12.h (SDK 10.0.26100): ids usados por
+// GfxStreamSubobjectOrder/SanitizeGfxStateFlagsBytes y flags de root sig.
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) == 0u,
+              "subobj ROOT_SIGNATURE == 0");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS) == 1u, "subobj VS == 1");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) == 2u, "subobj PS == 2");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) == 8u, "subobj BLEND == 8");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK) == 9u,
+              "subobj SAMPLE_MASK == 9");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER) == 10u,
+              "subobj RASTERIZER == 10");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL) == 11u,
+              "subobj DEPTH_STENCIL == 11");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) == 12u,
+              "subobj INPUT_LAYOUT == 12");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE) == 13u,
+              "subobj IB_STRIP_CUT_VALUE == 13");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY) == 14u,
+              "subobj PRIMITIVE_TOPOLOGY == 14");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) == 15u,
+              "subobj RT_FORMATS == 15");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) == 16u,
+              "subobj DEPTH_STENCIL_FORMAT == 16");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC) == 17u,
+              "subobj SAMPLE_DESC == 17");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK) == 18u,
+              "subobj NODE_MASK == 18");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS) == 20u, "subobj FLAGS == 20");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1) == 21u,
+              "subobj DEPTH_STENCIL1 == 21");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING) == 22u,
+              "subobj VIEW_INSTANCING == 22");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2) == 26u,
+              "subobj DEPTH_STENCIL2 == 26");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1) == 27u,
+              "subobj RASTERIZER1 == 27");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2) == 28u,
+              "subobj RASTERIZER2 == 28");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT) == 0x1u,
+              "ALLOW_IA == 0x1");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT) == 0x40u,
+              "ALLOW_STREAM_OUTPUT == 0x40");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) == 0x400u,
+              "CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED == 0x400");
+static_assert(static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) == 0x800u,
+              "SAMPLER_HEAP_DIRECTLY_INDEXED == 0x800");
+
 template <typename T>
 struct SubObj {
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
@@ -642,32 +693,71 @@ D3D12_PIPELINE_STATE_STREAM_DESC MakeStreamDesc(std::vector<char>& buf) {
     return d;
 }
 
+void AppendEmptyInputLayout(std::vector<char>& buf) {
+    char raw[24] = {};
+    const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT;
+    std::memcpy(raw, &t, sizeof t);
+    buf.insert(buf.end(), raw, raw + sizeof raw);
+}
+
 void BuildGfxStream(std::vector<char>& buf, ID3D12RootSignature* rs, const std::vector<uint8_t>& vs,
                     const std::vector<uint8_t>* ps, bool minimal) {
     buf.clear();
-    D3D12_SHADER_BYTECODE vsDesc{};
-    vsDesc.pShaderBytecode = vs.empty() ? nullptr : vs.data();
-    vsDesc.BytecodeLength = vs.size();
-    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vsDesc);
-    if (ps && !ps->empty()) {
-        D3D12_SHADER_BYTECODE psDesc{};
-        psDesc.pShaderBytecode = ps->data();
-        psDesc.BytecodeLength = ps->size();
-        AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, psDesc);
+    // v0.10.6 (paridad Rust build_gfx_stream): estado no-mesh, INPUT_LAYOUT
+    // vacio, ROOT_SIGNATURE, PS, VS, TOPOLOGY.
+    const std::vector<uint32_t> order = GfxStreamSubobjectOrder(minimal);
+    for (const uint32_t t : order) {
+        switch (static_cast<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE>(t)) {
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:
+            AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, DefaultRasterizer());
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
+            AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, DefaultBlend());
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
+            AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, DefaultDepthStencil());
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: {
+            D3D12_RT_FORMAT_ARRAY rtv{};
+            rtv.NumRenderTargets = 1;
+            rtv.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, rtv);
+            break;
+        }
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC: {
+            const DXGI_SAMPLE_DESC sample{1, 0};
+            AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, sample);
+            break;
+        }
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
+            AppendEmptyInputLayout(buf);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
+            AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, rs);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+            if (ps && !ps->empty()) {
+                D3D12_SHADER_BYTECODE psDesc{};
+                psDesc.pShaderBytecode = ps->data();
+                psDesc.BytecodeLength = ps->size();
+                AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, psDesc);
+            }
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: {
+            D3D12_SHADER_BYTECODE vsDesc{};
+            vsDesc.pShaderBytecode = vs.empty() ? nullptr : vs.data();
+            vsDesc.BytecodeLength = vs.size();
+            AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vsDesc);
+            break;
+        }
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
+            AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+            break;
+        default:
+            break;
+        }
     }
-    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, rs);
-    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
-                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
-    if (minimal) return;
-    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, DefaultRasterizer());
-    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, DefaultBlend());
-    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, DefaultDepthStencil());
-    D3D12_RT_FORMAT_ARRAY rtv{};
-    rtv.NumRenderTargets = 1;
-    rtv.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, rtv);
-    DXGI_SAMPLE_DESC sample{1, 0};
-    AppendSubobj(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, sample);
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,6 +1158,82 @@ std::string CommitDriverCache(ID3D12Device6* dev6, int timeoutMs) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.5 (paridad Rust v0.10.6 Bloque 3): normalizacion de flags de
+// root signature mediante el deserializador/serializador reales de D3D12.
+// ---------------------------------------------------------------------------
+std::optional<std::vector<uint8_t>> RewriteRootSignatureFlags(
+    const std::vector<uint8_t>& blob, const std::function<uint32_t(uint32_t)>& mapFlags, std::string& err) {
+    err.clear();
+    if (blob.size() < 16) {
+        err = "root signature blob too small";
+        return std::nullopt;
+    }
+    if (!mapFlags) {
+        err = "map_flags empty";
+        return std::nullopt;
+    }
+    const D3D12RealApi& api = RealD3D12();
+    if (!api.createVersionedRsDeserializer) {
+        err = "D3D12CreateVersionedRootSignatureDeserializer unavailable";
+        return std::nullopt;
+    }
+    if (!api.serializeVrs) {
+        err = "D3D12SerializeVersionedRootSignature unavailable";
+        return std::nullopt;
+    }
+    Com<ID3D12VersionedRootSignatureDeserializer> des;
+    const HRESULT dhr = api.createVersionedRsDeserializer(
+        blob.data(), blob.size(), __uuidof(ID3D12VersionedRootSignatureDeserializer),
+        reinterpret_cast<void**>(des.Put()));
+    if (FAILED(dhr) || !des) {
+        err = "D3D12CreateVersionedRootSignatureDeserializer failed hr=" + HrHex(dhr);
+        return std::nullopt;
+    }
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* vd = nullptr;
+    const HRESULT ghr = des->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &vd);
+    if (FAILED(ghr) || !vd) {
+        err = "GetRootSignatureDescAtVersion failed hr=" + HrHex(ghr);
+        return std::nullopt;
+    }
+    const D3D12_ROOT_SIGNATURE_DESC1& d = vd->Desc_1_1;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC outVd{};
+    outVd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    outVd.Desc_1_1 = d;
+    outVd.Desc_1_1.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(mapFlags(static_cast<uint32_t>(d.Flags)));
+    Com<ID3DBlob> outBlob;
+    Com<ID3DBlob> errBlob;
+    const HRESULT shr =
+        api.serializeVrs(&outVd, outBlob.Put(), errBlob.Put());
+    std::string errText;
+    if (errBlob && errBlob->GetBufferPointer() && errBlob->GetBufferSize() > 0) {
+        const char* p = static_cast<const char*>(errBlob->GetBufferPointer());
+        errText.assign(p, static_cast<size_t>(errBlob->GetBufferSize()));
+        while (!errText.empty() && errText.back() == '\0') errText.pop_back();
+    }
+    if (FAILED(shr) || !outBlob) {
+        err = "D3D12SerializeVersionedRootSignature(rewrite flags) hr=" + HrHex(shr);
+        if (!errText.empty()) {
+            err += ' ';
+            err += errText;
+        }
+        return std::nullopt;
+    }
+    const uint8_t* p = static_cast<const uint8_t*>(outBlob->GetBufferPointer());
+    const SIZE_T n = outBlob->GetBufferSize();
+    if (!p || n == 0) {
+        err = "rewritten root signature blob is empty";
+        return std::nullopt;
+    }
+    return std::vector<uint8_t>(p, p + n);
+}
+
+std::optional<std::vector<uint8_t>> NormalizeGfxRootSignatureBlob(const std::vector<uint8_t>& blob,
+                                                                   std::string& err) {
+    return RewriteRootSignatureFlags(
+        blob, [](uint32_t f) { return GfxRootSignatureFlags(f); }, err);
+}
+
 // ===========================================================================
 // --emit-sample-rs
 // ===========================================================================
@@ -1076,11 +1242,19 @@ bool EmitSampleRootSignatures(const std::wstring& dir, std::string& outJson, std
         err.clear();
         std::vector<D3D12_ROOT_PARAMETER1> origParams = MakeSampleBaseParams();
         std::vector<uint8_t> origBlob, gfxBlob, computeBlob;
-        if (!SerializeRs(origParams, D3D12_ROOT_SIGNATURE_FLAG_NONE, origBlob, err)) return false;
+        const uint32_t origFlags = 0u;
+        if (!SerializeRs(origParams, static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(origFlags), origBlob, err))
+            return false;
         std::vector<D3D12_ROOT_PARAMETER1> variantParams = origParams;
         AppendEmuParams(variantParams);
-        if (!SerializeRs(variantParams, D3D12_ROOT_SIGNATURE_FLAG_NONE, gfxBlob, err)) return false;
-        if (!SerializeRs(variantParams, D3D12_ROOT_SIGNATURE_FLAG_NONE, computeBlob, err)) return false;
+        // v0.10.6 Bloque 3: gfx limpia DENY_* y fuerza ALLOW_INPUT_ASSEMBLER
+        // (orig NONE -> 0x1); compute conserva solo heap flags (0).
+        const uint32_t gfxFlags = GfxRootSignatureFlags(origFlags);
+        const uint32_t compFlags = 0u;
+        if (!SerializeRs(variantParams, static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(gfxFlags), gfxBlob, err))
+            return false;
+        if (!SerializeRs(variantParams, static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(compFlags), computeBlob, err))
+            return false;
 
         const uint64_t hash64 = mh::Sha256First8Le(origBlob.data(), origBlob.size());
         const std::string hash16 = FormatHex16(hash64);
@@ -1273,19 +1447,45 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                 }
                 blob.clear();
                 if (LoadRsSidecar(rsDirs, hash16, L"gfx", blob)) {
+                    std::string nerr;
+                    auto normalized = NormalizeGfxRootSignatureBlob(blob, nerr);
+                    std::vector<uint8_t> normalizedBlob;
+                    const std::vector<uint8_t>* blobToUse = &blob;
+                    std::string source = "sidecar";
+                    if (normalized && !normalized->empty()) {
+                        normalizedBlob = std::move(*normalized);
+                        blobToUse = &normalizedBlob;
+                        source = "sidecar_flags_normalized";
+                    }
                     ID3D12RootSignature* rs = nullptr;
-                    const HRESULT hr =
-                        devInfo.dev->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&rs));
+                    HRESULT hr = devInfo.dev->CreateRootSignature(0, blobToUse->data(), blobToUse->size(),
+                                                                  IID_PPV_ARGS(&rs));
+                    if (FAILED(hr) || !rs) {
+                        if (rs) {
+                            rs->Release();
+                            rs = nullptr;
+                        }
+                        if (source != "sidecar") {
+                            // Fallback al sidecar raw si la variante normalizada
+                            // es rechazada por el driver.
+                            hr = devInfo.dev->CreateRootSignature(0, blob.data(), blob.size(),
+                                                                  IID_PPV_ARGS(&rs));
+                            if (SUCCEEDED(hr) && rs) {
+                                source = "sidecar";
+                            } else if (rs) {
+                                rs->Release();
+                                rs = nullptr;
+                            }
+                        }
+                    }
                     if (SUCCEEDED(hr) && rs) {
                         try {
                             createdRs.push_back(rs);
                             bundleRs[i].gfx = rs;
-                            bundleRs[i].gfxSource = "sidecar";
+                            bundleRs[i].gfxSource = source;
                         } catch (...) {
                             rs->Release();
                         }
-                    } else if (rs) {
-                        rs->Release();
                     }
                 }
             }
@@ -1390,9 +1590,20 @@ D3DWarmResult RunD3D12Warm(const WarmerOptions& opts, const std::wstring& regist
                         const bool psReady = (a.meta.dxil_ps_hash == 0) || (ps != nullptr && !ps->empty());
                         if (psReady && ReadAllBytes(statePath, gfxState) && !gfxState.empty() &&
                             (gfxState.size() & 7u) == 0u) {
-                            std::vector<char> exactStream(reinterpret_cast<const char*>(gfxState.data()),
-                                                          reinterpret_cast<const char*>(gfxState.data()) +
-                                                              gfxState.size());
+                            // v0.10.6 (paridad Rust): mismo stream saneado/orden
+                            // que los PSO gfx convertidos de mh-emu; gfxAuxHash
+                            // se sigue calculando sobre el gfx_state raw.
+                            std::vector<uint8_t> sanitizedState;
+                            const std::vector<uint8_t>* stateBytes = &gfxState;
+                            if (auto s = SanitizeGfxStateFlagsBytes(gfxState);
+                                s && !s->empty() && (s->size() & 7u) == 0u) {
+                                sanitizedState = std::move(*s);
+                                stateBytes = &sanitizedState;
+                            }
+                            std::vector<char> exactStream(
+                                reinterpret_cast<const char*>(stateBytes->data()),
+                                reinterpret_cast<const char*>(stateBytes->data()) + stateBytes->size());
+                            AppendEmptyInputLayout(exactStream);
                             AppendSubobj(exactStream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, rs);
                             if (ps && !ps->empty()) {
                                 D3D12_SHADER_BYTECODE psDesc{};

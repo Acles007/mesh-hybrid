@@ -270,6 +270,90 @@ std::optional<TopoDepsKey> BuildTopoDepsKey(const TopoDeps& deps, const track::B
 }
 
 // ---------------------------------------------------------------------------
+// Limites / plan de miss de TopologyCache (puro, paridad Rust v0.10.6)
+// ---------------------------------------------------------------------------
+namespace {
+inline bool AddU64(uint64_t a, uint64_t b, uint64_t* out) noexcept {
+    if (a > ~0ull - b) return false;
+    *out = a + b;
+    return true;
+}
+inline bool MulU64(uint64_t a, uint64_t b, uint64_t* out) noexcept {
+    if (a != 0ull && b > ~0ull / a) return false;
+    *out = a * b;
+    return true;
+}
+}  // namespace
+
+std::optional<TopoMissPlan> PlanTopoMiss(uint32_t nx, uint32_t ny, uint32_t nz, uint32_t maxPrims,
+                                         uint32_t maxVerts, uint32_t maxGroups, bool indexR16,
+                                         bool needCompact) noexcept {
+    if (nx == 0u || ny == 0u || nz == 0u) return std::nullopt;
+    if (nx > kMaxDispatchDim || ny > kMaxDispatchDim || nz > kMaxDispatchDim) return std::nullopt;
+    uint64_t groups = 0;
+    if (!MulU64(nx, ny, &groups) || !MulU64(groups, nz, &groups)) return std::nullopt;
+    if (groups == 0ull || maxGroups == 0u || groups > static_cast<uint64_t>(maxGroups)) return std::nullopt;
+    // Indices R16: el chunk completo debe caber en 0..=65535 vertices.
+    if (indexR16) {
+        if (maxVerts == 0u) return std::nullopt;
+        uint64_t verts = 0;
+        if (!MulU64(maxVerts, groups, &verts)) return std::nullopt;
+        if (verts > kR16IndexLimit) return std::nullopt;
+    }
+    uint64_t maxPrimsTotal = 0;
+    if (!MulU64(groups, maxPrims, &maxPrimsTotal)) return std::nullopt;
+    if (maxPrimsTotal == 0ull || maxPrimsTotal > 0xFFFFFFFFull) return std::nullopt;
+    uint64_t maxIndices = 0;
+    if (!MulU64(maxPrimsTotal, 3ull, &maxIndices)) return std::nullopt;
+    if (maxIndices == 0ull || maxIndices > 0xFFFFFFFFull) return std::nullopt;
+    uint64_t idxBytes = 0;
+    if (!MulU64(maxIndices, 2ull, &idxBytes)) return std::nullopt;
+    if (idxBytes > kTopoScratchCapBytes) return std::nullopt;
+    uint64_t idxBytesAligned = 0;
+    if (!AddU64(idxBytes, 255ull, &idxBytesAligned)) return std::nullopt;
+    idxBytesAligned &= ~255ull;
+    const uint64_t numBlocks = (maxPrimsTotal + 255ull) / 256ull;
+    if (numBlocks == 0ull || numBlocks > static_cast<uint64_t>(kMaxComputeGroupsPerDim)) return std::nullopt;
+    const uint64_t argsOff = idxBytesAligned;
+    if (argsOff > 0xFFFFFFFFull) return std::nullopt;
+    uint64_t blocksOff = 0;
+    if (!AddU64(argsOff, 256ull, &blocksOff)) return std::nullopt;
+    if (blocksOff > 0xFFFFFFFFull) return std::nullopt;
+    uint64_t blocksBytes = 0;
+    if (!MulU64(numBlocks, 4ull, &blocksBytes)) return std::nullopt;
+    if (!AddU64(blocksBytes, 255ull, &blocksBytes)) return std::nullopt;
+    blocksBytes &= ~255ull;
+    uint64_t allocBytes = 0;
+    if (needCompact) {
+        if (!AddU64(blocksOff, blocksBytes, &allocBytes)) return std::nullopt;
+    } else {
+        allocBytes = argsOff > 256ull ? argsOff : 256ull;
+    }
+    if (allocBytes == 0ull) return std::nullopt;
+    TopoMissPlan p{};
+    p.groups = groups;
+    p.maxPrimsTotal = maxPrimsTotal;
+    p.maxIndices = maxIndices;
+    p.numBlocks = numBlocks;
+    p.idxBytesAligned = idxBytesAligned;
+    p.argsOff = argsOff;
+    p.blocksOff = blocksOff;
+    p.blocksBytes = blocksBytes;
+    p.allocBytes = allocBytes;
+    return p;
+}
+
+std::pair<uint32_t, bool> SanitizeResolvedIndexCount(std::optional<uint32_t> resolved,
+                                                     uint32_t maxIndices) noexcept {
+    if (resolved.has_value()) {
+        const uint32_t n = *resolved;
+        if (n > 0u && n <= maxIndices) return {n, false};
+        return {maxIndices, true};
+    }
+    return {maxIndices, false};
+}
+
+// ---------------------------------------------------------------------------
 // Bus global de invalidacion
 // ---------------------------------------------------------------------------
 void RegisterTrackedBuffer(uintptr_t resPtr, uint64_t gpuVa, uint64_t sizeBytes, bool isUploadHeap) noexcept {

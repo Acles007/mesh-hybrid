@@ -1,3 +1,108 @@
+# Benchmark: `mesh-hybrid` vs `MeshEmu` original — Hotfix `v0.10.5` (ABI 11, ExecuteIndirect/TopologyCache hardening + ctest Win10/NVIDIA)
+
+> Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json)
+> (`schema=mesh-hybrid-benchmark-v0105-v1`, `version=v0.10.5`, `abi=11`, `sanitized=true`; **0 rutas locales / hostname**).
+> Script reproducible: [`scripts/run_benchmark.ps1`](../scripts/run_benchmark.ps1) (agnóstico de GPU; soporta `-D3D12Debug`).
+> Pasada fresca final `v0.10.5` (9 ejecuciones en secuencia, 8 modos, `MESH_HYBRID_CAPTURE=0` en repeticiones medidas):
+> `2026-12-23T19:28:47Z`—`19:32:21Z`; evidencia Debug Layer adicional: `19:32:48Z`—`19:33:15Z`.
+> Host: Windows 10 IoT Enterprise LTSC `10.0.19044`, **AMD Radeon (TM) Graphics** (`MeshShaderTier=0` real, `HighestShaderModel=0x67`), Agility SDK `D3D12Core.dll` 1.618.3.
+> Binarios C++: `d3d12.dll` sha256 `4d6d210f052e4a933850f9ab528186e30fa03af602b996352c7527828496a9c3` (1 595 392 B), `mesh_warmer.exe` sha256 `76a380df872553840412ac31ad7b4c2eafc6116f57211212489550017b4056ad` (1 203 712 B).
+
+## Hotfix `v0.10.5` — resultados (23/12/2026)
+
+Nota de alcance: `v0.10.5` endurece `ExecuteIndirect(DISPATCH_MESH)` (validaciones previas al driver, fallback stand-in `DISPATCH`, `sig=null` fail-safe, caché de ops por `(cl,vtable)`), vtables privadas `MEM_IMAGE` + original exacto por vtable, `TopologyCache` (`PlanTopoMiss`/límites, `SanitizeResolvedIndexCount`, retención diferida hasta fence de submission, fail-safe Enhanced Barriers), root signature flags GFX/host (`ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`), stream/warmer normalizados, `cl_trace` JSON serializado y `ctest` GPU-agnóstico en Windows 10/NVIDIA. No modifica los caminos calientes de emulación (`ABI 11`, `MHMI v1`, `MHPL v1`, `MHPC v2` intactos).
+
+### 1. `Standard` — 9×9 directo
+
+`N=1000`, `warmup=200`, `repeats=5`, hash `0xc8ac65937b9d7649`, `skipped_dispatches=0`, `failed_files=0`; todas las configs **PASS** contra la referencia CPU determinista (`max_channel_delta=1/255`, `big>2/255=0`).
+
+| Config | GPU µs/disp (mediana) | Min..Max | CPU µs/disp | Δ GPU vs `MeshEmu` VS | Δ GPU vs `mh_fallback` |
+|---|---:|---|---:|---:|---:|
+| `MeshEmu 0.3.1-beta` VS-mode | 14.493 | 13.94..14.82 | 1.477 | +0.00 % | −26.33 % |
+| `MeshEmu 0.3.1-beta` FALLBACK | 14.073 | 13.95..14.93 | 1.409 | −2.90 % | −28.46 % |
+| mesh-hybrid C++ `v0.10.5` `mh_fallback` | 19.672 | 18.63..20.11 | 0.875 | +35.74 % | +0.00 % |
+| **mesh-hybrid C++ `v0.10.5` `Tier-0 Indexed` (`topo_cache=auto`, `mh_fast`)** | **13.172** | **12.10..14.01** | **0.327** | **−9.11 %** | **−33.04 %** |
+| mesh-hybrid C++ `v0.10.5` `Dynamic` (`topo_cache=off`, `mh_fast_dynamic`) | 14.275 | 13.70..18.81 | 0.902 | −1.50 % | −27.44 % |
+
+### 2. `Large` — 27×30 directo
+
+`N=1000`, `warmup=200`, `repeats=5`, hash `0x46d12c32f7bd7fad`, `skipped_dispatches=0`, `failed_files=0`; todas las configs **PASS** contra la referencia CPU determinista (`max_channel_delta=1/255`, `big>2/255=0`).
+
+| Config | GPU µs/disp (mediana) | Min..Max | CPU µs/disp | Δ GPU vs `MeshEmu` VS | Δ GPU vs `mh_fallback` |
+|---|---:|---|---:|---:|---:|
+| `MeshEmu 0.3.1-beta` VS-mode | 71.357 | 70.96..74.00 | 1.443 | +0.00 % | −52.44 % |
+| `MeshEmu 0.3.1-beta` FALLBACK | 144.274 | 142.01..148.87 | 1.409 | +102.19 % | −3.84 % |
+| mesh-hybrid C++ `v0.10.5` `mh_fallback` | 150.033 | 147.72..151.12 | 0.883 | +110.26 % | +0.00 % |
+| **mesh-hybrid C++ `v0.10.5` `Tier-0 Indexed` (`topo_cache=auto`, `mh_fast`)** | **47.298** | **46.49..48.17** | **0.334** | **−33.72 %** | **−68.48 %** |
+| mesh-hybrid C++ `v0.10.5` `Dynamic` (`topo_cache=off`, `mh_fast_dynamic`) | 61.065 | 58.87..77.69 | 1.253 | −14.42 % | −59.30 % |
+
+### 3. `MultiDispatch` — 9×9 directo (`N=32`, `warmup=32`, `repeats=5`, hash `0xc8ac65937b9d7649`)
+
+Todas las configs **PASS** (`max_channel_delta=1/255`, `big>2/255=0`); `topo_cache` hit/miss en warmup: `mh_fast` `hits=63/misses=1`; `mh_fast_dynamic` y `mh_fast_nofusion` `0/0`.
+
+| Config | GPU µs/disp (mediana) | Min..Max | CPU µs/disp |
+|---|---:|---|---:|
+| mesh-hybrid C++ `v0.10.5` `mh_fast_nofusion` (`fusion=off`, `topo_cache=off`) | 13.277 | 13.27..14.91 | 1.906 |
+| **mesh-hybrid C++ `v0.10.5` `Dynamic` (`topo_cache=off`, `fusion=auto`, `mh_fast_dynamic`)** | **12.069** | **11.89..18.05** | **0.637** |
+| **mesh-hybrid C++ `v0.10.5` `Tier-0 Indexed` (`topo_cache=auto`, `fusion=auto`, `mh_fast`)** | **10.473** | **10.41..20.47** | **0.347** |
+
+### 4. `Indirect` (9×9) e `IndirectLarge` (27×30) — `ExecuteIndirect(DISPATCH_MESH)` (validación agnóstica de GPU)
+
+`N=1000`, `warmup=200`, `repeats=5`, `skipped_dispatches=0`; `ExecuteIndirect(DISPATCH_MESH)` no usa `TopologyCache`. Ambas sesiones verifican `direct_reference_match=true` contra `source=warmup_direct_same_session_gpu` (sin hashes hardcodeados).
+
+| Modo | Config | GPU µs/disp (mediana) | Min..Max | CPU µs/disp | Δ GPU vs `mh_fallback` | `direct_reference_hash` / Match |
+|---|---|---:|---|---:|---:|---|
+| `Indirect` (9×9) | `mh_fallback` | 15.235 | 15.04..15.51 | 2.643 | +0.00 % | `0xc8ac65937b9d7649` / `true` (PASS) |
+| `Indirect` (9×9) | **`mh_fast`** | **14.771** | **14.45..15.23** | 2.637 | **−3.04 %** | `0xc8ac65937b9d7649` / `true` (PASS) |
+| `IndirectLarge` (27×30) | `mh_fallback` | 136.042 | 127.03..139.77 | 2.630 | +0.00 % | `0x46d12c32f7bd7fad` / `true` (PASS) |
+| `IndirectLarge` (27×30) | **`mh_fast`** | **56.744** | **56.28..57.92** | 2.632 | **−58.29 %** | `0x46d12c32f7bd7fad` / `true` (PASS) |
+
+### 5. `AsMs` — 9×9 con Amplification Shader (`49.11 %` cull)
+
+`N=500`, `warmup=100`, `repeats=3`, `covered=25976/51044`, hash `0x02441de45ad058c5`, `skipped=0`, `failed=0`.
+
+| Config | GPU µs/disp (mediana) | Min..Max | CPU µs/disp |
+|---|---:|---|---:|
+| `mh_fallback` (`AS+MS`) | **12.848** | **12.39..13.71** | **3.840** |
+
+### 6. `ColdStart` (`PsoCount=1/4`, `repeats=5`) y `ColdStartHeavy` (`PsoCount=16`, `repeats=3`)
+
+`meta_index.bin` (`MHMI` v1) + `pipeline_lib.bin` (`MHPL` v1, `80` entradas en `PsoCount=16`) + `pso_cache.bin` v2 + PSO visible real del driver, `0` blobs rechazados.
+
+| Modo / `PsoCount` | Config | `pso_create_ms` mediana | `per_pso` | `rep1` fría (ms) | Δ vs `meshemu_cold` | Δ vs `mh_cold` | `record_ms` med | `first_disp_gpu_ms` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `ColdStart` / 1 | `meshemu_cold` | 0.900 | 0.900 | 6.301 | +0.00 % | −20.94 % | 19.644 | 0.098 |
+| `ColdStart` / 1 | **`mh_prewarmed`** | **0.497** | **0.497** | **0.586** | **−44.72 %** | **−56.30 %** | 57.099 | 0.150 |
+| `ColdStart` / 1 | `mh_cold` | 1.138 | 1.138 | 8.492 | +26.49 % | +0.00 % | 57.434 | 0.148 |
+| `ColdStart` / 4 | `meshemu_cold` | 2.687 | 0.672 | 5.296 | +0.00 % | −31.76 % | 19.775 | 0.098 |
+| `ColdStart` / 4 | **`mh_prewarmed`** | **1.133** | **0.283** | **1.228** | **−57.85 %** | **−71.24 %** | 57.130 | 0.148 |
+| `ColdStart` / 4 | `mh_cold` | 3.938 | 0.985 | 21.877 | +46.54 % | +0.00 % | 56.239 | 0.149 |
+| `ColdStartHeavy` / 16 | `meshemu_cold` | 9.493 | 0.593 | 17.452 | +0.00 % | −31.62 % | 19.804 | 0.021 |
+| `ColdStartHeavy` / 16 | **`mh_prewarmed`** | **3.507** | **0.219** | **4.042** | **−63.05 %** | **−74.74 %** | 59.048 | 0.156 |
+| `ColdStartHeavy` / 16 | `mh_cold` | 13.883 | 0.868 | 72.795 | +46.24 % | +0.00 % | 58.635 | 0.157 |
+
+### 7. Evidencia `ColdStart` con Debug Layer (`-D3D12Debug`)
+
+Verifica la ruta de arranque en frío con Debug Layer activa, `pipeline_lib.bin`/`meta_index.bin`/`pso_cache.bin` y `HARNESS_RS_VIS_ALL=1` (GPUs sin mesh nativo): **`d3d12_debug_layer=true`, `d3d12_infoqueue_errors=0`, `d3d12_infoqueue_warnings=0`** en `mh_prewarmed` y `mh_cold` (assert del script).
+
+| Modo / `PsoCount` | Config | `pso_create_ms` (`repeats=1`) | `per_pso` | `pso_cache` hits | `record_ms` |
+|---|---|---:|---:|---:|---:|
+| `ColdStart` / 1 | `meshemu_cold` | 1.699 | 1.699 | n/a | 20.945 |
+| `ColdStart` / 1 | **`mh_prewarmed`** | 1.750 | 1.750 | 2 | 106.626 |
+| `ColdStart` / 1 | `mh_cold` | 5.594 | 5.594 | 0 | 95.127 |
+| `ColdStartHeavy` / 16 | `meshemu_cold` | 21.461 | 1.341 | n/a | 44.685 |
+| `ColdStartHeavy` / 16 | **`mh_prewarmed`** | 8.578 | 0.536 | 32 | 111.412 |
+| `ColdStartHeavy` / 16 | `mh_cold` | 83.866 | 5.242 | 0 | 100.953 |
+
+> **Comparación honesta `v0.10.5` frente a `MeshEmu 0.3.1-beta` y `v0.10.4`:**
+> - **`Tier-0 Indexed` (`mh_fast`):** `Standard` **13.172 µs** (−9.11 % vs `MeshEmu` VS 14.493; CPU **0.327** vs 1.477 = **4.51×**), `Large` **47.298 µs** (−33.72 % vs `MeshEmu` VS 71.357; CPU **0.334** vs 1.443 = **4.32×**), `MultiDispatch` **10.473 µs** (CPU **0.347**), `IndirectLarge` **56.744 µs** (−58.29 % vs `mh_fallback` 136.042). Frente a `v0.10.4` el camino caliente queda prácticamente plano (variación iGPU: `Standard` 12.730→13.172 +3.47 %, `Large` 46.757→47.298 +1.16 %, `MultiDispatch` 10.408→10.473 +0.62 %, `IndirectLarge` 55.711→56.744 +1.85 %).
+> - **`mh_fallback` en `Large`:** **150.033 µs** (+3.99 % vs `meshemu_fallback` 144.274; frente a `122.023 µs` en `v0.10.4` y `203.409 µs` en `v0.10.3`, variabilidad iGPU ya observada). `Dynamic` `Large` **61.065 µs**, `Standard` **14.275 µs**.
+> - **`Indirect`:** `mh_fast` **14.771 µs** (−3.04 % vs `mh_fallback` 15.235; `direct_reference_match=true`); `IndirectLarge` **56.744 µs** (−58.29 % vs `mh_fallback` 136.042); CPU ~2.63–2.64 µs. Es el modo más tocado por el endurecimiento de `v0.10.5` y mantiene 0 skips y paridad de píxeles.
+> - **`ColdStart` / `ColdStartHeavy`:** `mh_prewarmed` **0.497 / 1.133 / 3.507 ms** (−44.72 % / −57.85 % / −63.05 % vs `meshemu_cold` 0.900 / 2.687 / 9.493; `rep1` fría **0.586 / 1.228 / 4.042 ms**). `record_ms` ~57.10–59.05 ms sigue por encima de `meshemu_cold` (~19.64–19.80 ms), y `mh_cold` (control sin cache) queda +26.49 % / +46.54 % / +46.24 % vs `meshemu_cold`.
+> - **Debug Layer (`-D3D12Debug`):** `ColdStart` 1 PSO `mh_prewarmed` 1.750 ms / `mh_cold` 5.594 ms y `ColdStartHeavy` 16 PSOs `mh_prewarmed` 8.578 ms / `mh_cold` 83.866 ms; **0 errores y 0 warnings** en `ID3D12InfoQueue`. `ctest` **7/7 PASS**, incluidos los nuevos GPU `mesh_execute_indirect_gpu` y `mesh_topo_debug_layer` (InfoQueue 0/0) y `mesh_coldstart_debug_layer` con referencia CPU determinista (`big_pixels_gt2=0`).
+> - **Captura OFF:** las repeticiones medidas de los 8 modos tienen `MESH_HYBRID_CAPTURE=0` (`dispatch_events=0` en `capture.jsonl`); `AsMs` y las demos Debug Layer usan warmup capture separado y `capture=off` en reps.
+
+---
 # Benchmark: `mesh-hybrid` vs `MeshEmu` original — Hotfix `v0.10.4` (ABI 11, vtables por instancia + fix cold-start NVIDIA)
 
 > Datos en bruto saneados: [`docs/benchmark_results.json`](benchmark_results.json)

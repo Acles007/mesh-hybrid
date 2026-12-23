@@ -9,9 +9,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace mh {
+
+// Mutex compartido de escritura a capture.jsonl: serializa TODOS los writers
+// (flusher asincrono, session_start/AppendCaptureLineSync, LogFlushBestEffort,
+// EmitClTrace y marcador temprano proxy_attach) para evitar interleaving.
+std::mutex& CaptureFileMutex() noexcept;
 
 // Resuelve rutas (logDir ya calculado por proxy.cpp) y guarda dumpEnabled.
 // Crea <logDir>, <logDir>\failed y <logDir>\shaders, y escribe de forma

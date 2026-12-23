@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include <cstdlib>
 #include <cwchar>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -385,9 +387,17 @@ void EarlyWriteAttachMarker(const wchar_t* logDir, const wchar_t* modulePath, bo
     HANDLE h = CreateFileW(capture, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(h, line, static_cast<DWORD>(len), &written, nullptr);
-    FlushFileBuffers(h);
+    {
+        std::lock_guard<std::mutex> lk(mh::CaptureFileMutex());
+        DWORD written = 0;
+        size_t off = 0;
+        while (off < len) {
+            if (!WriteFile(h, line + off, static_cast<DWORD>(len - off), &written, nullptr) || written == 0)
+                break;
+            off += written;
+        }
+        FlushFileBuffers(h);
+    }
     CloseHandle(h);
 }
 
@@ -496,6 +506,15 @@ inline bool IsWritablePage(const void* addr) noexcept {
            prot == PAGE_EXECUTE_WRITECOPY;
 }
 
+// True cuando `addr` cae en una imagen de modulo (plantilla .rdata/.data
+// compartida). Las vtables heap por instancia son MEM_PRIVATE.
+inline bool IsImagePage(const void* addr) noexcept {
+    if (!addr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(addr, &mbi, sizeof mbi) != sizeof mbi) return false;
+    return mbi.Type == MEM_IMAGE;
+}
+
 struct SlotTab {
     std::atomic<int> slot{-1};
     std::atomic<void*> hook{nullptr};
@@ -591,7 +610,6 @@ void* DevQiGuarded(void* obj, REFIID iid) noexcept {
 // ---------------------------------------------------------------------------
 std::atomic<int> g_traceClState{0};  // 0 = sin resolver, 1 = off, 2 = on
 std::mutex g_traceClStateMu;
-std::mutex g_traceClFileMu;
 
 bool TraceClEnabled() noexcept {
     int s = g_traceClState.load(std::memory_order_acquire);
@@ -620,30 +638,44 @@ void ResetTraceClStateForTest() noexcept {
     }
 }
 
+std::string FormatClTraceLine(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAfter, uint32_t type,
+                              bool hasList6, bool hasList7, bool hooked) {
+    if (!event) return std::string();
+    char line[512];
+    const int n = std::snprintf(
+        line, sizeof line,
+        "{\"type\":\"cl_trace\",\"event\":\"%s\",\"cl\":\"0x%llx\",\"vtable_before\":\"0x%llx\","
+        "\"vtable_after\":\"0x%llx\",\"cl_type\":%u,\"has_list6\":%s,\"has_list7\":%s,\"hooked\":%s}\n",
+        event, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cl)),
+        static_cast<unsigned long long>(vtBefore), static_cast<unsigned long long>(vtAfter),
+        static_cast<unsigned>(type), hasList6 ? "true" : "false", hasList7 ? "true" : "false",
+        hooked ? "true" : "false");
+    if (n <= 0 || n >= static_cast<int>(sizeof line)) return std::string();
+    return std::string(line, static_cast<size_t>(n));
+}
+
 void EmitClTrace(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAfter, uint32_t type, bool hasList6,
                  bool hasList7, bool hooked) noexcept {
     if (!TraceClEnabled() || !event) return;
     try {
+        const std::string line = FormatClTraceLine(event, cl, vtBefore, vtAfter, type, hasList6, hasList7, hooked);
+        if (line.empty()) return;
         const std::wstring& logDir = mh::LogDir();
         if (logDir.empty()) return;
-        char line[512];
-        const int n = std::snprintf(
-            line, sizeof line,
-            "{\"type\":\"cl_trace\",\"event\":\"%s\",\"cl\":\"0x%llx\",\"vtable_before\":\"0x%llx\","
-            "\"vtable_after\":\"0x%llx\",\"type\":%u,\"has_list6\":%s,\"has_list7\":%s,\"hooked\":%s}\n",
-            event, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cl)),
-            static_cast<unsigned long long>(vtBefore), static_cast<unsigned long long>(vtAfter),
-            static_cast<unsigned>(type), hasList6 ? "true" : "false", hasList7 ? "true" : "false",
-            hooked ? "true" : "false");
-        if (n <= 0 || n >= static_cast<int>(sizeof line)) return;
-        std::lock_guard<std::mutex> lk(g_traceClFileMu);
+        std::lock_guard<std::mutex> lk(mh::CaptureFileMutex());
         const std::wstring path = logDir + L"\\capture.jsonl";
         HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return;
-        DWORD wrote = 0;
-        WriteFile(h, line, static_cast<DWORD>(n), &wrote, nullptr);
+        size_t off = 0;
+        while (off < line.size()) {
+            DWORD wrote = 0;
+            if (!WriteFile(h, line.data() + off, static_cast<DWORD>(line.size() - off), &wrote, nullptr) ||
+                wrote == 0)
+                break;
+            off += wrote;
+        }
         CloseHandle(h);
     } catch (...) {
     }
@@ -699,17 +731,15 @@ void HookSlot(SlotTab& t, void* obj, int slot, void* hook) {
         g_virtualProtectCalls.fetch_add(1, std::memory_order_acq_rel);
         if (!VirtualProtect(entry, sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) return;
     }
-    // Publicar canonicalOrig antes de exponer el hook en el slot.
-    void* canonical = t.canonicalOrig.load(std::memory_order_acquire);
-    if (!canonical) {
+    // Publicar canonicalOrig antes de exponer el hook en el slot. Sigue siendo
+    // fallback para copias de plantilla parcheadas que nunca se registraron.
+    if (!t.canonicalOrig.load(std::memory_order_acquire)) {
         t.canonicalOrig.store(current, std::memory_order_release);
-        canonical = current;
     }
-    if (current != canonical) {
-        InsertDynamicLocked(t, vt, current);
-    } else {
-        RemoveDynamicLocked(t, vt);
-    }
+    // Registrar SIEMPRE el original exacto para esta vtable: una vtable heap
+    // reutilizada puede cambiar el contenido del mismo slot (COPY -> DIRECT);
+    // sin entrada por-vtable `origFor` caeria al canonico de otro estado/tipo.
+    InsertDynamicLocked(t, vt, current);
     StorePtrAtomic(entry, hook);
     if (!writable) {
         DWORD tmp = 0;
@@ -859,6 +889,217 @@ void UnregisterClVtable(void* vt) {
     for (SlotTab& tab : t_clSetRoot) UnregisterVtable(tab, vt);
 }
 
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.5 (paridad Rust v0.10.6 hooks.rs): propiedad de vtables de
+// command list. Las plantillas de imagen (MEM_IMAGE) nunca se parchean
+// in-place: se clona una vtable privada por objeto (tamano segun interfaces
+// validadas; hasta List10=86 slots, no-graficas 32). Las vtables heap por
+// instancia (MEM_PRIVATE) se parchean in-place con originales exactos por
+// vtable. `CL_HEAP_VTABLES` recuerda la ultima vtable heap por CL para
+// desregistrarla en Release incluso tras swaps de Reset/Close.
+// ---------------------------------------------------------------------------
+constexpr size_t kPrivateVtMaxSlots = 96;
+constexpr size_t kNonGraphicsClVtableSlots = 32;
+constexpr size_t kClVtblSlotsBaseGfx = 60;
+constexpr size_t kClVtblSlotsList4 = 77;
+constexpr size_t kClVtblSlotsList6 = 80;
+constexpr size_t kClVtblSlotsList7 = 81;
+constexpr size_t kClVtblSlotsList8 = 82;
+constexpr size_t kClVtblSlotsList9 = 84;
+constexpr size_t kClVtblSlotsList10 = 86;
+
+struct PrivateClVtable {
+    uintptr_t obj = 0;
+    uintptr_t source = 0;
+    uintptr_t buf = 0;
+    size_t len = 0;
+};
+
+std::mutex g_clVtMu;
+std::vector<PrivateClVtable> g_privateClVtables;
+std::vector<std::pair<uintptr_t, uintptr_t>> g_clHeapVtables;
+
+size_t ReadablePrefixSlots(uintptr_t addr, size_t maxSlots) noexcept {
+    size_t copied = 0;
+    while (copied < maxSlots) {
+        const uintptr_t cur = addr + copied * sizeof(void*);
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof mbi) != sizeof mbi) break;
+        if (mbi.State != MEM_COMMIT) break;
+        if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) break;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t end = base + static_cast<uintptr_t>(mbi.RegionSize);
+        if (end <= cur) break;
+        const size_t avail = static_cast<size_t>((end - cur) / sizeof(void*));
+        if (avail == 0) break;
+        copied += (avail < (maxSlots - copied)) ? avail : (maxSlots - copied);
+    }
+    return copied;
+}
+
+bool IsPrivateClVtable(void* vt) {
+    if (!vt) return false;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(vt);
+    std::lock_guard<std::mutex> lk(g_clVtMu);
+    for (const PrivateClVtable& e : g_privateClVtables) {
+        if (e.buf == a) return true;
+    }
+    return false;
+}
+
+void FreePrivateClVtableEntry(const PrivateClVtable& entry) {
+    if (entry.buf) {
+        try {
+            UnregisterClVtable(reinterpret_cast<void*>(entry.buf));
+        } catch (...) {
+        }
+        delete[] reinterpret_cast<uintptr_t*>(entry.buf);
+    }
+}
+
+// Devuelve la vtable efectiva de `obj` (copia privada si era plantilla de
+// imagen; la misma si es heap por instancia); 0 si no se puede asegurar.
+void* EnsurePrivateClVtable(void* obj, size_t minSlots) {
+    if (!obj) return nullptr;
+    void* vtRaw = VtablePtrOf(obj);
+    if (!vtRaw) return nullptr;
+    const uintptr_t vt = reinterpret_cast<uintptr_t>(vtRaw);
+    size_t target = minSlots < 1 ? 1 : minSlots;
+    if (target > kPrivateVtMaxSlots) target = kPrivateVtMaxSlots;
+    PrivateClVtable oldEntry{};
+    bool haveOld = false;
+    uintptr_t result = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_clVtMu);
+        auto existing = g_privateClVtables.end();
+        for (auto it = g_privateClVtables.begin(); it != g_privateClVtables.end(); ++it) {
+            if (it->buf == vt) {
+                existing = it;
+                break;
+            }
+        }
+        if (existing != g_privateClVtables.end()) {
+            if (existing->len < target) {
+                const size_t copySlots = ReadablePrefixSlots(existing->source, target);
+                if (copySlots > existing->len) {
+                    const uintptr_t* src = reinterpret_cast<const uintptr_t*>(existing->source);
+                    uintptr_t* dst = reinterpret_cast<uintptr_t*>(existing->buf);
+                    for (size_t i = existing->len; i < copySlots; ++i) dst[i] = src[i];
+                }
+                existing->len = target;
+            }
+            result = vt;
+        } else if (!IsImagePage(vtRaw)) {
+            // Vtable heap por instancia: se conserva y parchea in-place.
+            result = vt;
+        } else {
+            // Copia heap privada de la plantilla de imagen (cero inicial,
+            // copia del prefijo legible).
+            const uintptr_t objAddr = reinterpret_cast<uintptr_t>(obj);
+            for (auto it = g_privateClVtables.begin(); it != g_privateClVtables.end(); ++it) {
+                if (it->obj == objAddr) {
+                    oldEntry = *it;
+                    haveOld = true;
+                    g_privateClVtables.erase(it);
+                    break;
+                }
+            }
+            auto* buf = new (std::nothrow) uintptr_t[kPrivateVtMaxSlots]();
+            if (!buf) {
+                // No parchear la plantilla de imagen: abortar sin copia.
+                if (haveOld) {
+                    g_privateClVtables.push_back(oldEntry);
+                    haveOld = false;
+                }
+                result = 0;
+            } else {
+                const uintptr_t bufAddr = reinterpret_cast<uintptr_t>(buf);
+                const size_t copySlots = ReadablePrefixSlots(vt, target);
+                if (copySlots > 0) {
+                    std::memcpy(buf, reinterpret_cast<const void*>(vt), copySlots * sizeof(uintptr_t));
+                }
+                g_privateClVtables.push_back(PrivateClVtable{objAddr, vt, bufAddr, target});
+                // Publicar la copia privada antes de hookear sus slots.
+                StorePtrAtomic(reinterpret_cast<void**>(obj), reinterpret_cast<void*>(bufAddr));
+                result = bufAddr;
+            }
+        }
+    }
+    if (haveOld) FreePrivateClVtableEntry(oldEntry);
+    return reinterpret_cast<void*>(result);
+}
+
+void CleanupPrivateClVtable(void* obj) {
+    if (!obj) return;
+    const uintptr_t objAddr = reinterpret_cast<uintptr_t>(obj);
+    PrivateClVtable entry{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_clVtMu);
+        for (auto it = g_privateClVtables.begin(); it != g_privateClVtables.end(); ++it) {
+            if (it->obj == objAddr) {
+                entry = *it;
+                found = true;
+                g_privateClVtables.erase(it);
+                break;
+            }
+        }
+    }
+    if (found) FreePrivateClVtableEntry(entry);
+}
+
+void RecordClHeapVtable(void* cl, void* vtRaw) {
+    if (!cl || !vtRaw) return;
+    if (IsImagePage(vtRaw)) return;
+    if (IsPrivateClVtable(vtRaw)) return;
+    const uintptr_t clAddr = reinterpret_cast<uintptr_t>(cl);
+    const uintptr_t vt = reinterpret_cast<uintptr_t>(vtRaw);
+    uintptr_t oldVt = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_clVtMu);
+        bool found = false;
+        for (auto& e : g_clHeapVtables) {
+            if (e.first == clAddr) {
+                found = true;
+                if (e.second == vt) return;
+                oldVt = e.second;
+                e.second = vt;
+                break;
+            }
+        }
+        if (!found) g_clHeapVtables.emplace_back(clAddr, vt);
+    }
+    if (oldVt != 0 && IsPrivateClVtable(reinterpret_cast<void*>(oldVt)) == false) {
+        // Note: oldVt is a previous heap vtable (non-private) by construction.
+        try {
+            UnregisterClVtable(reinterpret_cast<void*>(oldVt));
+        } catch (...) {
+        }
+    }
+}
+
+void CleanupClHeapVtable(void* cl) {
+    if (!cl) return;
+    const uintptr_t clAddr = reinterpret_cast<uintptr_t>(cl);
+    uintptr_t oldVt = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_clVtMu);
+        for (auto it = g_clHeapVtables.begin(); it != g_clHeapVtables.end(); ++it) {
+            if (it->first == clAddr) {
+                oldVt = it->second;
+                g_clHeapVtables.erase(it);
+                break;
+            }
+        }
+    }
+    if (oldVt != 0) {
+        try {
+            UnregisterClVtable(reinterpret_cast<void*>(oldVt));
+        } catch (...) {
+        }
+    }
+}
+
 void HookDevice(void* obj);
 void HookPipelineLibrary(void* obj);
 void HookFactory(void* obj);
@@ -873,6 +1114,24 @@ void EmitClTrace(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAf
                  bool hasList7, bool hooked) noexcept;
 void EmitClTraceSample(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAfter, uint32_t type) noexcept;
 D3D12_COMMAND_LIST_TYPE ClGetTypeSafe(void* cl) noexcept;
+
+// Hotfix v0.10.5: cache de EmuClOps por (cl, vtable actual) e invalidacion.
+mh::emu::EmuClOps GetClOpsCached(ID3D12GraphicsCommandList* self);
+void InvalidateClOps(const void* cl) noexcept;
+
+// Valida pDesc/pArgumentDescs con tope 64 argumentos sin leer punteros
+// invalidos (paridad Rust desc_has_dispatch_mesh).
+bool DescHasDispatchMesh(const D3D12_COMMAND_SIGNATURE_DESC* desc) noexcept {
+    constexpr UINT kMaxCommandSignatureArgs = 64;
+    if (!desc || !desc->pArgumentDescs || desc->NumArgumentDescs == 0 ||
+        desc->NumArgumentDescs > kMaxCommandSignatureArgs) {
+        return false;
+    }
+    for (UINT i = 0; i < desc->NumArgumentDescs; ++i) {
+        if (desc->pArgumentDescs[i].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) return true;
+    }
+    return false;
+}
 
 // ---------------------------------------------------------------------------
 // Hito 10 (v0.10.1): hooks de IUnknown::Release (recursos y command lists).
@@ -1342,49 +1601,39 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandSignature(ID3D12Device* self,
                                                        void** ppvCommandSignature) {
     auto o = ORIG(t_devCreateCommandSignature, self, decltype(&Hk_DevCreateCommandSignature));
     if (!o) return E_FAIL;
-    bool mesh = false;
-    // B3 (Hito 6): no recorrer pArgumentDescs con un NumArgumentDescs fuera
-    // del rango valido (0/64) antes de entregar el descriptor al runtime.
-    constexpr UINT kMaxCommandSignatureArgs = 64;
-    if (pDesc && pDesc->pArgumentDescs && pDesc->NumArgumentDescs > 0 &&
-        pDesc->NumArgumentDescs <= kMaxCommandSignatureArgs) {
-        for (UINT i = 0; i < pDesc->NumArgumentDescs; ++i) {
-            if (pDesc->pArgumentDescs[i].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) {
-                mesh = true;
-                break;
-            }
-        }
-    }
+    const bool hasMesh = DescHasDispatchMesh(pDesc);
     HRESULT hr = o(self, pDesc, pRootSignature, riid, ppvCommandSignature);
-    if (mesh && FAILED(hr) && pDesc && pDesc->pArgumentDescs &&
-        pDesc->NumArgumentDescs <= kMaxCommandSignatureArgs) {
+    if (hasMesh && FAILED(hr)) {
         // El runtime puede rechazar DISPATCH_MESH en GPUs sin mesh shaders; la
-        // firma solo se usa como clave (ExecuteIndirect mesh se salta), asi que
-        // se crea una stand-in DISPATCH con el mismo layout (patron MeshEmu).
+        // firma solo se usa como clave (ExecuteIndirect mesh se emula/salta),
+        // asi que se reintenta UNA vez con una stand-in DISPATCH con el mismo
+        // layout/stride/root signature (patron Rust v0.10.6).
         try {
             std::vector<D3D12_INDIRECT_ARGUMENT_DESC> args(pDesc->pArgumentDescs,
                                                            pDesc->pArgumentDescs + pDesc->NumArgumentDescs);
-            for (auto& a : args)
+            for (auto& a : args) {
                 if (a.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)
                     a.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+            }
             D3D12_COMMAND_SIGNATURE_DESC d2 = *pDesc;
             d2.pArgumentDescs = args.data();
             const HRESULT hr2 = o(self, &d2, pRootSignature, riid, ppvCommandSignature);
-            char msg[160];
+            char msg[192];
             snprintf(msg, sizeof msg,
-                     "CreateCommandSignature(DISPATCH_MESH) rechazado 0x%08x; stand-in DISPATCH -> 0x%08x",
+                     "emu: CreateCommandSignature(DISPATCH_MESH) rechazado hr=0x%08x; stand-in DISPATCH -> 0x%08x",
                      (unsigned)hr, (unsigned)hr2);
             mh::DiagLog("warn", msg);
             if (SUCCEEDED(hr2)) hr = hr2;
         } catch (...) {
         }
     }
-    // M1: no leer *ppvCommandSignature si FAILED(hr).
+    // M1: nunca leer *ppvCommandSignature en fallo; registrar como mesh solo si
+    // has_mesh && SUCCEEDED(hr).
     void* sig = (SUCCEEDED(hr) && ppvCommandSignature) ? *ppvCommandSignature : nullptr;
     try {
         // Hito 6: registrar layout completo + pRootSignature (tambien cuando la
         // firma original se sustituyo por el stand-in DISPATCH).
-        mh::emu::RegisterCommandSignature(sig, pDesc, pRootSignature, mesh && SUCCEEDED(hr));
+        mh::emu::RegisterCommandSignature(sig, pDesc, pRootSignature, hasMesh && SUCCEEDED(hr));
     } catch (...) {
     }
     mh::track::OnCommandSignatureCreated(sig, pDesc, hr);
@@ -1408,6 +1657,8 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandList(ID3D12Device* self, UINT nodeM
             trace ? reinterpret_cast<uintptr_t>(VtablePtrOf(*ppCommandList)) : 0u;
         // Todos los tipos se ofrecen a HookCommandList; decide capacidades por QI.
         HookCommandList(*ppCommandList);
+        InvalidateClOps(*ppCommandList);
+        RecordClHeapVtable(*ppCommandList, VtablePtrOf(*ppCommandList));
         mh::track::OnCmdReset(*ppCommandList, pInitialState);
         if (trace) {
             EmitClTraceSample("create_command_list", *ppCommandList, beforeVt,
@@ -1430,6 +1681,8 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandList1(ID3D12Device4* self, UINT nod
             trace ? reinterpret_cast<uintptr_t>(VtablePtrOf(*ppCommandList)) : 0u;
         // Todos los tipos se ofrecen a HookCommandList; decide capacidades por QI.
         HookCommandList(*ppCommandList);
+        InvalidateClOps(*ppCommandList);
+        RecordClHeapVtable(*ppCommandList, VtablePtrOf(*ppCommandList));
         mh::track::OnCmdReset(*ppCommandList, nullptr);
         if (trace) {
             EmitClTraceSample("create_command_list1", *ppCommandList, beforeVt,
@@ -1659,8 +1912,6 @@ void STDMETHODCALLTYPE Hk_DevCreateUnorderedAccessView(ID3D12Device* self, ID3D1
 // ---------------------------------------------------------------------------
 // Hooks de command list (passthrough + captura de estado + Barrier Fusion)
 // ---------------------------------------------------------------------------
-const mh::emu::EmuClOps& GetClOpsCached(ID3D12GraphicsCommandList* self);
-
 inline void MaybeFlushPending(ID3D12GraphicsCommandList* self) {
     if (mh::track::AnyPendingDispatches()) {
         mh::emu::FlushPendingDispatches(self, GetClOpsCached(self));
@@ -1674,9 +1925,11 @@ HRESULT STDMETHODCALLTYPE Hk_ClClose(ID3D12GraphicsCommandList* self) {
     auto o = ORIG(t_clClose, self, decltype(&Hk_ClClose));
     if (!o) return E_FAIL;
     const HRESULT hr = o(self);
+    InvalidateClOps(self);
     if (SUCCEEDED(hr)) mh::track::OnCmdClose(self);
     // D3D12Core puede cambiar la vtable en OPEN -> CLOSED: re-hook inmediato.
     HookCommandList(self);
+    RecordClHeapVtable(self, VtablePtrOf(self));
     if (trace) {
         const uintptr_t afterVt = reinterpret_cast<uintptr_t>(VtablePtrOf(self));
         if (beforeVt != afterVt) {
@@ -1694,9 +1947,15 @@ ULONG STDMETHODCALLTYPE Hk_ClRelease(IUnknown* self) {
     auto o = ORIG(t_clRelease, self, decltype(&Hk_ClRelease));
     if (!o) return 0;
     const ULONG r = o(self);
+    InvalidateClOps(self);
     if (r == 0) {
         try {
-            UnregisterClVtable(vt);
+            // Paridad Rust v0.10.6: liberar copia privada y ultima vtable heap;
+            // solo desregistrar vt si es heap por instancia (las plantillas de
+            // imagen no se parchean in-place y no deben tocarse).
+            CleanupPrivateClVtable(self);
+            CleanupClHeapVtable(self);
+            if (vt != nullptr && !IsImagePage(vt)) UnregisterClVtable(vt);
         } catch (...) {
         }
         try {
@@ -1722,6 +1981,7 @@ HRESULT STDMETHODCALLTYPE Hk_ClReset(ID3D12GraphicsCommandList* self, ID3D12Comm
     auto* realInit = static_cast<ID3D12PipelineState*>(
         mh::emu::SanitizeInitialPsoForDriver(pInitialState, initIsEmu));
     const HRESULT hr = o(self, pAllocator, realInit);
+    InvalidateClOps(self);
     if (SUCCEEDED(hr)) {
         try {
             mh::emu::OnClReset(self);
@@ -1730,6 +1990,7 @@ HRESULT STDMETHODCALLTYPE Hk_ClReset(ID3D12GraphicsCommandList* self, ID3D12Comm
         mh::track::OnCmdReset(self, pInitialState);
         // D3D12Core puede cambiar la vtable en CLOSED -> OPEN: re-hook inmediato.
         HookCommandList(self);
+        RecordClHeapVtable(self, VtablePtrOf(self));
         if (trace) {
             const uintptr_t afterVt = reinterpret_cast<uintptr_t>(VtablePtrOf(self));
             if (beforeVt != afterVt) {
@@ -1750,6 +2011,7 @@ void STDMETHODCALLTYPE Hk_ClClearState(ID3D12GraphicsCommandList* self, ID3D12Pi
     auto* realInit = static_cast<ID3D12PipelineState*>(
         mh::emu::SanitizeInitialPsoForDriver(pInitialState, initIsEmu));
     o(self, realInit);
+    InvalidateClOps(self);
     mh::track::OnCmdClearState(self, pInitialState);
 }
 
@@ -2032,6 +2294,9 @@ void ScanBarrierGroups(const D3D12_BARRIER_GROUP* groups, UINT numGroups) noexce
 void STDMETHODCALLTYPE Hk_ClBarrier(ID3D12GraphicsCommandList7* self, UINT NumBarrierGroups,
                                     const D3D12_BARRIER_GROUP* pBarrierGroups) {
     MaybeFlushPending(static_cast<ID3D12GraphicsCommandList*>(self));
+    // Marcar la CL para que TopologyCache entre en fail-safe (no mezclar
+    // Enhanced Barriers con ResourceBarrier legacy en la misma CL).
+    mh::track::OnClEnhancedBarrier(self);
     if (mh::track::AnyEmuActive())
         mh::emu::FlushEmuStateIfActive(static_cast<ID3D12GraphicsCommandList*>(self),
                                        GetClOpsCached(static_cast<ID3D12GraphicsCommandList*>(self)));
@@ -2217,17 +2482,71 @@ mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList* self) {
     return o;
 }
 
-// Hito 5A: cache thread-local de EmuClOps por vtable de command list. ORIG()
-// resuelve el original por vtable (SlotTab); el resultado solo depende de la
-// vtable, asi que se reutiliza sin 17 busquedas por DispatchMesh.
-const mh::emu::EmuClOps& GetClOpsCached(ID3D12GraphicsCommandList* self) {
-    thread_local void* cachedVt = nullptr;
-    thread_local mh::emu::EmuClOps cachedOps{};
-    void* vt = self ? *(void***)self : nullptr;
-    if (vt && cachedVt == vt && cachedOps.resourceBarrier) return cachedOps;
-    cachedOps = MakeClOps(self);
-    cachedVt = vt;
-    return cachedOps;
+// Hotfix v0.10.5 (paridad Rust v0.10.6): cache de EmuClOps por
+// (cl_addr, vtable actual). D3D12Core puede reutilizar la misma direccion de
+// vtable heap (cl + 0x5d8) cambiando de estado/tipo (COPY <-> DIRECT); incluir
+// el puntero de vtable en la clave y invalidar en Release/Reset/Close/ClearState
+// evita devolver originales obsoletos de otra command list/estado.
+namespace {
+constexpr size_t kClOpsCacheCap = 256;
+struct ClOpsCacheEntry {
+    const void* cl = nullptr;
+    const void* vtbl = nullptr;
+    mh::emu::EmuClOps ops{};
+};
+std::mutex g_clOpsMu;
+std::vector<ClOpsCacheEntry> g_clOpsCache;
+}  // namespace
+
+void InvalidateClOps(const void* cl) noexcept {
+    if (!cl) return;
+    try {
+        std::lock_guard<std::mutex> lk(g_clOpsMu);
+        g_clOpsCache.erase(std::remove_if(g_clOpsCache.begin(), g_clOpsCache.end(),
+                                          [cl](const ClOpsCacheEntry& e) { return e.cl == cl; }),
+                           g_clOpsCache.end());
+    } catch (...) {
+    }
+}
+
+mh::emu::EmuClOps GetClOpsCached(ID3D12GraphicsCommandList* self) {
+    if (!self) return mh::emu::EmuClOps{};
+    void* sp = self;
+    const void* vtbl = *reinterpret_cast<void**>(sp);
+    const void* cl = sp;
+    if (vtbl) {
+        try {
+            std::lock_guard<std::mutex> lk(g_clOpsMu);
+            for (const ClOpsCacheEntry& e : g_clOpsCache) {
+                if (e.cl == cl && e.vtbl == vtbl) return e.ops;
+            }
+        } catch (...) {
+        }
+    }
+    mh::emu::EmuClOps ops = MakeClOps(self);
+    if (vtbl) {
+        try {
+            std::lock_guard<std::mutex> lk(g_clOpsMu);
+            bool found = false;
+            for (ClOpsCacheEntry& e : g_clOpsCache) {
+                if (e.cl == cl && e.vtbl == vtbl) {
+                    e.ops = ops;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (g_clOpsCache.size() >= kClOpsCacheCap) g_clOpsCache.erase(g_clOpsCache.begin());
+                ClOpsCacheEntry entry;
+                entry.cl = cl;
+                entry.vtbl = vtbl;
+                entry.ops = ops;
+                g_clOpsCache.push_back(entry);
+            }
+        } catch (...) {
+        }
+    }
+    return ops;
 }
 
 void STDMETHODCALLTYPE Hk_ClDrawInstanced(ID3D12GraphicsCommandList* self, UINT VertexCountPerInstance,
@@ -2262,6 +2581,15 @@ void STDMETHODCALLTYPE Hk_ClExecuteIndirect(ID3D12GraphicsCommandList* self, ID3
                                             UINT MaxCommandCount, ID3D12Resource* pArgumentBuffer,
                                             UINT64 ArgumentBufferOffset, ID3D12Resource* pCountBuffer,
                                             UINT64 CountBufferOffset) {
+    if (!pCommandSignature) {
+        // Fail-safe: nunca reenviar una command signature nula al ExecuteIndirect
+        // nativo (el driver NVIDIA desreferencia rcx=-1 y crashea).
+        try {
+            mh::DiagLog("warn", "emu: ExecuteIndirect(sig=null) omitido (fail-safe)");
+        } catch (...) {
+        }
+        return;
+    }
     if (mh::emu::IsMeshCommandSignature(pCommandSignature)) {
         // Seguridad: nunca ejecutar un DISPATCH_MESH real en GPU sin mesh shaders.
         // Hito 5B: se emula (compute via {DISPATCH} + draw via {DRAW_INDEXED});
@@ -2560,9 +2888,11 @@ inline void HookClBarrierSlot(void* obj) {
 }
 
 // Parches de la cadena grafica completa limitados a las interfaces validadas
-// por QI positivo (paridad Rust hook_graphics_cl_ptr).
-void HookGraphicsClPtr(void* ptr, bool hasList4, bool hasList6, bool hasList7) {
+// por QI positivo (paridad Rust hook_graphics_cl_ptr). Antes de parchear
+// asegura una copia privada por objeto si la vtable es una plantilla de imagen.
+void HookGraphicsClPtr(void* ptr, bool hasList4, bool hasList6, bool hasList7, size_t vtSlots) {
     if (!ptr) return;
+    if (!EnsurePrivateClVtable(ptr, vtSlots)) return;
     HookClQueryInterfaceSlot(ptr);
     HookClReleaseSlot(ptr);
     HookBaseClSlots(ptr);
@@ -2576,38 +2906,63 @@ void HookCommandList(void* obj) {
     try {
         pin_self();
         ThreadBoolGuard guard(g_clQiGuard);
-        HookClQueryInterfaceSlot(obj);
-        HookClReleaseSlot(obj);
 
         // Validar cada interfaz antes de tocar sus slots (paridad Rust
         // hook_command_list_locked). QI con guarda para evitar recursion.
+        // Primero se sondea sobre la vtable original/actual para no mutar una
+        // plantilla compartida antes de decidir si se clona.
         void* l = ClQiGuarded(obj, IID_ID3D12GraphicsCommandList);
-        if (!l) return;  // COPY/VIDEO_*: solo IUnknown QI/Release
+        if (!l) {
+            // COPY/VIDEO_*: clonar plantilla de imagen antes de hookear IUnknown.
+            if (!EnsurePrivateClVtable(obj, kNonGraphicsClVtableSlots)) return;
+            HookClQueryInterfaceSlot(obj);
+            HookClReleaseSlot(obj);
+            return;
+        }
 
         void* l4 = ClQiGuarded(obj, IID_ID3D12GraphicsCommandList4);
         void* l6 = ClQiGuarded(obj, IID_ID3D12GraphicsCommandList6);
         void* l7 = ClQiGuarded(obj, IID_ID3D12GraphicsCommandList7);
+        // Sondear List8/9/10 solo para dimensionar la copia privada; liberar
+        // inmediatamente las referencias temporales.
+        void* l8 = ClQiGuarded(obj, __uuidof(ID3D12GraphicsCommandList8));
+        const bool hasL8 = l8 != nullptr;
+        if (l8) ReleaseComRaw(l8);
+        void* l9 = ClQiGuarded(obj, __uuidof(ID3D12GraphicsCommandList9));
+        const bool hasL9 = l9 != nullptr;
+        if (l9) ReleaseComRaw(l9);
+        void* l10 = ClQiGuarded(obj, __uuidof(ID3D12GraphicsCommandList10));
+        const bool hasL10 = l10 != nullptr;
+        if (l10) ReleaseComRaw(l10);
         const bool hasL7 = l7 != nullptr;
         const bool hasL6 = l6 != nullptr || hasL7;
         const bool hasL4 = l4 != nullptr || hasL6;
+        const size_t vtSlots = hasL10   ? kClVtblSlotsList10
+                               : hasL9  ? kClVtblSlotsList9
+                               : hasL8  ? kClVtblSlotsList8
+                               : hasL7  ? kClVtblSlotsList7
+                               : hasL6  ? kClVtblSlotsList6
+                               : hasL4  ? kClVtblSlotsList4
+                                        : kClVtblSlotsBaseGfx;
         // Solo parchear slots graficos en obj si el QI GraphicsCommandList
         // comparte puntero/vtable validada; si no, solo en los QI devueltos.
+        // Se calcula antes de clonar para preservar la identidad de plantilla.
         const bool directGraphicsOk = l == obj || VtablePtrOf(l) == VtablePtrOf(obj);
         if (directGraphicsOk) {
-            HookGraphicsClPtr(obj, hasL4, hasL6, hasL7);
+            HookGraphicsClPtr(obj, hasL4, hasL6, hasL7, vtSlots);
         } else {
-            HookGraphicsClPtr(l, false, false, false);
+            HookGraphicsClPtr(l, false, false, false, vtSlots);
         }
         if (l4) {
-            HookGraphicsClPtr(l4, true, false, false);
+            HookGraphicsClPtr(l4, true, false, false, vtSlots);
             ReleaseComRaw(l4);
         }
         if (l6) {
-            HookGraphicsClPtr(l6, true, true, false);
+            HookGraphicsClPtr(l6, true, true, false, vtSlots);
             ReleaseComRaw(l6);
         }
         if (l7) {
-            HookGraphicsClPtr(l7, true, true, true);
+            HookGraphicsClPtr(l7, true, true, true, vtSlots);
             ReleaseComRaw(l7);
         }
         ReleaseComRaw(l);
@@ -2872,9 +3227,30 @@ void ScanBarrierGroupsForTest(const D3D12_BARRIER_GROUP* groups, UINT numGroups)
     ::ScanBarrierGroups(groups, numGroups);
 }
 void ResetTraceClStateForTest() { ::ResetTraceClStateForTest(); }
+std::string FormatClTraceLineForTest(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAfter,
+                                     uint32_t type, bool hasList6, bool hasList7, bool hooked) {
+    return ::FormatClTraceLine(event, cl, vtBefore, vtAfter, type, hasList6, hasList7, hooked);
+}
+void EmitClTraceForTest(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAfter, uint32_t type,
+                        bool hasList6, bool hasList7, bool hooked) {
+    ::EmitClTrace(event, cl, vtBefore, vtAfter, type, hasList6, hasList7, hooked);
+}
 
 void HookSlotTest(void* obj, int slot, void* hook) { HookSlot(g_testSlotTab, obj, slot, hook); }
 void* OrigForTest(void* obj) { return OrigFor(g_testSlotTab, obj); }
+void HookDevCreateCommandSignatureSlotForTest(void* obj) {
+    if (!obj) return;
+    HookSlot(t_devCreateCommandSignature, obj, kDevCreateCommandSignature,
+             (void*)&::Hk_DevCreateCommandSignature);
+}
+void HookClExecuteIndirectSlotForTest(void* obj) {
+    if (!obj) return;
+    HookSlot(t_clExecuteIndirect, obj, kClExecuteIndirect, (void*)&::Hk_ClExecuteIndirect);
+}
+mh::emu::EmuClOps GetClOpsForTest(void* cl) {
+    return ::GetClOpsCached(static_cast<ID3D12GraphicsCommandList*>(cl));
+}
+void InvalidateClOpsForTest(void* cl) { ::InvalidateClOps(cl); }
 int SlotTabDynamicCount() {
     return static_cast<int>(g_testSlotTab.dynamicCount.load(std::memory_order_acquire));
 }
