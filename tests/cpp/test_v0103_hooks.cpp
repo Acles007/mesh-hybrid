@@ -41,10 +41,6 @@ void ScanBarrierGroupsForTest(const D3D12_BARRIER_GROUP* groups, UINT numGroups)
 void ResetTraceClStateForTest();
 void HookSlotTest(void* obj, int slot, void* hook);
 void* OrigForTest(void* obj);
-int SlotTabTestCount();
-int SlotTabCapacity();
-uint64_t SlotTabOverflowCount();
-void ResetSlotTabTest();
 }  // namespace mh::proxy_test
 
 namespace {
@@ -581,41 +577,6 @@ void TestDeviceQiFilter() {
     SetEnvironmentVariableW(L"MESH_HYBRID_NO_PSO_CACHE", nullptr);
 }
 
-void TestSlotTabOverflow() {
-    using namespace mh::proxy_test;
-    Check(SlotTabCapacity() >= 128, "SlotTab: capacidad >= 128");
-    ResetSlotTabTest();
-    Check(SlotTabTestCount() == 0, "SlotTab: reset de tabla de test");
-
-    struct DummyTable {
-        void* s[4];
-    };
-    struct DummyObj {
-        void** vtbl;
-    };
-    const int cap = SlotTabCapacity();
-    std::vector<std::unique_ptr<DummyTable>> tables;
-    std::vector<DummyObj> objs;
-    tables.reserve(static_cast<size_t>(cap) + 1u);
-    objs.reserve(static_cast<size_t>(cap) + 1u);
-    for (int i = 0; i <= cap; ++i) {
-        auto t = std::make_unique<DummyTable>();
-        for (void*& p : t->s) p = (void*)&FakeUnusedSlot;
-        tables.push_back(std::move(t));
-        objs.push_back(DummyObj{tables.back()->s});
-    }
-    const uint64_t overflowBefore = SlotTabOverflowCount();
-    for (int i = 0; i <= cap; ++i) HookSlotTest(&objs[static_cast<size_t>(i)], 2, (void*)&FakeClQi);
-    Check(SlotTabTestCount() == cap, "SlotTab: se registran exactamente MAX_VTABLES");
-    for (int i = 0; i < cap; ++i) {
-        Check(tables[static_cast<size_t>(i)]->s[2] == (void*)&FakeClQi, "SlotTab: vtable dentro de capacidad hookeada");
-    }
-    Check(tables[static_cast<size_t>(cap)]->s[2] == (void*)&FakeUnusedSlot,
-          "SlotTab: vtable extra (overflow) intacta");
-    Check(SlotTabOverflowCount() == overflowBefore + 1, "SlotTab: contador de overflow incrementado");
-    Check(OrigForTest(&objs[0]) == (void*)&FakeUnusedSlot, "SlotTab: original preservado por vtable");
-}
-
 void TestFactoryAndSdkCoverage() {
     using namespace mh::proxy_test;
     SetEnvironmentVariableW(L"MESH_HYBRID_NO_PSO_CACHE", L"1");
@@ -830,7 +791,6 @@ int test_hotfix_v0103_hooks_main() {
     TestExecuteCommandListsEnsure();
     TestDeviceQiFilter();
     TestFactoryAndSdkCoverage();
-    TestSlotTabOverflow();
     TestEnhancedBarrierTopoInvalidation();
     TestTraceClEnvToggle();
     if (g_failures == 0) {

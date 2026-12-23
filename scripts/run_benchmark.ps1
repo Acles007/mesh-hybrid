@@ -33,10 +33,20 @@ param(
     [int]$Repeats = 5,
     [int]$Warmup = 200,
     [int]$PsoCount = 1,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$D3D12Debug
 )
 
 $ErrorActionPreference = 'Stop'
+# Debug Layer opcional (opt-in -D3D12Debug o MESH_HYBRID_D3D12_DEBUG=1): se
+# activa solo en ejecuciones mesh-hybrid (ColdStart/ColdStartHeavy) con
+# HARNESS_RS_VIS_ALL=1 para que el root signature sea valido en GPUs sin mesh
+# nativo; los hijos MeshEmu/referencia no heredan el flag.
+$enableD3D12Debug = $D3D12Debug.IsPresent -or ($env:MESH_HYBRID_D3D12_DEBUG -eq '1')
+if ($enableD3D12Debug) {
+    $env:MESH_HYBRID_D3D12_DEBUG = $null
+    $env:HARNESS_RS_VIS_ALL = $null
+}
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $BenchRoot = Join-Path $RepoRoot 'build\bench'
 $WorkDir = Join-Path $BenchRoot 'work'
@@ -240,6 +250,24 @@ function Find-AgilityCore {
     throw 'No se encontro D3D12Core.dll de Agility SDK 1.618.3 (build/refs-samples, build/packages_cache o ~/.nuget).'
 }
 
+function Find-SdkLayers {
+    param([string]$CorePath)
+    $cands = New-Object System.Collections.Generic.List[string]
+    if ($CorePath) {
+        $cands.Add((Join-Path (Split-Path -Parent $CorePath) 'D3D12SDKLayers.dll'))
+    }
+    $cands.Add((Join-Path $RepoRoot 'build\samples_validation\src\packages\Microsoft.Direct3D.D3D12.1.618.3\build\native\bin\x64\d3d12SDKLayers.dll'))
+    $cands.Add((Join-Path $RepoRoot 'build\refs-samples\D3D12MeshShaders\src\packages\Microsoft.Direct3D.D3D12.1.618.3\build\native\bin\x64\d3d12SDKLayers.dll'))
+    $cands.Add((Join-Path $RepoRoot 'build\samples_validation\src\MeshletRender\bin\x64\Release\D3D12\d3d12SDKLayers.dll'))
+    if ($env:USERPROFILE) {
+        $cands.Add((Join-Path $env:USERPROFILE '.nuget\packages\microsoft.direct3d.d3d12\1.618.3\build\native\bin\x64\d3d12SDKLayers.dll'))
+    }
+    foreach ($c in $cands) {
+        if ($c -and (Test-Path $c)) { return $c }
+    }
+    return $null
+}
+
 function Test-MeshHybridProxyFresh {
     param([string]$DllPath)
     if (-not (Test-Path $DllPath)) { return $false }
@@ -266,6 +294,8 @@ function New-RunDirectory {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $dir 'D3D12') | Out-Null
     Copy-Item $D3D12Core (Join-Path $dir 'D3D12\D3D12Core.dll') -Force
+    $runLayers = Find-SdkLayers -CorePath $D3D12Core
+    if ($runLayers) { Copy-Item $runLayers (Join-Path $dir 'D3D12\D3D12SDKLayers.dll') -Force }
     Copy-Item $Harness $dir -Force
     Copy-Item (Join-Path $ShadersDir 'ms_game.dxil') $dir -Force
     Copy-Item (Join-Path $ShadersDir 'ms_simple.dxil') $dir -Force
@@ -630,7 +660,10 @@ Write-LogFile -Path (Join-Path $LogsDir 'dxc_version.txt') -Text ($dxcVerRes.Std
 
 $agilityCore = Find-AgilityCore -ExtractDir (Join-Path $WorkDir 'agility_extract')
 $agilityCoreVersion = (Get-Item $agilityCore).VersionInfo.FileVersion
+$agilityLayers = Find-SdkLayers -CorePath $agilityCore
 Write-Host "      Agility D3D12Core: $agilityCore ($agilityCoreVersion)"
+if ($agilityLayers) { Write-Host "      Agility D3D12SDKLayers: $agilityLayers" }
+else { Write-Host '      Agility D3D12SDKLayers: no disponible (Debug Layer opcional)' }
 
 # ---------------------------------------------------------------------------
 # 1) Build/validate mesh-hybrid proxy
@@ -757,6 +790,7 @@ $capsDir = Join-Path $RefDir 'caps'
 New-Item -ItemType Directory -Force -Path (Join-Path $capsDir 'D3D12') | Out-Null
 Copy-Item $HarnessExe $capsDir -Force
 Copy-Item $agilityCore (Join-Path $capsDir 'D3D12\D3D12Core.dll') -Force
+if ($agilityLayers) { Copy-Item $agilityLayers (Join-Path $capsDir 'D3D12\D3D12SDKLayers.dll') -Force }
 $sysD3d = Join-Path $env:WINDIR 'System32\d3d12.dll'
 $capsEnv = @{ HARNESS_MS_GAME = '1'; HARNESS_WARMUP = [string]$Warmup; HARNESS_GRID_X = [string]$gridX; HARNESS_GRID_Y = [string]$gridY }
 $gpuCapsRun = Invoke-HarnessRun -RunDir $capsDir -DllPath $sysD3d -Adapter 'gpu' -Mode 'caps' -FrameCount 0 -OutFile (Join-Path $capsDir 'dummy.rgba') -EnvVars $capsEnv -StdoutLog (Join-Path $LogsDir 'caps_gpu.log') -Name 'caps gpu real'
@@ -770,6 +804,7 @@ Write-Host ("      WARP real: {0} | MeshShaderTier={1} HighestShaderModel={2}" -
 $refDirRun = Join-Path $RefDir 'refrun'
 New-Item -ItemType Directory -Force -Path (Join-Path $refDirRun 'D3D12') | Out-Null
 Copy-Item $agilityCore (Join-Path $refDirRun 'D3D12\D3D12Core.dll') -Force
+if ($agilityLayers) { Copy-Item $agilityLayers (Join-Path $refDirRun 'D3D12\D3D12SDKLayers.dll') -Force }
 Copy-Item $HarnessExe $refDirRun -Force
 Copy-Item (Join-Path $ShadersDir 'ms_game.dxil') $refDirRun -Force
 Copy-Item (Join-Path $ShadersDir 'ms_simple.dxil') $refDirRun -Force
@@ -1205,7 +1240,8 @@ if ($isColdStartMode) {
     $prepCache = Join-Path $prepRun 'cache\translated'
     $prepGenLogDir = Join-Path $prepRun 'logs\gen_bundle'
     New-Item -ItemType Directory -Force -Path $prepGenLogDir | Out-Null
-    $prepGenEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $prepCache; MESH_HYBRID_LOG_DIR = $prepGenLogDir; MESH_HYBRID_REGISTRY = $null; MESH_HYBRID_CAPTURE = '1' }
+    $mhDebugVal = $(if ($enableD3D12Debug) { '1' } else { $null })
+    $prepGenEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $prepCache; MESH_HYBRID_LOG_DIR = $prepGenLogDir; MESH_HYBRID_REGISTRY = $null; MESH_HYBRID_CAPTURE = '1'; MESH_HYBRID_D3D12_DEBUG = $mhDebugVal; HARNESS_RS_VIS_ALL = $mhDebugVal }
     [void](Invoke-HarnessRun -RunDir $prepRun -DllPath $prepDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $prepRun 'gen.rgba') -EnvVars $prepGenEnv -StdoutLog (Join-Path $LogsDir 'cold_mh_gen.log') -Name 'mh_prep gen bundle')
     $prepGenCap = Get-CaptureSummary -Path (Join-Path $prepGenLogDir 'capture.jsonl')
     Assert-True ($prepGenCap.exists) 'mh_prep: no se creo capture.jsonl de generacion'
@@ -1228,7 +1264,7 @@ if ($isColdStartMode) {
 
     $prepPrewarmLog = Join-Path $prepRun 'logs\prewarm_nanfree'
     New-Item -ItemType Directory -Force -Path $prepPrewarmLog | Out-Null
-    $prepPrewarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $prepCache; MESH_HYBRID_LOG_DIR = $prepPrewarmLog; MESH_HYBRID_REGISTRY = $prepRegistry; MESH_HYBRID_CAPTURE = '1' }
+    $prepPrewarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $prepCache; MESH_HYBRID_LOG_DIR = $prepPrewarmLog; MESH_HYBRID_REGISTRY = $prepRegistry; MESH_HYBRID_CAPTURE = '1'; MESH_HYBRID_D3D12_DEBUG = $mhDebugVal; HARNESS_RS_VIS_ALL = $mhDebugVal }
     [void](Invoke-HarnessRun -RunDir $prepRun -DllPath $prepDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $prepRun 'prewarm.rgba') -EnvVars $prepPrewarmEnv -StdoutLog (Join-Path $LogsDir 'cold_mh_prewarm.log') -Name 'mh_prep prewarm nanfree')
     $prepPrewarmCap = Get-CaptureSummary -Path (Join-Path $prepPrewarmLog 'capture.jsonl')
     Assert-True ($prepPrewarmCap.exists) 'mh_prep prewarm: no se creo capture.jsonl'
@@ -1256,7 +1292,7 @@ if ($isColdStartMode) {
     Copy-Item $prepRegistry (Join-Path $LogsDir 'mesh_registry.bin') -Force
     $prepWarmLog = Join-Path $prepRun 'logs\warmup_fast'
     New-Item -ItemType Directory -Force -Path $prepWarmLog | Out-Null
-    $prepWarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $prepCache; MESH_HYBRID_LOG_DIR = $prepWarmLog; MESH_HYBRID_REGISTRY = $prepRegistry; MESH_HYBRID_CAPTURE = '1'; MESH_HYBRID_DUMP = '1' }
+    $prepWarmEnv = Merge-Env -Base $baseEnv -Overrides @{ MESH_HYBRID_CACHE_DIR = $prepCache; MESH_HYBRID_LOG_DIR = $prepWarmLog; MESH_HYBRID_REGISTRY = $prepRegistry; MESH_HYBRID_CAPTURE = '1'; MESH_HYBRID_DUMP = '1'; MESH_HYBRID_D3D12_DEBUG = $mhDebugVal; HARNESS_RS_VIS_ALL = $mhDebugVal }
     [void](Invoke-HarnessRun -RunDir $prepRun -DllPath $prepDll -Adapter 'gpu' -Mode 'direct' -FrameCount 1 -OutFile (Join-Path $prepRun 'warmup.rgba') -EnvVars $prepWarmEnv -StdoutLog (Join-Path $LogsDir 'cold_mh_warmup.log') -Name 'mh_prep warmup fast')
     $prepWarmRsDir = Join-Path $prepWarmLog 'rs'
     $prepWarmShadersDir = Join-Path $prepWarmLog 'shaders'
@@ -1328,6 +1364,7 @@ if ($isColdStartMode) {
     $warmerAgilityCore = Join-Path $warmerAgilityDir 'D3D12Core.dll'
     Copy-Item $agilityCore $warmerAgilityCore -Force
     Assert-True (Test-Path $warmerAgilityCore) "no se copio D3D12Core.dll a $warmerAgilityCore"
+    if ($agilityLayers) { Copy-Item $agilityLayers (Join-Path $warmerAgilityDir 'D3D12SDKLayers.dll') -Force }
     $warmerLogDir = Join-Path $mhPreRun 'warmer_logs'
     New-Item -ItemType Directory -Force -Path $warmerLogDir | Out-Null
     $warmerReportPath = Join-Path $mhPreRun 'warmer_report.json'
@@ -1422,6 +1459,8 @@ if ($isColdStartMode) {
             $envOver['MESH_HYBRID_LOG_DIR'] = $repLogDir
             $envOver['MESH_HYBRID_REGISTRY'] = $cfg.Registry
             if ($cfg.UsePsoCache) { $envOver['MESH_HYBRID_PSO_CACHE'] = $cfg.PsoCache; $envOver['MESH_HYBRID_PIPELINE_LIB'] = $mhPrePipeLib } else { $envOver['MESH_HYBRID_PSO_CACHE'] = $null; $envOver['MESH_HYBRID_PIPELINE_LIB'] = $null }
+            $envOver['MESH_HYBRID_D3D12_DEBUG'] = $mhDebugVal
+            $envOver['HARNESS_RS_VIS_ALL'] = $mhDebugVal
             $runEnv = Merge-Env -Base $baseEnv -Overrides $envOver
             $hres = Invoke-HarnessRun -RunDir $run -DllPath $dll -Adapter 'gpu' -Mode 'cold' -FrameCount 1 -OutFile $outRgba -EnvVars $runEnv -StdoutLog $stdoutLog -Name ("{0} cold rep{1}" -f $name, $rep) -TimeoutMs 600000
             $hj = $hres.Json
@@ -1432,6 +1471,10 @@ if ($isColdStartMode) {
                 Assert-True ($hj.PSObject.Properties.Name -contains $k) "harness $name cold rep$rep JSON sin $k"
             }
             Assert-True ([int]$hj.pso_count -eq $PsoCount) "harness $name cold rep$rep pso_count=$($hj.pso_count) != PsoCount=$PsoCount"
+            if ($enableD3D12Debug) {
+                Assert-True ([int]$hj.d3d12_infoqueue_errors -eq 0) ("harness $name cold rep$rep d3d12_infoqueue_errors=$($hj.d3d12_infoqueue_errors)")
+                Assert-True ([int]$hj.d3d12_infoqueue_warnings -eq 0) ("harness $name cold rep$rep d3d12_infoqueue_warnings=$($hj.d3d12_infoqueue_warnings)")
+            }
             Assert-True (@($hj.pso_create_ms_each).Count -eq $PsoCount) "harness $name cold rep$rep pso_create_ms_each tiene $(@($hj.pso_create_ms_each).Count) elementos != PsoCount=$PsoCount"
             if ($PsoCount -eq 1) { Assert-True ([Math]::Abs([double]$hj.pso_create_ms_per_pso - [double]$hj.pso_create_ms) -le 1e-6) "harness $name cold rep$rep pso_create_ms_per_pso != pso_create_ms con PsoCount=1" }
             $cmpLog = Join-Path $LogsDir ("{0}_cold_rep{1}.compare.log" -f $name, $rep)

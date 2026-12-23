@@ -346,6 +346,17 @@ else()
 endif()
 
 # ------------------------------------------------------------------------------
+# Hotfix v0.10.4: bench_harness (single-workload D3D12 mesh benchmark harness)
+# ------------------------------------------------------------------------------
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench_harness.cpp")
+    add_executable(bench_harness "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench_harness.cpp")
+    target_link_libraries(bench_harness PRIVATE
+        mesh_hybrid_options
+        dxgi
+    )
+endif()
+
+# ------------------------------------------------------------------------------
 # Hito 2+: Pruebas unitarias C++ (tests/cpp/)
 # ------------------------------------------------------------------------------
 if(MESH_HYBRID_BUILD_TESTS)
@@ -410,6 +421,14 @@ if(MESH_HYBRID_BUILD_TESTS)
         )
         add_test(NAME mesh_registry_tests COMMAND mesh_registry_tests)
         add_test(NAME mesh_hooks_gpu COMMAND mesh_registry_tests --gpu-hooks)
+        add_test(NAME mesh_swapchain_gpu COMMAND mesh_registry_tests --gpu-swapchain)
         add_test(NAME mesh_warmer_debug_smoke COMMAND mesh_registry_tests --warmer-debug-smoke)
+        add_test(NAME mesh_coldstart_debug_layer
+                 COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+                         -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_coldstart_debug_layer.ps1"
+                         -Config Release
+                         -RepoRoot "${CMAKE_CURRENT_SOURCE_DIR}"
+                         -BuildDir "${CMAKE_BINARY_DIR}")
+        set_tests_properties(mesh_coldstart_debug_layer PROPERTIES TIMEOUT 900)
     endif()
 endif()

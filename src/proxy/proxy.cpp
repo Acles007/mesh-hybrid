@@ -24,6 +24,7 @@
 #include <cwchar>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "crash.h"
@@ -461,24 +462,73 @@ bool ShouldDeferRealLoad() {
 }
 
 // ---------------------------------------------------------------------------
-// Vtable patching (patron de refs/MeshEmu/proxy/proxy.cpp:122-152):
-// un slot puede estar parcheado en varias vtables distintas (p.ej. wrappers de
-// capa de debug); el original se busca por la vtable del objeto.
+// Vtable patching v0.10.4 (paridad Rust slottab.rs, Issue #1):
+// - Sin tope de vtables: `canonicalOrig` atomico por slot + mapa dinamico
+//   (`vt -> orig`) solo para vtables cuyo original difiere del canonico.
+//   `dynamicCount` permite que `OrigFor` no tome el lock en el caso comun.
+// - Lecturas/escrituras atomicas reales (std::atomic_ref<void*>) sobre el
+//   puntero de vtable del objeto y los slots de la vtable (alineados).
+// - `HookSlot`: si el slot ya es el hook no reescribe ni llama VirtualProtect
+//   (las copias de plantilla ya parcheada se resuelven via canonicalOrig).
+//   Si la pagina es escribible (heap RW por instancia `cl+0x5d8`) se escribe
+//   con store atomico sin VirtualProtect; si es read-only (.rdata) se usa
+//   VirtualProtect temporal y se restaura la proteccion.
 // ---------------------------------------------------------------------------
-constexpr int kMaxVtables = 128;
-static_assert(kMaxVtables >= 128, "SlotTab debe cubrir al menos 128 vtables (paridad Rust MAX_VTABLES)");
+inline void* LoadPtrAtomic(void* const* p) noexcept {
+    return std::atomic_ref<void*>(*const_cast<void**>(p)).load(std::memory_order_acquire);
+}
+
+inline void StorePtrAtomic(void** p, void* v) noexcept {
+    std::atomic_ref<void*>(*p).store(v, std::memory_order_release);
+}
+
+inline void* VtablePtrOf(void* obj) noexcept {
+    return obj ? LoadPtrAtomic(reinterpret_cast<void* const*>(obj)) : nullptr;
+}
+
+inline bool IsWritablePage(const void* addr) noexcept {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(addr, &mbi, sizeof mbi) != sizeof mbi) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    const DWORD prot = mbi.Protect & 0xFFu;
+    return prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_WRITECOPY ||
+           prot == PAGE_EXECUTE_WRITECOPY;
+}
+
 struct SlotTab {
-    void** vt[kMaxVtables] = {};
-    void* fn[kMaxVtables] = {};
     std::atomic<int> slot{-1};
     std::atomic<void*> hook{nullptr};
-    std::atomic<int> n{0};
+    // Primer original observado por slot: fallback canonico para vtables cuyo
+    // slot ya contiene el hook (copias de plantilla parcheada / heap reuse).
+    std::atomic<void*> canonicalOrig{nullptr};
+    // Overrides exactos solo para vtables con original != canonicalOrig.
+    std::mutex dynMu;
+    std::unordered_map<void*, void*> dynamic;
+    std::atomic<uint64_t> dynamicCount{0};
     std::atomic<bool> warnedUnknown{false};
 };
 
 std::mutex g_hookMu;
-std::atomic<bool> g_slotOverflowWarned{false};
-std::atomic<uint64_t> g_slotOverflowCount{0};
+std::atomic<uint64_t> g_virtualProtectCalls{0};
+
+void InsertDynamicLocked(SlotTab& t, void* vt, void* orig) {
+    std::lock_guard<std::mutex> lk(t.dynMu);
+    t.dynamic[vt] = orig;
+    t.dynamicCount.store(static_cast<uint64_t>(t.dynamic.size()), std::memory_order_release);
+}
+
+void RemoveDynamicLocked(SlotTab& t, void* vt) {
+    std::lock_guard<std::mutex> lk(t.dynMu);
+    if (t.dynamic.erase(vt) != 0u)
+        t.dynamicCount.store(static_cast<uint64_t>(t.dynamic.size()), std::memory_order_release);
+}
+
+void UnregisterVtable(SlotTab& t, void* vt) {
+    if (!vt) return;
+    std::lock_guard<std::mutex> lk(g_hookMu);
+    RemoveDynamicLocked(t, vt);
+}
 
 // Filtros de QueryInterface (paridad Rust riid_is_device_qi / riid_is_hookable_cl_qi).
 mh::emu::GuidValue ToGuidValue(REFGUID g) noexcept {
@@ -495,6 +545,10 @@ bool RiidIsHookableClQi(REFGUID iid) noexcept { return mh::emu::RiidIsHookableCl
 // CL_QI_GUARD / DEV_QI_GUARD).
 thread_local bool g_clQiGuard = false;
 thread_local bool g_devQiGuard = false;
+// Contador de llamadas internas de emulacion a SetPipelineState: permite
+// atravesar capas (Debug Layer) cuyos wrappers reenvian por la vtable interna
+// tambien hookeada, sin que el filtro de PSOs emulados bloquee el PSO real.
+thread_local int g_emuForceForwardSetPso = 0;
 
 struct ThreadBoolGuard {
     bool* flag = nullptr;
@@ -507,7 +561,7 @@ struct ThreadBoolGuard {
     ThreadBoolGuard& operator=(const ThreadBoolGuard&) = delete;
 };
 
-inline void* VtablePtrOf(void* obj) noexcept { return obj ? *reinterpret_cast<void**>(obj) : nullptr; }
+inline void* VtablePtrOfRaw(void* obj) noexcept { return obj ? *reinterpret_cast<void**>(obj) : nullptr; }
 
 inline void ReleaseComRaw(void* obj) noexcept {
     if (!obj) return;
@@ -597,69 +651,69 @@ void EmitClTrace(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAf
 
 void* OrigFor(SlotTab& t, void* self) {
     if (!self) return nullptr;
-    void** vt = *(void***)self;
-    if (!vt) return nullptr;
-    const int n = t.n.load(std::memory_order_acquire);
-    for (int i = 0; i < n; ++i)
-        if (t.vt[i] == vt) return t.fn[i];
-    // B4: vtable desconocida (>kMaxVtables o copia/wrapper). NO asumir fn[0]:
-    // si el slot de ESA vtable no es nuestro hook, ese es su original real.
     const int slot = t.slot.load(std::memory_order_acquire);
     void* hook = t.hook.load(std::memory_order_acquire);
-    if (slot >= 0 && slot < 512) {
-        void* cand = vt[slot];
-        if (cand && cand != hook) {
-            bool expect = false;
-            if (t.warnedUnknown.compare_exchange_strong(expect, true))
-                mh::DiagLog("warn", "SlotTab: vtable desconocida; se usa el original de su propio slot");
-            return cand;
-        }
+    if (slot < 0 || slot >= 512 || !hook) return nullptr;
+    void* vt = VtablePtrOf(self);
+    if (!vt) return nullptr;
+    void* const* vtSlots = static_cast<void* const*>(vt);
+    const void* cur = LoadPtrAtomic(vtSlots + slot);
+    if (cur != hook) {
+        // Vtable no hookeada en este slot (o desconocida): su entrada actual
+        // es su propio original real.
+        return const_cast<void*>(cur);
     }
-    // Ultimo recurso: solo si hay una unica vtable registrada.
-    if (n == 1) return t.fn[0];
-    bool expect = false;
-    if (t.warnedUnknown.compare_exchange_strong(expect, true))
-        mh::DiagLog("warn", "SlotTab: vtable desconocida sin original resoluble; se devuelve nullptr");
-    return nullptr;
+    if (t.dynamicCount.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lk(t.dynMu);
+        auto it = t.dynamic.find(vt);
+        if (it != t.dynamic.end()) return it->second;
+    }
+    // Copia de plantilla ya parcheada / heap reutilizado: original canonico.
+    return t.canonicalOrig.load(std::memory_order_acquire);
 }
 
 void HookSlot(SlotTab& t, void* obj, int slot, void* hook) {
     if (!obj || slot < 0 || slot >= 512 || !hook) return;
-    void** vt = *(void***)obj;
-    if (!vt) return;
-    bool overflow = false;
-    {
-        std::lock_guard<std::mutex> lk(g_hookMu);
-        const int cur = t.slot.load(std::memory_order_relaxed);
-        if (cur < 0) {
-            t.slot.store(slot, std::memory_order_release);
-            t.hook.store(hook, std::memory_order_release);
-        } else if (cur != slot) {
-            return;  // configuracion inconsistente: no parchear
-        }
-        const int n = t.n.load(std::memory_order_relaxed);
-        for (int i = 0; i < n; ++i)
-            if (t.vt[i] == vt) return;
-        if (n >= kMaxVtables) {
-            g_slotOverflowCount.fetch_add(1, std::memory_order_acq_rel);
-            overflow = true;
-        } else if (vt[slot] == hook) {
-            return;
-        } else {
-            DWORD old = 0;
-            if (!VirtualProtect(&vt[slot], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return;
-            t.vt[n] = vt;
-            t.fn[n] = vt[slot];
-            vt[slot] = hook;
-            DWORD tmp = 0;
-            VirtualProtect(&vt[slot], sizeof(void*), old, &tmp);
-            t.n.store(n + 1, std::memory_order_release);
-        }
+    if (!VtablePtrOf(obj)) return;
+    std::lock_guard<std::mutex> lk(g_hookMu);
+    const int curSlot = t.slot.load(std::memory_order_relaxed);
+    if (curSlot < 0) {
+        t.slot.store(slot, std::memory_order_release);
+        t.hook.store(hook, std::memory_order_release);
+    } else if (curSlot != slot) {
+        return;  // configuracion inconsistente: no parchear
     }
-    if (overflow) {
-        bool expect = false;
-        if (g_slotOverflowWarned.compare_exchange_strong(expect, true))
-            mh::DiagLog("warn", "SlotTab: mas de 128 vtables; vtables extra no se hookean");
+    // Re-leer la vtable bajo lock global (D3D12Core puede cambiarla).
+    void* vt = VtablePtrOf(obj);
+    if (!vt) return;
+    void** entry = static_cast<void**>(vt) + slot;
+    void* current = LoadPtrAtomic(entry);
+    if (current == hook) {
+        // Vtable ya parcheada (p.ej. copia de plantilla): no reescribir ni
+        // llamar VirtualProtect. `OrigFor` la resuelve via canonicalOrig.
+        return;
+    }
+    const bool writable = IsWritablePage(entry);
+    DWORD oldProt = 0;
+    if (!writable) {
+        g_virtualProtectCalls.fetch_add(1, std::memory_order_acq_rel);
+        if (!VirtualProtect(entry, sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) return;
+    }
+    // Publicar canonicalOrig antes de exponer el hook en el slot.
+    void* canonical = t.canonicalOrig.load(std::memory_order_acquire);
+    if (!canonical) {
+        t.canonicalOrig.store(current, std::memory_order_release);
+        canonical = current;
+    }
+    if (current != canonical) {
+        InsertDynamicLocked(t, vt, current);
+    } else {
+        RemoveDynamicLocked(t, vt);
+    }
+    StorePtrAtomic(entry, hook);
+    if (!writable) {
+        DWORD tmp = 0;
+        VirtualProtect(entry, sizeof(void*), oldProt, &tmp);
     }
 }
 
@@ -785,11 +839,32 @@ SlotTab t_clClose, t_clReset, t_clClearState, t_clDrawInstanced, t_clDrawIndexed
 
 SlotTab t_facCreateDevice, t_sdkCreateDeviceFactory;
 
+// Elimina overrides dinamicos de una vtable destruida de TODOS los SlotTabs de
+// command list (paridad Rust unregister_cl_vtable). Se invoca en Hk_ClRelease
+// cuando el refcount llega a 0 (la vtable heap por instancia puede reutilizarse).
+void UnregisterClVtable(void* vt) {
+    if (!vt) return;
+    SlotTab* const tabs[] = {
+        &t_clClose, &t_clReset, &t_clClearState, &t_clDrawInstanced, &t_clDrawIndexedInstanced, &t_clDispatch,
+        &t_clCopyBufferRegion, &t_clCopyTextureRegion, &t_clCopyResource, &t_clResolveSubresource,
+        &t_clIASetPrimitiveTopology, &t_clRSSetViewports, &t_clRSSetScissorRects, &t_clOMSetBlendFactor,
+        &t_clOMSetStencilRef, &t_clSetPipelineState, &t_clResourceBarrier, &t_clExecuteBundle,
+        &t_clSetDescriptorHeaps, &t_clSetComputeRootSignature, &t_clSetGraphicsRootSignature,
+        &t_clIASetIndexBuffer, &t_clIASetVertexBuffers, &t_clOMSetRenderTargets, &t_clClearDsv, &t_clClearRtv,
+        &t_clClearUavUint, &t_clClearUavFloat, &t_clDiscardResource, &t_clBeginQuery, &t_clEndQuery,
+        &t_clResolveQueryData, &t_clSetPredication, &t_clExecuteIndirect, &t_clBeginRenderPass,
+        &t_clEndRenderPass, &t_clDispatchMesh, &t_clBarrier, &t_clRelease, &t_clQueryInterface,
+    };
+    for (SlotTab* tab : tabs) UnregisterVtable(*tab, vt);
+    for (SlotTab& tab : t_clSetRoot) UnregisterVtable(tab, vt);
+}
+
 void HookDevice(void* obj);
 void HookPipelineLibrary(void* obj);
 void HookFactory(void* obj);
 void HookSdkConfig(void* obj);
 void HookCommandList(void* obj);
+bool ClCoreHooksInstalled(void* cl);
 HRESULT STDMETHODCALLTYPE Hk_ClQueryInterface(IUnknown* self, REFIID riid, void** ppv);
 HRESULT STDMETHODCALLTYPE Hk_DevQueryInterface(IUnknown* self, REFIID riid, void** ppv);
 void EnsureCommandListHooked(void* obj);
@@ -1033,6 +1108,9 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreatePipelineState(ID3D12Device2* self, const D
     const HRESULT hr = o(self, pDesc, riid, ppPipelineState);
     // M1: no leer *ppPipelineState si FAILED(hr); en fallo se pasa nullptr y
     // los datos validos del desc para diagnosticar.
+    if (FAILED(hr)) {
+        mh::emu::LogDriverPsoFailure("create_pipeline_state", "live", hr, self, std::string());
+    }
     void* pso = (SUCCEEDED(hr) && ppPipelineState) ? *ppPipelineState : nullptr;
     mh::track::OnPsoCreated(pso, pDesc, hr);
     return hr;
@@ -1612,10 +1690,15 @@ HRESULT STDMETHODCALLTYPE Hk_ClClose(ID3D12GraphicsCommandList* self) {
 // Hito 10 (v0.10.1): limpieza de estado al destruir una CL sin haberla enviado.
 // Solo cuando Release devuelve 0 (los releases temporales de QI no limpian).
 ULONG STDMETHODCALLTYPE Hk_ClRelease(IUnknown* self) {
+    void* const vt = VtablePtrOf(self);
     auto o = ORIG(t_clRelease, self, decltype(&Hk_ClRelease));
     if (!o) return 0;
     const ULONG r = o(self);
     if (r == 0) {
+        try {
+            UnregisterClVtable(vt);
+        } catch (...) {
+        }
         try {
             mh::emu::OnClDestroyed(self);
         } catch (...) {
@@ -1674,11 +1757,25 @@ void STDMETHODCALLTYPE Hk_ClSetPipelineState(ID3D12GraphicsCommandList* self, ID
     const bool isEmu = (pPipelineState != nullptr) && mh::emu::IsEmuPso(pPipelineState);
     if (!isEmu) MaybeFlushPending(self);
     mh::track::OnCmdSetPso(self, pPipelineState);
-    if (!mh::emu::ShouldForwardSetPipelineState(isEmu)) {
+    if (!mh::emu::ShouldForwardSetPipelineState(isEmu) && g_emuForceForwardSetPso == 0) {
         return;  // PSOs emulados/stand-in nunca se enlazan directamente en GPU.
     }
     auto o = ORIG(t_clSetPipelineState, self, decltype(&Hk_ClSetPipelineState));
     if (!o) return;
+    o(self, pPipelineState);
+}
+
+// Wrapper usado por EmuClOps::setPipelineState: marca el hilo como emulacion
+// interna para que el filtro anterior no bloquee el enlace del PSO gfx real
+// cuando el Debug Layer reenvia la llamada a traves de otra vtable hookeada.
+void STDMETHODCALLTYPE EmuSetPipelineStateForward(ID3D12GraphicsCommandList* self,
+                                                ID3D12PipelineState* pPipelineState) {
+    auto o = ORIG(t_clSetPipelineState, self, decltype(&EmuSetPipelineStateForward));
+    if (!o) return;
+    struct ForceForwardGuard {
+        ForceForwardGuard() noexcept { ++g_emuForceForwardSetPso; }
+        ~ForceForwardGuard() { --g_emuForceForwardSetPso; }
+    } guard;
     o(self, pPipelineState);
 }
 
@@ -2090,7 +2187,7 @@ mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList* self) {
     mh::emu::EmuClOps o;
     void* s = self;
     o.resourceBarrier = ORIG(t_clResourceBarrier, s, decltype(o.resourceBarrier));
-    o.setPipelineState = ORIG(t_clSetPipelineState, s, decltype(o.setPipelineState));
+    o.setPipelineState = &EmuSetPipelineStateForward;
     o.setComputeRootSignature = ORIG(t_clSetComputeRootSignature, s, decltype(o.setComputeRootSignature));
     o.setGraphicsRootSignature = ORIG(t_clSetGraphicsRootSignature, s, decltype(o.setGraphicsRootSignature));
     o.setComputeRootDescriptorTable = ORIG(t_clSetRoot[0], s, decltype(o.setComputeRootDescriptorTable));
@@ -2230,28 +2327,40 @@ void STDMETHODCALLTYPE Hk_ClDispatchMesh(ID3D12GraphicsCommandList6* self, UINT 
 // Device, con guardas thread_local de reentrancia y filtros de IID (paridad
 // Rust hk_cl_query_interface / hk_dev_query_interface).
 // ---------------------------------------------------------------------------
+inline bool ClTypeExpectsGraphicsQi(D3D12_COMMAND_LIST_TYPE typ) noexcept {
+    return typ == D3D12_COMMAND_LIST_TYPE_DIRECT || typ == D3D12_COMMAND_LIST_TYPE_BUNDLE ||
+           typ == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+}
+
 HRESULT STDMETHODCALLTYPE Hk_ClQueryInterface(IUnknown* self, REFIID riid, void** ppv) {
     auto o = ORIG(t_clQueryInterface, self, decltype(&Hk_ClQueryInterface));
-    if (!o) return E_FAIL;
+    if (!o) return E_NOINTERFACE;
     const HRESULT hr = o(self, riid, ppv);
-    if (SUCCEEDED(hr) && ppv && *ppv && !g_clQiGuard) {
-        if (RiidIsHookableClQi(riid)) {
-            // El caller posee la referencia devuelta: se parchea in-place, sin Release.
-            HookCommandList(*ppv);
-        }
+    if (SUCCEEDED(hr) && ppv && *ppv && !g_clQiGuard && RiidIsHookableClQi(riid)) {
+        // Post-hook idempotente: el caller posee la referencia devuelta y no se
+        // hace Release del out. Solo se reengancha si faltan los hooks core.
+        if (!ClCoreHooksInstalled(*ppv)) HookCommandList(*ppv);
     }
     return hr;
 }
 
+inline bool DeviceDirectHooksInstalled(void* dev) noexcept {
+    if (!dev) return false;
+    void* vtRaw = VtablePtrOf(dev);
+    if (!vtRaw) return false;
+    void** vt = static_cast<void**>(vtRaw);
+    return LoadPtrAtomic(vt + kUnknownQueryInterface) == reinterpret_cast<void*>(&Hk_DevQueryInterface) &&
+           LoadPtrAtomic(vt + kDevCreateCommandList) == reinterpret_cast<void*>(&Hk_DevCreateCommandList);
+}
+
 HRESULT STDMETHODCALLTYPE Hk_DevQueryInterface(IUnknown* self, REFIID riid, void** ppv) {
     auto o = ORIG(t_devQueryInterface, self, decltype(&Hk_DevQueryInterface));
-    if (!o) return E_FAIL;
+    if (!o) return E_NOINTERFACE;
     const HRESULT hr = o(self, riid, ppv);
-    if (SUCCEEDED(hr) && ppv && *ppv && !g_devQiGuard) {
-        if (RiidIsDeviceQi(riid)) {
-            // Solo interfaces Device0..17; nunca DXGI/subobjetos. Sin Release.
-            HookDevice(*ppv);
-        }
+    if (SUCCEEDED(hr) && ppv && *ppv && !g_devQiGuard && RiidIsDeviceQi(riid)) {
+        // Solo interfaces Device0..17; nunca DXGI/subobjetos. Sin Release del out.
+        // Post-hook idempotente (paridad Rust device_direct_hooks_installed).
+        if (!DeviceDirectHooksInstalled(*ppv)) HookDevice(*ppv);
     }
     return hr;
 }
@@ -2260,14 +2369,19 @@ bool ClCoreHooksInstalled(void* cl) {
     if (!cl) return false;
     void** vt = static_cast<void**>(VtablePtrOf(cl));
     if (!vt) return false;
-    if (vt[kUnknownQueryInterface] != reinterpret_cast<void*>(&Hk_ClQueryInterface) ||
-        vt[kUnknownRelease] != reinterpret_cast<void*>(&Hk_ClRelease))
+    if (LoadPtrAtomic(vt + kUnknownQueryInterface) != reinterpret_cast<void*>(&Hk_ClQueryInterface) ||
+        LoadPtrAtomic(vt + kUnknownRelease) != reinterpret_cast<void*>(&Hk_ClRelease))
         return false;
     void* g = ClQiGuarded(cl, IID_ID3D12GraphicsCommandList);
-    if (!g) return true;  // COPY/VIDEO_*: solo hooks IUnknown seguros
+    if (!g) {
+        // No enmascarar como no-grafica una lista DIRECT/BUNDLE/COMPUTE cuyo QI
+        // falla (paridad Rust cl_type_expects_graphics_qi). Solo COPY/VIDEO_*
+        // legitimamente no implementan ID3D12GraphicsCommandList.
+        return !ClTypeExpectsGraphicsQi(ClGetTypeSafe(cl));
+    }
     ReleaseComRaw(g);
-    return vt[kClClose] == reinterpret_cast<void*>(&Hk_ClClose) &&
-           vt[kClExecuteIndirect] == reinterpret_cast<void*>(&Hk_ClExecuteIndirect);
+    return LoadPtrAtomic(vt + kClClose) == reinterpret_cast<void*>(&Hk_ClClose) &&
+           LoadPtrAtomic(vt + kClExecuteIndirect) == reinterpret_cast<void*>(&Hk_ClExecuteIndirect);
 }
 
 D3D12_COMMAND_LIST_TYPE ClGetTypeSafe(void* cl) noexcept {
@@ -2750,7 +2864,7 @@ bool ClCoreHooksInstalled(void* obj) { return ::ClCoreHooksInstalled(obj); }
 bool ClBarrierSlotHooked(void* obj) {
     if (!obj) return false;
     void** vt = static_cast<void**>(::VtablePtrOf(obj));
-    return vt && vt[::kClBarrier] == reinterpret_cast<void*>(&::Hk_ClBarrier);
+    return vt && ::LoadPtrAtomic(vt + ::kClBarrier) == reinterpret_cast<void*>(&::Hk_ClBarrier);
 }
 bool RiidIsDeviceQi(const GUID& g) { return ::RiidIsDeviceQi(g); }
 bool RiidIsHookableClQi(const GUID& g) { return ::RiidIsHookableClQi(g); }
@@ -2761,18 +2875,27 @@ void ResetTraceClStateForTest() { ::ResetTraceClStateForTest(); }
 
 void HookSlotTest(void* obj, int slot, void* hook) { HookSlot(g_testSlotTab, obj, slot, hook); }
 void* OrigForTest(void* obj) { return OrigFor(g_testSlotTab, obj); }
-int SlotTabTestCount() { return g_testSlotTab.n.load(std::memory_order_acquire); }
-int SlotTabCapacity() { return ::kMaxVtables; }
-uint64_t SlotTabOverflowCount() { return ::g_slotOverflowCount.load(std::memory_order_acquire); }
+int SlotTabDynamicCount() {
+    return static_cast<int>(g_testSlotTab.dynamicCount.load(std::memory_order_acquire));
+}
+bool SlotTabHookPublished() {
+    return g_testSlotTab.hook.load(std::memory_order_acquire) != nullptr &&
+           g_testSlotTab.canonicalOrig.load(std::memory_order_acquire) != nullptr;
+}
+uint64_t VirtualProtectCallCount() { return ::g_virtualProtectCalls.load(std::memory_order_acquire); }
+void ResetVirtualProtectCallCount() { ::g_virtualProtectCalls.store(0, std::memory_order_release); }
+void UnregisterVtableTest(void* vt) { UnregisterVtable(g_testSlotTab, vt); }
+void UnregisterClVtableTest(void* vt) { ::UnregisterClVtable(vt); }
 void ResetSlotTabTest() {
     std::lock_guard<std::mutex> lk(::g_hookMu);
-    for (int i = 0; i < ::kMaxVtables; ++i) {
-        g_testSlotTab.vt[i] = nullptr;
-        g_testSlotTab.fn[i] = nullptr;
+    {
+        std::lock_guard<std::mutex> dlk(g_testSlotTab.dynMu);
+        g_testSlotTab.dynamic.clear();
     }
     g_testSlotTab.slot.store(-1, std::memory_order_relaxed);
     g_testSlotTab.hook.store(nullptr, std::memory_order_relaxed);
-    g_testSlotTab.n.store(0, std::memory_order_release);
+    g_testSlotTab.canonicalOrig.store(nullptr, std::memory_order_relaxed);
+    g_testSlotTab.dynamicCount.store(0, std::memory_order_release);
     g_testSlotTab.warnedUnknown.store(false, std::memory_order_relaxed);
 }
 

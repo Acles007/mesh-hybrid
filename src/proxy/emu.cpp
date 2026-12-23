@@ -1446,6 +1446,62 @@ const char* PsoStageName(mh::pso_cache::PsoStage stage) noexcept {
     return "unknown";
 }
 
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.4 (Bloque 2/3): diagnostico de fallos de driver en PSOs.
+// Registra stage/source/hr/removed_reason (siempre que haya device) para
+// distinguir DEVICE_REMOVED de rechazos recuperables (E_INVALIDARG, etc.).
+// ---------------------------------------------------------------------------
+const char* HrSymbolicName(HRESULT hr) noexcept {
+    switch (static_cast<uint32_t>(hr)) {
+    case static_cast<uint32_t>(DXGI_ERROR_DEVICE_REMOVED): return "DXGI_ERROR_DEVICE_REMOVED";
+    case static_cast<uint32_t>(DXGI_ERROR_DEVICE_HUNG): return "DXGI_ERROR_DEVICE_HUNG";
+    case static_cast<uint32_t>(DXGI_ERROR_DEVICE_RESET): return "DXGI_ERROR_DEVICE_RESET";
+    case static_cast<uint32_t>(DXGI_ERROR_DRIVER_INTERNAL_ERROR): return "DXGI_ERROR_DRIVER_INTERNAL_ERROR";
+    case static_cast<uint32_t>(DXGI_ERROR_INVALID_CALL): return "DXGI_ERROR_INVALID_CALL";
+    case static_cast<uint32_t>(DXGI_ERROR_UNSUPPORTED): return "DXGI_ERROR_UNSUPPORTED";
+    case static_cast<uint32_t>(DXGI_ERROR_NOT_FOUND): return "DXGI_ERROR_NOT_FOUND";
+    case static_cast<uint32_t>(E_INVALIDARG): return "E_INVALIDARG";
+    case static_cast<uint32_t>(E_OUTOFMEMORY): return "E_OUTOFMEMORY";
+    case static_cast<uint32_t>(E_NOINTERFACE): return "E_NOINTERFACE";
+    case static_cast<uint32_t>(E_FAIL): return "E_FAIL";
+    case static_cast<uint32_t>(D3D12_ERROR_ADAPTER_NOT_FOUND): return "D3D12_ERROR_ADAPTER_NOT_FOUND";
+    case static_cast<uint32_t>(D3D12_ERROR_DRIVER_VERSION_MISMATCH): return "D3D12_ERROR_DRIVER_VERSION_MISMATCH";
+    default: return "UNKNOWN";
+    }
+}
+
+const char* RemovedReasonName(HRESULT r) noexcept {
+    if (r == S_OK) return "S_OK";
+    switch (static_cast<uint32_t>(r)) {
+    case static_cast<uint32_t>(DXGI_ERROR_DEVICE_HUNG): return "DXGI_ERROR_DEVICE_HUNG";
+    case static_cast<uint32_t>(DXGI_ERROR_DEVICE_REMOVED): return "DXGI_ERROR_DEVICE_REMOVED";
+    case static_cast<uint32_t>(DXGI_ERROR_DEVICE_RESET): return "DXGI_ERROR_DEVICE_RESET";
+    case static_cast<uint32_t>(DXGI_ERROR_DRIVER_INTERNAL_ERROR): return "DXGI_ERROR_DRIVER_INTERNAL_ERROR";
+    case static_cast<uint32_t>(DXGI_ERROR_INVALID_CALL): return "DXGI_ERROR_INVALID_CALL";
+    case static_cast<uint32_t>(E_OUTOFMEMORY): return "E_OUTOFMEMORY";
+    case static_cast<uint32_t>(E_INVALIDARG): return "E_INVALIDARG";
+    default: return "UNKNOWN";
+    }
+}
+
+// Campo " removed_reason=..." (o 0x... (NOMBRE) si fallo). `removed` indica
+// si el device quedo removido (GetDeviceRemovedReason fallo).
+std::string RemovedReasonField(ID3D12Device* dev, bool& removed) noexcept {
+    removed = false;
+    if (!dev) return " removed_reason=unavailable";
+    HRESULT rr = S_OK;
+    try {
+        rr = dev->GetDeviceRemovedReason();
+    } catch (...) {
+        return " removed_reason=unavailable";
+    }
+    if (SUCCEEDED(rr)) return " removed_reason=none";
+    removed = true;
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(rr)));
+    return std::string(" removed_reason=") + buf + " (" + RemovedReasonName(rr) + ")";
+}
+
 struct PsoCacheKey {
     uint64_t layoutHash = 0;
     uint32_t bundleCrc32 = 0;
@@ -1478,6 +1534,13 @@ struct PsoCacheDeviceState {
     std::unordered_map<PsoCacheKey, const std::vector<uint8_t>*, PsoCacheKeyHash> blobs;
     // Hito 7 Fase 2: ID3D12PipelineLibrary1 cargada desde cache/pipeline_lib.bin
     // (camino rapido estilo SCSKiller; fallback automatico a pso_cache.bin v2).
+    // Hotfix v0.10.4 (Issue #2 cold-start NVIDIA): ID3D12Device1::
+    // CreatePipelineLibrary NO copia el blob de entrada; el puntero debe seguir
+    // valido durante TODA la vida de pipeLib. Se retiene aqui el buffer del
+    // fichero (vector contiguo, alineado 16 B por operator new x64) sin moverlo
+    // ni modificarlo tras crear la libreria. Declarado antes de `pipeLib` para
+    // que se destruya despues de liberar la libreria.
+    std::vector<uint8_t> pipeLibBlob;
     ComPtr<ID3D12PipelineLibrary1> pipeLib;
     uint32_t pipeLibEntries = 0;
     // Hito 8A: indice Zero-Parse O(1) (meta_index.bin, MHMI v1) + dedup CS PSO
@@ -1550,15 +1613,23 @@ void InitPsoCacheLocked(ID3D12Device* dev, PsoCacheDeviceState& st) {
                                                   plEntries, plBlob, &plErr)) {
             ID3D12Device1* dev1 = nullptr;
             if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev1))) && dev1) {
+                // Hotfix v0.10.4: retener el blob en el estado del device durante
+                // toda la vida de la pipeline library (el runtime NO copia el
+                // puntero; leer memoria liberada provocaba DEVICE_REMOVED en
+                // NVIDIA al primer LoadComputePipeline/LoadPipeline). Vector
+                // contiguo alineado 16 B (operator new x64); nunca se modifica
+                // ni se mueve tras CreatePipelineLibrary.
+                st.pipeLibBlob = std::move(plBlob);
                 ID3D12PipelineLibrary1* lib1 = nullptr;
-                const HRESULT lhr = dev1->CreatePipelineLibrary(plBlob.data(), plBlob.size(), IID_PPV_ARGS(&lib1));
+                const HRESULT lhr =
+                    dev1->CreatePipelineLibrary(st.pipeLibBlob.data(), st.pipeLibBlob.size(), IID_PPV_ARGS(&lib1));
                 dev1->Release();
                 if (SUCCEEDED(lhr) && lib1) {
                     st.pipeLib.Attach(lib1);
                     st.pipeLibEntries = plEntries;
                     Diag("info", "emu: pipeline_lib cargado path=" + pipeLibUtf8 +
                                      " entries=" + std::to_string(plEntries) +
-                                     " bytes=" + std::to_string(plBlob.size()));
+                                     " bytes=" + std::to_string(st.pipeLibBlob.size()));
                     if (MetaIndexEnabled()) {
                         const std::wstring miPath = ResolveMetaIndexPath(st.pipeLibPath);
                         auto tbl = std::make_shared<mh::meta_index::MetaIndexTable>();
@@ -1576,10 +1647,16 @@ void InitPsoCacheLocked(ID3D12Device* dev, PsoCacheDeviceState& st) {
                     }
                 } else {
                     if (lib1) lib1->Release();
-                    char hrb[24];
-                    std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(lhr));
-                    Diag("info", std::string("emu: pipeline_lib rechazado por driver hr=") + hrb +
-                                     "; fallback a pso_cache.bin v2");
+                    // Limpiar el blob retenido si la libreria no se creo.
+                    std::vector<uint8_t>().swap(st.pipeLibBlob);
+                    LogDriverPsoFailure("create_pipeline_library", "pipeline_lib", lhr, dev, std::string());
+                    if (IsDeviceRemovedHr(dev, lhr)) {
+                        Diag("warn", "emu: device removed durante CreatePipelineLibrary; pso_cache no se usa");
+                        return;
+                    }
+                    // Errores recuperables (E_INVALIDARG, adapter/driver mismatch):
+                    // degradar limpiamente a pso_cache.bin v2 sin reintentar.
+                    Diag("info", "emu: pipeline_lib rechazado por driver; fallback a pso_cache.bin v2");
                 }
             }
         } else if (plErr != "open failed") {
@@ -1819,6 +1896,12 @@ ID3D12PipelineState* CreateCsPso(ID3D12Device* dev, ID3D12RootSignature* rs, con
                 return psoLib;
             }
             if (psoLib) psoLib->Release();
+            const HRESULT effLhr = FAILED(lhr) ? lhr : E_FAIL;
+            LogDriverPsoFailure(PsoStageName(stage), "pipeline_lib", effLhr, dev, Hex64(layoutHash));
+            if (IsDeviceRemovedHr(dev, effLhr)) {
+                hr = effLhr;
+                return nullptr;
+            }
         }
     }
     const std::vector<uint8_t>* cached = LookupCachedPso(dev, layoutHash, bundleCrc32, stage, auxHash);
@@ -1838,16 +1921,24 @@ ID3D12PipelineState* CreateCsPso(ID3D12Device* dev, ID3D12RootSignature* rs, con
             return psoCached;
         }
         if (psoCached) psoCached->Release();
+        const HRESULT effHr = FAILED(hr) ? hr : E_FAIL;
+        hr = effHr;
         char hrb[24];
-        std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(hr));
-        Diag("warn", "emu: pso_cache rechazado stage=" + std::string(PsoStageName(stage)) + " hr=" + hrb +
-                         "; reintento sin CachedPSO");
-        cd.CachedPSO = D3D12_CACHED_PIPELINE_STATE{};
+        std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(effHr));
+        bool removed = false;
+        const std::string rrField = RemovedReasonField(dev, removed);
+        const std::string reasonSuffix = removed ? std::string() : std::string("; reintento sin CachedPSO");
+        Diag("warn", "emu: pso_cache rechazado stage=" + std::string(PsoStageName(stage)) + " hr=" + hrb + " (" +
+                         HrSymbolicName(effHr) + ")" + rrField + reasonSuffix);
+        if (IsDeviceRemovedHr(dev, effHr)) return nullptr;
+        cd.CachedPSO = D3D12_CACHED_PIPELINE_STATE {};
     }
     ID3D12PipelineState* pso = nullptr;
     hr = ops.createComputePso(dev, &cd, IID_PPV_ARGS(&pso));
     if (FAILED(hr) || !pso) {
         if (pso) pso->Release();
+        hr = FAILED(hr) ? hr : E_FAIL;
+        LogDriverPsoFailure(PsoStageName(stage), "live", hr, dev, Hex64(layoutHash));
         return nullptr;
     }
     return pso;
@@ -1938,6 +2029,12 @@ ID3D12PipelineState* CreateGfxPso(ID3D12Device2* dev, const std::vector<char>& b
                 return psoLib;
             }
             if (psoLib) psoLib->Release();
+            const HRESULT effLhr = FAILED(lhr) ? lhr : E_FAIL;
+            LogDriverPsoFailure(PsoStageName(stage), "pipeline_lib", effLhr, dev, Hex64(layoutHash));
+            if (IsDeviceRemovedHr(dev, effLhr)) {
+                hr = effLhr;
+                return nullptr;
+            }
         }
         const std::vector<uint8_t>* cached = LookupCachedPso(dev, layoutHash, bundleCrc32, stage, auxHash);
         if (!cached) {
@@ -1960,10 +2057,16 @@ ID3D12PipelineState* CreateGfxPso(ID3D12Device2* dev, const std::vector<char>& b
                 return psoCached;
             }
             if (psoCached) psoCached->Release();
+            const HRESULT effHr = FAILED(hr) ? hr : E_FAIL;
+            hr = effHr;
             char hrb[24];
-            std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(hr));
+            std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(effHr));
+            bool removed = false;
+            const std::string rrField = RemovedReasonField(dev, removed);
+            const std::string reasonSuffix = removed ? std::string() : std::string("; reintento sin CachedPSO");
             Diag("warn", "emu: pso_cache rechazado stage=" + std::string(PsoStageName(stage)) + " hr=" + hrb +
-                             "; reintento sin CachedPSO");
+                             " (" + HrSymbolicName(effHr) + ")" + rrField + reasonSuffix);
+            if (IsDeviceRemovedHr(dev, effHr)) return nullptr;
         }
     }
     const D3D12_PIPELINE_STATE_STREAM_DESC d = MakeStreamDesc(buf, buf.size());
@@ -1971,6 +2074,8 @@ ID3D12PipelineState* CreateGfxPso(ID3D12Device2* dev, const std::vector<char>& b
     hr = ops.createGfxPso(dev, &d, IID_PPV_ARGS(&pso));
     if (FAILED(hr) || !pso) {
         if (pso) pso->Release();
+        hr = FAILED(hr) ? hr : E_FAIL;
+        LogDriverPsoFailure(PsoStageName(stage), "live", hr, dev, Hex64(layoutHash));
         return nullptr;
     }
     return pso;
@@ -2017,6 +2122,7 @@ ID3D12PipelineState* CreateDummyComputePso(ID3D12Device* dev, ID3D12RootSignatur
                                           const std::vector<uint8_t>* csHint,
                                           const EmuDeviceOps& ops) noexcept {
     if (!dev || !computeRs || !ops.createComputePso) return nullptr;
+    bool deviceRemoved = false;
     auto tryOne = [&](const std::vector<uint8_t>& cs) -> ID3D12PipelineState* {
         if (cs.empty()) return nullptr;
         D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
@@ -2027,12 +2133,15 @@ ID3D12PipelineState* CreateDummyComputePso(ID3D12Device* dev, ID3D12RootSignatur
         const HRESULT hr = ops.createComputePso(dev, &cd, IID_PPV_ARGS(&pso));
         if (FAILED(hr) || !pso) {
             if (pso) pso->Release();
+            LogDriverPsoFailure("dummy_compute", "live", FAILED(hr) ? hr : E_FAIL, dev, std::string());
+            if (IsDeviceRemovedHr(dev, hr)) deviceRemoved = true;
             return nullptr;
         }
         return pso;
     };
     if (csHint) {
         if (ID3D12PipelineState* p = tryOne(*csHint)) return p;
+        if (deviceRemoved) return nullptr;
     }
 #ifdef MESH_HYBRID_WITH_DXC
     try {
@@ -2040,6 +2149,7 @@ ID3D12PipelineState* CreateDummyComputePso(ID3D12Device* dev, ID3D12RootSignatur
     } catch (...) {
     }
 #endif
+    (void)deviceRemoved;
     return nullptr;
 }
 
@@ -2152,9 +2262,13 @@ HRESULT TryCreateStreamFallback(const std::shared_ptr<EmuPso>& emu, ID3D12Device
             hr = ops.createGfxPso(dev, &cd, riid, out);
             if (SUCCEEDED(hr) && out && *out) {
                 usedCache = true;
-            } else if (out && *out) {
-                ComReleaseUnknown(*out);
-                *out = nullptr;
+            } else {
+                if (out && *out) {
+                    ComReleaseUnknown(*out);
+                    *out = nullptr;
+                }
+                LogDriverPsoFailure("stream_fallback", "pso_cache", FAILED(hr) ? hr : E_FAIL, dev, std::string());
+                if (IsDeviceRemovedHr(dev, hr)) return FAILED(hr) ? hr : E_FAIL;
             }
         }
     }
@@ -2180,6 +2294,12 @@ HRESULT TryCreateStreamFallback(const std::shared_ptr<EmuPso>& emu, ID3D12Device
                     standPsoPtr->Release();
                 }
             }
+        } else if (out && *out) {
+            ComReleaseUnknown(*out);
+            *out = nullptr;
+        }
+        if (FAILED(hr)) {
+            LogDriverPsoFailure("stream_fallback", "live", hr, dev, std::string());
         }
     }
     if (FAILED(hr) || !out || !*out) {
@@ -2283,6 +2403,34 @@ static bool EnsureFallbackVariant(EmuPso& e, const EmuDeviceOps& ops) noexcept {
 // ===========================================================================
 // API publica
 // ===========================================================================
+bool IsDeviceRemovedHr(ID3D12Device* dev, HRESULT hr) noexcept {
+    if (hr == DXGI_ERROR_DEVICE_REMOVED) return true;
+    if (!dev) return false;
+    try {
+        const HRESULT rr = dev->GetDeviceRemovedReason();
+        if (FAILED(rr)) return true;
+    } catch (...) {
+    }
+    return false;
+}
+
+void LogDriverPsoFailure(const char* stage, const char* source, HRESULT hr, ID3D12Device* dev,
+                         const std::string& layoutHex) noexcept {
+    try {
+        bool removed = false;
+        const std::string rrField = RemovedReasonField(dev, removed);
+        char hrb[16];
+        std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hr)));
+        std::string msg = std::string("emu: driver_pso_failure stage=") + (stage && *stage ? stage : "unknown") +
+                          " source=" + (source && *source ? source : "unknown") + " hr=" + hrb + " (" +
+                          HrSymbolicName(hr) + ")" + rrField;
+        if (!layoutHex.empty()) msg += " layout=" + layoutHex;
+        const bool deviceRemoved = removed || hr == DXGI_ERROR_DEVICE_REMOVED;
+        Diag(deviceRemoved ? "error" : "warn", msg);
+    } catch (...) {
+    }
+}
+
 void Init(const std::wstring& proxyDir, const std::wstring& exeDir, const std::wstring& logDir) noexcept {
     try {
         std::lock_guard<std::mutex> lk(g_pathMu);
@@ -2964,6 +3112,22 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
         }
         if (!ops.createGfxPso || !ops.createComputePso) return E_FAIL;
 
+        // Si el device queda removido, abortar sin mas llamadas al driver.
+        auto AbortIfDeviceRemoved = [&](HRESULT hrIn) -> HRESULT {
+            if (!IsDeviceRemovedHr(dev, hrIn)) return S_OK;
+            HRESULT cause = DXGI_ERROR_DEVICE_REMOVED;
+            if (dev) {
+                try {
+                    const HRESULT rr = dev->GetDeviceRemovedReason();
+                    if (FAILED(rr)) cause = rr;
+                } catch (...) {
+                }
+            }
+            if (out) *out = nullptr;
+            track::OnPsoCreated(nullptr, desc, cause);
+            return cause;
+        };
+
         const bool prof = ProfilePsoEnabled();
         const double pt0 = prof ? QpcNowMs() : 0.0;
 
@@ -3029,6 +3193,8 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
         // Ante hit: salta 100% SHA-256, parseo DXIL, ms_meta, ConvertMs y DXC.
         // -------------------------------------------------------------------
         const bool riidSupported = IsSupportedPsoRiid(riid);
+        HRESULT zeroParseAbortHr = S_OK;
+        std::string zeroParseAbortLayout;
         if (podGfxStreamSafe && rsReady && rootSigHash64 != 0u && gfxVariantRs && computeVariantRs &&
             riidSupported && !hasAs) {
             std::shared_ptr<mh::meta_index::MetaIndexTable> metaTbl;
@@ -3116,11 +3282,18 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                         if (pst->csPsoCache.size() < 1024u) {
                                             pst->csPsoCache[csKey].AttachAddRef(csPso.Get());
                                         }
-                                    } else if (rawCs) {
-                                        rawCs->Release();
+                                    } else {
+                                        if (rawCs) rawCs->Release();
+                                        const HRESULT effLhr = FAILED(lhr) ? lhr : E_FAIL;
+                                        zeroParseAbortLayout = Hex64(mi->layout_hash);
+                                        LogDriverPsoFailure("cs_fast", "pipeline_lib", effLhr, dev,
+                                                            zeroParseAbortLayout);
+                                        if (IsDeviceRemovedHr(dev, effLhr)) {
+                                            zeroParseAbortHr = effLhr;
+                                        }
                                     }
                                 }
-                                if (csPso) {
+                                if (zeroParseAbortHr == S_OK && csPso) {
                                     std::vector<char> gfxBuf = emuBaseStream;
                                     if (psPtr) {
                                         D3D12_SHADER_BYTECODE psBc{};
@@ -3145,10 +3318,17 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                         lib->LoadPipeline(gkey.c_str(), &ld, IID_PPV_ARGS(&rawGfx));
                                     if (SUCCEEDED(ghr) && rawGfx) {
                                         gfxPso.Attach(rawGfx);
-                                    } else if (rawGfx) {
-                                        rawGfx->Release();
+                                    } else {
+                                        if (rawGfx) rawGfx->Release();
+                                        const HRESULT effGhr = FAILED(ghr) ? ghr : E_FAIL;
+                                        zeroParseAbortLayout = Hex64(mi->layout_hash);
+                                        LogDriverPsoFailure("gfx_fast", "pipeline_lib", effGhr, dev,
+                                                            zeroParseAbortLayout);
+                                        if (IsDeviceRemovedHr(dev, effGhr)) {
+                                            zeroParseAbortHr = effGhr;
+                                        }
                                     }
-                                    if (tier0Blob) {
+                                    if (zeroParseAbortHr == S_OK && tier0Blob) {
                                         std::vector<char> t0Buf = emuBaseStream;
                                         if (psPtr) {
                                             D3D12_SHADER_BYTECODE psBc{};
@@ -3175,8 +3355,14 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                             tier0Pso.Attach(rawT0);
                                         } else {
                                             if (rawT0) rawT0->Release();
-                                            // Non-fatal fallback: compile from blob only if Tier-0 is requested.
-                                            if (Tier0Enabled()) {
+                                            const HRESULT effT0hr = FAILED(t0hr) ? t0hr : E_FAIL;
+                                            zeroParseAbortLayout = Hex64(mi->layout_hash);
+                                            LogDriverPsoFailure("gfx_tier0", "pipeline_lib", effT0hr, dev,
+                                                                zeroParseAbortLayout);
+                                            if (IsDeviceRemovedHr(dev, effT0hr)) {
+                                                zeroParseAbortHr = effT0hr;
+                                            } else if (Tier0Enabled()) {
+                                                // Non-fatal fallback: compile from blob only if Tier-0 is requested.
                                                 HRESULT t0CreateHr = E_FAIL;
                                                 std::vector<uint8_t> psVec;
                                                 if (psPtr) psVec.assign(psPtr, psPtr + psLen);
@@ -3274,6 +3460,8 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                             void* standInPtr = AcquireStandinHandle(emu, dev, emu->computeRs, emu->gfxRs, true,
                                                                     false, fastCs, ops);
                             if (!standInPtr) {
+                                const HRESULT ab = AbortIfDeviceRemoved(E_FAIL);
+                                if (FAILED(ab)) return ab;
                                 QueueFailure(std::string(), std::string(), std::string(),
                                              static_cast<int32_t>(E_FAIL), "CreatePipelineState(stand_in)",
                                              emu->layoutHashHex, rootSigHex,
@@ -3313,6 +3501,14 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                     }
                 }
             }
+        }
+
+        if (FAILED(zeroParseAbortHr)) {
+            QueueFailure(std::string(), std::string(), std::string(), static_cast<int32_t>(zeroParseAbortHr),
+                         "CreatePipelineState(pipeline_lib)", zeroParseAbortLayout, rootSigHex, 0u, false, 0u,
+                         false, "device_removed");
+            track::OnPsoCreated(nullptr, desc, zeroParseAbortHr);
+            return zeroParseAbortHr;
         }
 
         const std::string msHex = mh::Sha256Hex(msPtr, msLen);
@@ -3782,6 +3978,12 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                   mh::pso_cache::PsoStage::CsFast, 0));
             if (prof) dtCsFast = QpcNowMs() - tCs0;
             if (!cs) {
+                const HRESULT ab = AbortIfDeviceRemoved(hrCs);
+                if (FAILED(ab)) {
+                    Diag("warn", "emu: device removed en CreatePipelineState(emu_cs_fast); se aborta layout=" +
+                                     layoutHex);
+                    return ab;
+                }
                 char hrb[24];
                 std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hrCs)));
                 Diag("warn", std::string("emu: CreatePipelineState(emu_cs_fast) hr=") + hrb +
@@ -3798,6 +4000,12 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                         gfxAuxHash, podGfxStreamSafe));
                 if (prof) dtGfxFast = QpcNowMs() - tGfx0;
                 if (!gfx) {
+                    const HRESULT ab = AbortIfDeviceRemoved(hrGfx);
+                    if (FAILED(ab)) {
+                        Diag("warn", "emu: device removed en CreatePipelineState(emu_gfx_fast); se aborta layout=" +
+                                         layoutHex);
+                        return ab;
+                    }
                     char hrb[24];
                     std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hrGfx)));
                     Diag("warn", std::string("emu: CreatePipelineState(emu_gfx_fast) hr=") + hrb +
@@ -3828,6 +4036,10 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                         t0Gfx.Attach(CreateGfxPso(dev, emuBaseStream, psUsed, conv.tier0_vs, hrT0, ops,
                                                   layoutHash, psoBundleCrc, mh::pso_cache::PsoStage::GfxTier0,
                                                   gfxAuxHash, podGfxStreamSafe));
+                        if (!t0Gfx) {
+                            const HRESULT ab = AbortIfDeviceRemoved(hrT0);
+                            if (FAILED(ab)) return ab;
+                        }
                         if (t0Gfx) {
                             emu->tier0.available = true;
                             emu->tier0.maxPrims = conv.meta.fast.max_prims;
@@ -3850,6 +4062,8 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                 asPso.Attach(CreateCsPso(dev, computeVariantRs, conv.as_cs, hrAs, ops, layoutHash, psoBundleCrc,
                                          mh::pso_cache::PsoStage::AsCs, 0));
                 if (!asPso) {
+                    const HRESULT ab = AbortIfDeviceRemoved(hrAs);
+                    if (FAILED(ab)) return ab;
                     QueueFailure(msHex, psHex, asHex, static_cast<int32_t>(hrAs),
                                  "CreatePipelineState(emu_as_cs)", layoutHex, rootSigHex,
                                  BuildPsoFailureFlags(emu->entryFlags, true), true,
@@ -3906,6 +4120,12 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                 cs.Attach(CreateCsPso(dev, computeVariantRs, conv.fallback_cs, hrCs, ops, layoutHash, psoBundleCrc,
                                       mh::pso_cache::PsoStage::CsFallback, 0));
                 if (!cs) {
+                    const HRESULT ab = AbortIfDeviceRemoved(hrCs);
+                    if (FAILED(ab)) {
+                        Diag("warn", "emu: device removed en CreatePipelineState(emu_cs_fallback); se aborta layout=" +
+                                         layoutHex);
+                        return ab;
+                    }
                     char hrb[24];
                     std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hrCs)));
                     Diag("warn", std::string("emu: CreatePipelineState(emu_cs_fallback) hr=") + hrb +
@@ -3919,6 +4139,12 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                             layoutHash, psoBundleCrc, mh::pso_cache::PsoStage::GfxFallback,
                                             gfxAuxHash, podGfxStreamSafe, emu->isLine));
                     if (!gfx) {
+                        const HRESULT ab = AbortIfDeviceRemoved(hrGfx);
+                        if (FAILED(ab)) {
+                            Diag("warn", "emu: device removed en CreatePipelineState(emu_gfx_fallback); se aborta "
+                                         "layout=" + layoutHex);
+                            return ab;
+                        }
                         char hrb[24];
                         std::snprintf(hrb, sizeof hrb, "0x%08x",
                                       static_cast<unsigned>(static_cast<uint32_t>(hrGfx)));
@@ -4057,6 +4283,9 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
     (void)sv;
     if (!ops.createGfxPso) return E_FAIL;
     const HRESULT hr = ops.createGfxPso(dev, desc, riid, out);
+    if (FAILED(hr)) {
+        LogDriverPsoFailure("create_pipeline_state", "live", hr, static_cast<ID3D12Device*>(dev), std::string());
+    }
     void* pso = (SUCCEEDED(hr) && out) ? *out : nullptr;
     track::OnPsoCreated(pso, desc, hr);
     return hr;
@@ -5696,7 +5925,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     const HRESULT hrIb = ops.createBuffer(
                                         dp->dev.Get(), D3D12_HEAP_TYPE_DEFAULT, allocBytes,
                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &rawIb);
+                                        D3D12_RESOURCE_STATE_COMMON, &rawIb);
                                     if (FAILED(hrIb) || !rawIb) {
                                         if (rawIb) rawIb->Release();
                                         handledAll = false;
@@ -5704,6 +5933,15 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     }
                                     TopoComPtr<ID3D12Resource> ibRes;
                                     ibRes.Attach(rawIb);
+                                    {
+                                        // Los buffers no admiten estado inicial UAV (se crean
+                                        // en COMMON); transicionar antes del primer uso como
+                                        // UAV evita el warning 1328 del Debug Layer.
+                                        const D3D12_RESOURCE_BARRIER tbInit = MakeTransition(
+                                            ibRes.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                        ops.resourceBarrier(cl, 1, &tbInit);
+                                    }
                                     const uint64_t ibVa = ibRes->GetGPUVirtualAddress();
                                     ID3D12Resource* rawDims = nullptr;
                                     const HRESULT hrDm = ops.createBuffer(

@@ -934,8 +934,14 @@ void OnDescriptorHeapCreated(ID3D12Device* dev, ID3D12DescriptorHeap* heap, cons
         if (desc) hd = *desc;
         else hd = heap->GetDesc();
         HeapRec h;
-        h.gpuStart = (uint64_t)heap->GetGPUDescriptorHandleForHeapStart().ptr;
-        h.cpuStart = (uint64_t)heap->GetCPUDescriptorHandleForHeapStart().ptr;
+        // Solo los heaps SHADER_VISIBLE tienen GPU descriptor handle valido;
+        // consultarlo en heaps no visibles es error de Debug Layer (id 1315).
+        if ((hd.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0) {
+            h.gpuStart = static_cast<uint64_t>(heap->GetGPUDescriptorHandleForHeapStart().ptr);
+        } else {
+            h.gpuStart = 0;
+        }
+        h.cpuStart = static_cast<uint64_t>(heap->GetCPUDescriptorHandleForHeapStart().ptr);
         h.count = hd.NumDescriptors;
         h.type = hd.Type;
         h.inc = dev ? dev->GetDescriptorHandleIncrementSize(hd.Type) : 0;

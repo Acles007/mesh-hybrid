@@ -116,6 +116,11 @@ bool GetDeviceNative16(ID3D12Device* dev) noexcept;
 // el dispositivo (elimina lecturas de disco / init de identidad en PSO[0]).
 void OnDeviceCreated(ID3D12Device* dev) noexcept;
 
+// Hotfix v0.10.4: diagnostico de fallos de driver en creacion de PSOs.
+void LogDriverPsoFailure(const char* stage, const char* source, HRESULT hr, ID3D12Device* dev,
+                         const std::string& layoutHex) noexcept;
+bool IsDeviceRemovedHr(ID3D12Device* dev, HRESULT hr) noexcept;
+
 // Root signatures.
 void SetRootSigApi(PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serialize,
                    PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER createDeserializer) noexcept;
