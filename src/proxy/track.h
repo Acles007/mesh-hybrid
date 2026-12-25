@@ -16,12 +16,41 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "emu_logic.h"
 
 namespace mh {
+namespace emu {
+// Hotfix v0.10.9 (paridad Rust track.rs EMU_SCRATCH_READ): estado de lectura
+// del recurso scratch compartido por toda secuencia emulada (inicio y fin).
+inline constexpr D3D12_RESOURCE_STATES kEmuScratchRead =
+    D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+// Hotfix v0.10.8 (paridad Rust topo_cache::TopologyCacheKey): identidad de un
+// chunk cacheado por `TopologyCache`. Se define aqui (dentro de mh::emu) para
+// que ClState pueda registrar usos/creaciones (key, entry_id) sin ciclo de
+// cabeceras topo_cache.h <-> track.h.
+struct TopologyCacheKey {
+    uint64_t psoKey = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+    uint32_t oz = 0;
+    uint32_t nx = 0;
+    uint32_t ny = 0;
+    uint32_t nz = 0;
+    uint64_t depsHash = 0;
+
+    bool operator==(const TopologyCacheKey& o) const noexcept {
+        return psoKey == o.psoKey && ox == o.ox && oy == o.oy && oz == o.oz && nx == o.nx && ny == o.ny &&
+               nz == o.nz && depsHash == o.depsHash;
+    }
+};
+}  // namespace emu
 namespace track {
 
 inline constexpr UINT kMaxRootParams = 64;
@@ -64,11 +93,22 @@ struct ClState {
     // Hito 4 (residual Medio): cada slot reservado lleva reservaId/ownerGen
     // monotono para que OnClReset no libere un slot re-reservado por otra CL.
     std::vector<emu::UploadSlotRef> emuUploadSlots;
-    // R5: estado final del scratch tras la grabacion emulada de esta CL. Se usa
-    // para restaurar/confirmar el estado fisico del dispositivo en Reset/Execute
-    // (fail-safe si una CL con DispatchMesh grabado se resetea sin ejecutar).
-    D3D12_RESOURCE_STATES emuScratchStateAfter = D3D12_RESOURCE_STATE_COMMON;
-    bool emuScratchRecorded = false;
+    // Hotfix v0.10.9 (Bloque 2, paridad Rust track.rs): scratch POR CL.
+    // `emuScratchState` es el estado fisico (single-state) del recurso scratch
+    // para ESTA command list; toda secuencia emulada empieza y termina en
+    // kEmuScratchRead, valida en cualquier orden de submission sobre la unica
+    // cola (multiQueueDisabled). El recurso se crea ya en kEmuScratchRead.
+    D3D12_RESOURCE_STATES emuScratchState = emu::kEmuScratchRead;
+    // Slot FAST/compacted 2 MiB propiedad de esta CL (kScratchNoSlot = ninguno).
+    uint32_t emuScratchFastSlot = emu::kScratchNoSlot;
+    // Bases FALLBACK propiedad de esta CL (indexadas por item del batch).
+    std::vector<uint64_t> emuScratchFallbackBases;
+    // true cuando esta CL posee la reserva exclusiva AS (base 0).
+    bool emuScratchAsOwned = false;
+    // Generacion de grabacion: se incrementa en OnCmdReset y emuUploadReset
+    // (no en ClearState ni Close) para aislar owners de grabaciones previas
+    // del mismo ClState.id (que puede seguir en vuelo en la GPU).
+    uint64_t emuScratchGen = 1;
     // Hito 6: estado GPU de los buffers auxiliares del proxy (registros
     // normalizados para pCountBuffer y record combinado prefijo+DrawIndexed).
     D3D12_RESOURCE_STATES emuNormStateAfter = D3D12_RESOURCE_STATE_COMMON;
@@ -107,6 +147,31 @@ struct ClState {
     void* emuBoundGfxRs = nullptr;
     uint64_t emuBoundArgsVer = 0;
     uint64_t emuBoundScratchVA = 0;
+    // Hotfix v0.10.9 (Bloque 3, paridad Rust track.rs): delta-binding cache de
+    // root args emitidos a las root signatures emuladas (por RootArg, indice
+    // original). Se limpia en cambios de RS/restore/prepare/limpieza.
+    std::vector<RootArg> emuBoundGfxArgs;
+    std::vector<RootArg> emuBoundCmpArgs;
+
+    // Cache compacta por CL de la seleccion de variante (estado/stateVer/psoGen)
+    // sin asignaciones en heap por draw.
+    bool emuVariantCacheValid = false;
+    uint64_t emuVariantStateVer = 0;
+    void* emuVariantPso = nullptr;
+    uint64_t emuVariantPsoGen = 0;
+    bool emuVariantValidGroup = false;
+    bool emuVariantIndexEvidence = false;
+    uint32_t emuVariantInferredIndexSize = 0;
+    bool emuVariantIndexMismatch = false;
+    int32_t emuVariantChoice = 0;
+    // Cache EmuPso por CL con generacion global del mapa de PSOs emulados
+    // (sin lock/busqueda en pso_map por draw). emuPsoHold mantiene viva la
+    // instancia mientras siga siendo la cacheada.
+    void* emuPsoKey = nullptr;
+    std::shared_ptr<void> emuPsoHold;
+    uint64_t emuPsoGen = 0;
+    // Cache del EmuDevice* de esta CL (sin GetDevice/FindEmuDevice por draw).
+    void* emuDeviceCached = nullptr;
 
     // Hito 8A: cola diferida para Barrier Fusion (CS_1..CS_N -> 1 barrera -> VS_1..VS_N).
     struct PendingDispatch {
@@ -139,6 +204,10 @@ struct ClState {
         uint64_t dimsVa = 0;
         std::shared_ptr<const std::vector<int32_t>> gfxParamMap;
         std::shared_ptr<const std::vector<int32_t>> computeParamMap;
+        // Hotfix v0.10.9: (orig_idx, num_dwords) 32BIT_CONSTANTS convertidos a
+        // root CBV en la variante GFX + VAs de slots dedicados del upload ring.
+        std::shared_ptr<const std::vector<std::pair<uint32_t, uint32_t>>> gfxCbvShrink;
+        std::vector<std::pair<UINT, uint64_t>> shrinkCbVas;
         emu::ScratchSlotAlloc slotAlloc{};
         uint64_t scratchSlotVa = 0;
         bool hasGfxArgsOverride = false;
@@ -166,12 +235,59 @@ struct ClState {
     // Hito 9 (Bloque 2): slots de readback asincrono del TopologyCache
     // (slot, token de generacion) reservados por esta grabacion.
     std::vector<std::pair<uint32_t, uint64_t>> topoRbSlots;
+    // Hotfix v0.10.8 (paridad Rust track.rs): usos/creaciones de entradas del
+    // TopologyCache como pares (key, entry_id) unicos + conteo de usos por id.
+    // El id monotono identifica la instancia exacta (dos entradas con la misma
+    // key tras invalidacion tienen ids distintos); Reset/Destroy sin enviar
+    // retira solo las instancias creadas y cancela solo las usadas por esta CL.
+    std::vector<std::pair<emu::TopologyCacheKey, uint64_t>> topoUsed;
+    std::unordered_map<uint64_t, uint32_t> topoUsedCounts;
+    std::vector<std::pair<emu::TopologyCacheKey, uint64_t>> topoCreated;
+    std::unordered_set<uint64_t> topoUsedSet;
+    std::unordered_set<uint64_t> topoCreatedSet;
     // Hotfix v0.10.5 (paridad Rust v0.10.6): la CL uso Enhanced Barriers
     // (ID3D12GraphicsCommandList7::Barrier); TopologyCache se desactiva
     // fail-safe para no mezclar barreras legacy/enhanced en la misma CL.
     bool enhancedBarriersSeen = false;
 
+    // Registra un uso de la instancia `id` (paridad Rust note_topo_used).
+    // Devuelve true si fue el primer uso de `id` en esta grabacion.
+    bool noteTopoUsed(const emu::TopologyCacheKey& key, uint64_t entryId) {
+        if (entryId == 0) return false;
+        if (topoUsedSet.insert(entryId).second) {
+            topoUsed.emplace_back(key, entryId);
+            topoUsedCounts[entryId] = 1u;
+            return true;
+        }
+        auto it = topoUsedCounts.find(entryId);
+        if (it == topoUsedCounts.end()) {
+            topoUsedCounts.emplace(entryId, 1u);
+        } else if (it->second != 0xFFFFFFFFu) {
+            ++it->second;
+        }
+        return false;
+    }
+    uint32_t topoUsedCount(uint64_t entryId) const noexcept {
+        auto it = topoUsedCounts.find(entryId);
+        return it == topoUsedCounts.end() ? 0u : it->second;
+    }
+    void noteTopoCreated(const emu::TopologyCacheKey& key, uint64_t entryId) {
+        if (entryId != 0 && topoCreatedSet.insert(entryId).second) topoCreated.emplace_back(key, entryId);
+    }
+    void clearTopoKeys() {
+        topoUsed.clear();
+        topoUsedCounts.clear();
+        topoCreated.clear();
+        topoUsedSet.clear();
+        topoCreatedSet.clear();
+    }
+
     void bump() { ++stateVer; }
+
+    void bumpScratchGen() noexcept {
+        emuScratchGen = emuScratchGen + 1ull;
+        if (emuScratchGen == 0ull) emuScratchGen = 1ull;
+    }
 
     void emuDirtyReset() noexcept;
     void clearPendingDispatches() noexcept;
@@ -187,6 +303,7 @@ struct ClState {
         clearPendingDispatches();
         emuDirtyReset();
         enhancedBarriersSeen = false;
+        emuScratchState = emu::kEmuScratchRead;
         bump();
         // emuUploadSlots/emuDevice se conservan tras Close para que el hook de
         // ExecuteCommandLists asigne el fence; Reset/ClearState los limpian via
@@ -195,8 +312,11 @@ struct ClState {
     void emuUploadReset() {
         emuDevice = nullptr;
         emuUploadSlots.clear();
-        emuScratchRecorded = false;
-        emuScratchStateAfter = D3D12_RESOURCE_STATE_COMMON;
+        emuScratchState = emu::kEmuScratchRead;
+        emuScratchFastSlot = emu::kScratchNoSlot;
+        emuScratchFallbackBases.clear();
+        emuScratchAsOwned = false;
+        bumpScratchGen();
         emuNormStateAfter = D3D12_RESOURCE_STATE_COMMON;
         emuDrawRecStateAfter = D3D12_RESOURCE_STATE_COMMON;
         emuTouchedNorm = false;
@@ -204,10 +324,22 @@ struct ClState {
         clearPendingDispatches();
         profSamples.clear();
         topoRbSlots.clear();
+        clearTopoKeys();
         emuDirtyReset();
         enhancedBarriersSeen = false;
     }
 };
+
+// Hotfix v0.10.9 (Bloque 3, paridad Rust cl_stage_emu_flags): flags por etapa.
+struct StageEmuFlags {
+    bool graphics = false;
+    bool compute = false;
+};
+// Devuelve los flags dirty/activos por etapa de la CL con una sola busqueda
+// (cache TLS) y sin locks globales.
+StageEmuFlags ClStageEmuFlags(void* cl) noexcept;
+bool ClEmuGraphicsActive(void* cl) noexcept;
+bool ClEmuComputeActive(void* cl) noexcept;
 
 // Hito 7 Fase 1: contador global de CLs con emuActive=true (fast-path de 1 load).
 bool AnyEmuActive() noexcept;
@@ -252,6 +384,9 @@ void OnCmdClose(void* cl);
 // fail-safe a FAST dinamico; paridad Rust on_cl_enhanced_barrier).
 void OnClEnhancedBarrier(void* cl) noexcept;
 void OnCmdDestroyed(void* cl) noexcept;
+// Hotfix v0.10.8 (paridad Rust track::clear_all_cl_topo_accounting): limpia el
+// registro de usos/creaciones de TopologyCache de todas las CL (on_device_destroyed).
+void ClearAllClTopoAccounting() noexcept;
 void OnCmdSetPso(void* cl, void* pso);
 void OnCmdSetRootSignature(void* cl, bool graphics, void* rs);
 void OnCmdRootTable(void* cl, bool graphics, UINT rootParam, uint64_t gpuHandle);

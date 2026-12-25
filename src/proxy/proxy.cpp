@@ -25,6 +25,7 @@
 #include <cwchar>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -660,23 +661,8 @@ void EmitClTrace(const char* event, void* cl, uintptr_t vtBefore, uintptr_t vtAf
     try {
         const std::string line = FormatClTraceLine(event, cl, vtBefore, vtAfter, type, hasList6, hasList7, hooked);
         if (line.empty()) return;
-        const std::wstring& logDir = mh::LogDir();
-        if (logDir.empty()) return;
-        std::lock_guard<std::mutex> lk(mh::CaptureFileMutex());
-        const std::wstring path = logDir + L"\\capture.jsonl";
-        HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
-        size_t off = 0;
-        while (off < line.size()) {
-            DWORD wrote = 0;
-            if (!WriteFile(h, line.data() + off, static_cast<DWORD>(line.size() - off), &wrote, nullptr) ||
-                wrote == 0)
-                break;
-            off += wrote;
-        }
-        CloseHandle(h);
+        // Writer persistente de log.h (sin CreateFileW/CloseHandle por linea).
+        (void)mh::WriteCaptureLine(line);
     } catch (...) {
     }
 }
@@ -853,7 +839,7 @@ SlotTab t_devCreateCommandQueue, t_devCreateGraphicsPipelineState, t_devCreateCo
     t_devCreateCommittedResource, t_devCreatePlacedResource, t_devCreateReservedResource, t_devCreateCommandSignature,
     t_devCreatePipelineLibrary, t_devCreatePipelineState, t_devCreateCommandList1, t_devCreateCommittedResource1,
     t_devCreateCommittedResource2, t_devCreatePlacedResource1, t_devCreateCommandQueue1, t_qExecuteCommandLists;
-SlotTab t_clRelease, t_resRelease, t_clQueryInterface, t_clBarrier, t_devQueryInterface;
+SlotTab t_clRelease, t_resRelease, t_clQueryInterface, t_clBarrier, t_devQueryInterface, t_devRelease;
 
 SlotTab t_plStorePipeline, t_plLoadGraphicsPipeline, t_plLoadComputePipeline, t_plLoadPipeline;
 
@@ -1156,6 +1142,30 @@ void HookResourceRelease(void* obj) {
     try {
         pin_self();
         HookSlot(t_resRelease, obj, kUnknownRelease, (void*)&Hk_ResRelease);
+    } catch (...) {
+    }
+}
+
+// Hotfix v0.10.8 (paridad Rust hooks.rs hk_dev_release): al liberar la ultima
+// referencia del device se sueltan los valores retenidos del TopologyCache.
+ULONG STDMETHODCALLTYPE Hk_DevRelease(IUnknown* self) {
+    auto o = ORIG(t_devRelease, self, decltype(&Hk_DevRelease));
+    if (!o) return 0;
+    const ULONG r = o(self);
+    if (r == 0) {
+        try {
+            mh::emu::OnDeviceDestroyed(reinterpret_cast<ID3D12Device*>(self));
+        } catch (...) {
+        }
+    }
+    return r;
+}
+
+void HookDeviceRelease(void* obj) {
+    if (!obj) return;
+    try {
+        pin_self();
+        HookSlot(t_devRelease, obj, kUnknownRelease, (void*)&Hk_DevRelease);
     } catch (...) {
     }
 }
@@ -2342,7 +2352,7 @@ void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(ID3D12GraphicsCommandList* 
                                                      ID3D12RootSignature* pRootSignature) {
     MaybeFlushPending(self);
     TraceHostRootSignature(self, true, pRootSignature);
-    if (mh::track::AnyEmuActive()) {
+    if (mh::track::ClStageEmuFlags(self).graphics) {
         const mh::emu::EmuClOps ops = GetClOpsCached(self);
         mh::emu::PrepareNewGraphicsRootSignature(self, ops);
     }
@@ -2356,7 +2366,7 @@ void STDMETHODCALLTYPE Hk_ClSetComputeRootSignature(ID3D12GraphicsCommandList* s
                                                     ID3D12RootSignature* pRootSignature) {
     MaybeFlushPending(self);
     TraceHostRootSignature(self, false, pRootSignature);
-    if (mh::track::AnyEmuActive()) {
+    if (mh::track::ClStageEmuFlags(self).compute) {
         const mh::emu::EmuClOps ops = GetClOpsCached(self);
         mh::emu::PrepareNewComputeRootSignature(self, ops);
     }
@@ -2366,8 +2376,17 @@ void STDMETHODCALLTYPE Hk_ClSetComputeRootSignature(ID3D12GraphicsCommandList* s
     o(self, pRootSignature);
 }
 
+// Hotfix v0.10.9 (Bloque 3, paridad Rust hooks.rs): los 12 Set*Root* consultan
+// los flags por etapa una sola vez; si la etapa propia esta en emulacion activa
+// solo trackean en ClState (sin flush/restore/forward al driver). Si no, se
+// restaura la etapa si hace falta, se trackea y se reenvia al driver.
 void STDMETHODCALLTYPE Hk_CSetTable(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                     D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+    if (mh::track::ClStageEmuFlags(self).compute) {
+        TraceHostRoot(false, RootParameterIndex, "SetComputeRootDescriptorTable", self);
+        mh::track::OnCmdRootTable(self, false, RootParameterIndex, (uint64_t)BaseDescriptor.ptr);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(false, RootParameterIndex, "SetComputeRootDescriptorTable", self);
     RestoreHostStateIfEmuActive(self, false, true);
@@ -2378,6 +2397,11 @@ void STDMETHODCALLTYPE Hk_CSetTable(ID3D12GraphicsCommandList* self, UINT RootPa
 }
 void STDMETHODCALLTYPE Hk_GSetTable(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                     D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+    if (mh::track::ClStageEmuFlags(self).graphics) {
+        TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootDescriptorTable", self);
+        mh::track::OnCmdRootTable(self, true, RootParameterIndex, (uint64_t)BaseDescriptor.ptr);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootDescriptorTable", self);
     RestoreHostStateIfEmuActive(self, true, false);
@@ -2388,6 +2412,11 @@ void STDMETHODCALLTYPE Hk_GSetTable(ID3D12GraphicsCommandList* self, UINT RootPa
 }
 void STDMETHODCALLTYPE Hk_CSetC1(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT SrcData,
                                  UINT DestOffsetIn32BitValues) {
+    if (mh::track::ClStageEmuFlags(self).compute) {
+        TraceHostRoot(false, RootParameterIndex, "SetComputeRoot32BitConstant", self);
+        mh::track::OnCmdRootConst1(self, false, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(false, RootParameterIndex, "SetComputeRoot32BitConstant", self);
     RestoreHostStateIfEmuActive(self, false, true);
@@ -2398,6 +2427,11 @@ void STDMETHODCALLTYPE Hk_CSetC1(ID3D12GraphicsCommandList* self, UINT RootParam
 }
 void STDMETHODCALLTYPE Hk_GSetC1(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT SrcData,
                                  UINT DestOffsetIn32BitValues) {
+    if (mh::track::ClStageEmuFlags(self).graphics) {
+        TraceHostRoot(true, RootParameterIndex, "SetGraphicsRoot32BitConstant", self);
+        mh::track::OnCmdRootConst1(self, true, RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(true, RootParameterIndex, "SetGraphicsRoot32BitConstant", self);
     RestoreHostStateIfEmuActive(self, true, false);
@@ -2408,6 +2442,12 @@ void STDMETHODCALLTYPE Hk_GSetC1(ID3D12GraphicsCommandList* self, UINT RootParam
 }
 void STDMETHODCALLTYPE Hk_CSetCN(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT Num32BitValuesToSet,
                                  const void* pSrcData, UINT DestOffsetIn32BitValues) {
+    if (mh::track::ClStageEmuFlags(self).compute) {
+        TraceHostRoot(false, RootParameterIndex, "SetComputeRoot32BitConstants", self);
+        mh::track::OnCmdRootConstN(self, false, RootParameterIndex, Num32BitValuesToSet, pSrcData,
+                                   DestOffsetIn32BitValues);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(false, RootParameterIndex, "SetComputeRoot32BitConstants", self);
     RestoreHostStateIfEmuActive(self, false, true);
@@ -2419,6 +2459,12 @@ void STDMETHODCALLTYPE Hk_CSetCN(ID3D12GraphicsCommandList* self, UINT RootParam
 }
 void STDMETHODCALLTYPE Hk_GSetCN(ID3D12GraphicsCommandList* self, UINT RootParameterIndex, UINT Num32BitValuesToSet,
                                  const void* pSrcData, UINT DestOffsetIn32BitValues) {
+    if (mh::track::ClStageEmuFlags(self).graphics) {
+        TraceHostRoot(true, RootParameterIndex, "SetGraphicsRoot32BitConstants", self);
+        mh::track::OnCmdRootConstN(self, true, RootParameterIndex, Num32BitValuesToSet, pSrcData,
+                                   DestOffsetIn32BitValues);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(true, RootParameterIndex, "SetGraphicsRoot32BitConstants", self);
     RestoreHostStateIfEmuActive(self, true, false);
@@ -2430,6 +2476,11 @@ void STDMETHODCALLTYPE Hk_GSetCN(ID3D12GraphicsCommandList* self, UINT RootParam
 }
 void STDMETHODCALLTYPE Hk_CSetCbv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    if (mh::track::ClStageEmuFlags(self).compute) {
+        TraceHostRoot(false, RootParameterIndex, "SetComputeRootConstantBufferView", self);
+        mh::track::OnCmdRootVa(self, false, mh::track::kVaCbv, RootParameterIndex, (uint64_t)BufferLocation);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(false, RootParameterIndex, "SetComputeRootConstantBufferView", self);
     RestoreHostStateIfEmuActive(self, false, true);
@@ -2440,6 +2491,11 @@ void STDMETHODCALLTYPE Hk_CSetCbv(ID3D12GraphicsCommandList* self, UINT RootPara
 }
 void STDMETHODCALLTYPE Hk_GSetCbv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    if (mh::track::ClStageEmuFlags(self).graphics) {
+        TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootConstantBufferView", self);
+        mh::track::OnCmdRootVa(self, true, mh::track::kVaCbv, RootParameterIndex, (uint64_t)BufferLocation);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootConstantBufferView", self);
     RestoreHostStateIfEmuActive(self, true, false);
@@ -2450,6 +2506,11 @@ void STDMETHODCALLTYPE Hk_GSetCbv(ID3D12GraphicsCommandList* self, UINT RootPara
 }
 void STDMETHODCALLTYPE Hk_CSetSrv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    if (mh::track::ClStageEmuFlags(self).compute) {
+        TraceHostRoot(false, RootParameterIndex, "SetComputeRootShaderResourceView", self);
+        mh::track::OnCmdRootVa(self, false, mh::track::kVaSrv, RootParameterIndex, (uint64_t)BufferLocation);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(false, RootParameterIndex, "SetComputeRootShaderResourceView", self);
     RestoreHostStateIfEmuActive(self, false, true);
@@ -2460,6 +2521,11 @@ void STDMETHODCALLTYPE Hk_CSetSrv(ID3D12GraphicsCommandList* self, UINT RootPara
 }
 void STDMETHODCALLTYPE Hk_GSetSrv(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    if (mh::track::ClStageEmuFlags(self).graphics) {
+        TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootShaderResourceView", self);
+        mh::track::OnCmdRootVa(self, true, mh::track::kVaSrv, RootParameterIndex, (uint64_t)BufferLocation);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootShaderResourceView", self);
     RestoreHostStateIfEmuActive(self, true, false);
@@ -2470,6 +2536,11 @@ void STDMETHODCALLTYPE Hk_GSetSrv(ID3D12GraphicsCommandList* self, UINT RootPara
 }
 void STDMETHODCALLTYPE Hk_CSetUav(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    if (mh::track::ClStageEmuFlags(self).compute) {
+        TraceHostRoot(false, RootParameterIndex, "SetComputeRootUnorderedAccessView", self);
+        mh::track::OnCmdRootVa(self, false, mh::track::kVaUav, RootParameterIndex, (uint64_t)BufferLocation);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(false, RootParameterIndex, "SetComputeRootUnorderedAccessView", self);
     RestoreHostStateIfEmuActive(self, false, true);
@@ -2480,6 +2551,11 @@ void STDMETHODCALLTYPE Hk_CSetUav(ID3D12GraphicsCommandList* self, UINT RootPara
 }
 void STDMETHODCALLTYPE Hk_GSetUav(ID3D12GraphicsCommandList* self, UINT RootParameterIndex,
                                   D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) {
+    if (mh::track::ClStageEmuFlags(self).graphics) {
+        TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootUnorderedAccessView", self);
+        mh::track::OnCmdRootVa(self, true, mh::track::kVaUav, RootParameterIndex, (uint64_t)BufferLocation);
+        return;
+    }
     MaybeFlushPending(self);
     TraceHostRoot(true, RootParameterIndex, "SetGraphicsRootUnorderedAccessView", self);
     RestoreHostStateIfEmuActive(self, true, false);
@@ -2564,29 +2640,60 @@ mh::emu::EmuClOps MakeClOps(ID3D12GraphicsCommandList* self) {
     return o;
 }
 
-// Hotfix v0.10.5 (paridad Rust v0.10.6): cache de EmuClOps por
-// (cl_addr, vtable actual). D3D12Core puede reutilizar la misma direccion de
-// vtable heap (cl + 0x5d8) cambiando de estado/tipo (COPY <-> DIRECT); incluir
-// el puntero de vtable en la clave y invalidar en Release/Reset/Close/ClearState
-// evita devolver originales obsoletos de otra command list/estado.
+// Hotfix v0.10.9 (Bloque 3, paridad Rust hooks.rs CL_OPS_TLS/CL_OPS_EPOCH):
+// cache de EmuClOps por (cl_addr, vtable actual) con hit thread-local sin
+// locks ni allocs + mapa global shared_mutex en miss + epoca atomica que se
+// incrementa en InvalidateClOps (Reset/Close/Release/ClearState y cambios de
+// vtable).
 namespace {
 constexpr size_t kClOpsCacheCap = 256;
-struct ClOpsCacheEntry {
+struct ClOpsKey {
     const void* cl = nullptr;
     const void* vtbl = nullptr;
+    bool operator==(const ClOpsKey& o) const noexcept { return cl == o.cl && vtbl == o.vtbl; }
+};
+struct ClOpsKeyHash {
+    size_t operator()(const ClOpsKey& k) const noexcept {
+        const uint64_t a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k.cl));
+        const uint64_t b = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k.vtbl));
+        return static_cast<size_t>((a * 0x9E3779B97F4A7C15ull) ^ (b + 0x7F4A7C159E3779B9ull + (a << 6) + (a >> 2)));
+    }
+};
+struct ClOpsTlsEntry {
+    const void* cl = nullptr;
+    const void* vtbl = nullptr;
+    uint64_t epoch = 0;
     mh::emu::EmuClOps ops{};
 };
-std::mutex g_clOpsMu;
-std::vector<ClOpsCacheEntry> g_clOpsCache;
+std::atomic<uint64_t> g_clOpsEpoch{1};
+std::shared_mutex g_clOpsMu;
+std::unordered_map<ClOpsKey, mh::emu::EmuClOps, ClOpsKeyHash> g_clOpsCache;
+thread_local ClOpsTlsEntry g_clOpsTls;
+thread_local uint64_t g_clOpsTlsHits = 0;
+thread_local uint64_t g_clOpsTlsMisses = 0;
+
+inline void ClOpsTlsPutLocked(const void* cl, const void* vtbl, uint64_t epoch,
+                              const mh::emu::EmuClOps& ops) noexcept {
+    g_clOpsTls.cl = cl;
+    g_clOpsTls.vtbl = vtbl;
+    g_clOpsTls.epoch = epoch;
+    g_clOpsTls.ops = ops;
+}
 }  // namespace
 
 void InvalidateClOps(const void* cl) noexcept {
     if (!cl) return;
     try {
-        std::lock_guard<std::mutex> lk(g_clOpsMu);
-        g_clOpsCache.erase(std::remove_if(g_clOpsCache.begin(), g_clOpsCache.end(),
-                                          [cl](const ClOpsCacheEntry& e) { return e.cl == cl; }),
-                           g_clOpsCache.end());
+        std::unique_lock<std::shared_mutex> lk(g_clOpsMu);
+        for (auto it = g_clOpsCache.begin(); it != g_clOpsCache.end();) {
+            if (it->first.cl == cl)
+                it = g_clOpsCache.erase(it);
+            else
+                ++it;
+        }
+        g_clOpsEpoch.fetch_add(1, std::memory_order_acq_rel);
+        lk.unlock();
+        if (g_clOpsTls.cl == cl) g_clOpsTls = ClOpsTlsEntry{};
     } catch (...) {
     }
 }
@@ -2594,41 +2701,48 @@ void InvalidateClOps(const void* cl) noexcept {
 mh::emu::EmuClOps GetClOpsCached(ID3D12GraphicsCommandList* self) {
     if (!self) return mh::emu::EmuClOps{};
     void* sp = self;
-    const void* vtbl = *reinterpret_cast<void**>(sp);
     const void* cl = sp;
-    if (vtbl) {
-        try {
-            std::lock_guard<std::mutex> lk(g_clOpsMu);
-            for (const ClOpsCacheEntry& e : g_clOpsCache) {
-                if (e.cl == cl && e.vtbl == vtbl) return e.ops;
+    const void* vtbl = *reinterpret_cast<void**>(sp);
+    if (!vtbl) return MakeClOps(self);
+    try {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const uint64_t epoch = g_clOpsEpoch.load(std::memory_order_acquire);
+            if (g_clOpsTls.cl == cl && g_clOpsTls.vtbl == vtbl && g_clOpsTls.epoch == epoch) {
+                ++g_clOpsTlsHits;
+                return g_clOpsTls.ops;
             }
-        } catch (...) {
-        }
-    }
-    mh::emu::EmuClOps ops = MakeClOps(self);
-    if (vtbl) {
-        try {
-            std::lock_guard<std::mutex> lk(g_clOpsMu);
-            bool found = false;
-            for (ClOpsCacheEntry& e : g_clOpsCache) {
-                if (e.cl == cl && e.vtbl == vtbl) {
-                    e.ops = ops;
-                    found = true;
-                    break;
+            ++g_clOpsTlsMisses;
+            {
+                std::shared_lock<std::shared_mutex> lk(g_clOpsMu);
+                if (g_clOpsEpoch.load(std::memory_order_acquire) == epoch) {
+                    auto it = g_clOpsCache.find(ClOpsKey{cl, vtbl});
+                    if (it != g_clOpsCache.end()) {
+                        const mh::emu::EmuClOps ops = it->second;
+                        lk.unlock();
+                        ClOpsTlsPutLocked(cl, vtbl, epoch, ops);
+                        ++g_clOpsTlsHits;
+                        return ops;
+                    }
                 }
             }
-            if (!found) {
-                if (g_clOpsCache.size() >= kClOpsCacheCap) g_clOpsCache.erase(g_clOpsCache.begin());
-                ClOpsCacheEntry entry;
-                entry.cl = cl;
-                entry.vtbl = vtbl;
-                entry.ops = ops;
-                g_clOpsCache.push_back(entry);
+            mh::emu::EmuClOps ops = MakeClOps(self);
+            {
+                std::unique_lock<std::shared_mutex> lk(g_clOpsMu);
+                if (g_clOpsEpoch.load(std::memory_order_acquire) == epoch) {
+                    if (g_clOpsCache.size() >= kClOpsCacheCap &&
+                        g_clOpsCache.find(ClOpsKey{cl, vtbl}) == g_clOpsCache.end()) {
+                        g_clOpsCache.erase(g_clOpsCache.begin());
+                    }
+                    g_clOpsCache.emplace(ClOpsKey{cl, vtbl}, ops);
+                    lk.unlock();
+                    ClOpsTlsPutLocked(cl, vtbl, epoch, ops);
+                    return ops;
+                }
             }
-        } catch (...) {
         }
+    } catch (...) {
     }
-    return ops;
+    return MakeClOps(self);
 }
 
 void STDMETHODCALLTYPE Hk_ClDrawInstanced(ID3D12GraphicsCommandList* self, UINT VertexCountPerInstance,
@@ -3088,6 +3202,7 @@ void HookDevBaseSlots(void* ptr) {
     HookSlot(t_devCreatePlacedResource, ptr, kDevCreatePlacedResource, (void*)&Hk_DevCreatePlacedResource);
     HookSlot(t_devCreateReservedResource, ptr, kDevCreateReservedResource, (void*)&Hk_DevCreateReservedResource);
     HookSlot(t_devCreateCommandSignature, ptr, kDevCreateCommandSignature, (void*)&Hk_DevCreateCommandSignature);
+    HookDeviceRelease(ptr);
 }
 
 void HookDev1Slots(void* ptr) {
@@ -3337,6 +3452,13 @@ mh::emu::EmuClOps GetClOpsForTest(void* cl) {
     return ::GetClOpsCached(static_cast<ID3D12GraphicsCommandList*>(cl));
 }
 void InvalidateClOpsForTest(void* cl) { ::InvalidateClOps(cl); }
+uint64_t ClOpsEpochForTest() { return g_clOpsEpoch.load(std::memory_order_acquire); }
+uint64_t ClOpsTlsHitsForTest() { return g_clOpsTlsHits; }
+uint64_t ClOpsTlsMissesForTest() { return g_clOpsTlsMisses; }
+void ResetClOpsTlsCountersForTest() {
+    g_clOpsTlsHits = 0;
+    g_clOpsTlsMisses = 0;
+}
 int SlotTabDynamicCount() {
     return static_cast<int>(g_testSlotTab.dynamicCount.load(std::memory_order_acquire));
 }

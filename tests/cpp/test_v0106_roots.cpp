@@ -369,17 +369,21 @@ void TestDirtyFlagsAndTrackTransitions() {
     Check(!s->emuActive && !mh::track::AnyEmuActive(), "flags: emuActive false inicial");
 
     mh::track::SetEmuActive(*s, true);
-    Check(s->emuActive && s->compute_state_dirty && s->graphics_state_dirty,
-          "flags: SetEmuActive(true) marca ambos dirty");
+    Check(s->emuActive && !s->compute_state_dirty && !s->graphics_state_dirty,
+          "flags: SetEmuActive(true) no ensucia etapas intactas");
     Check(mh::track::AnyEmuActive(), "flags: AnyEmuActive true");
 
-    // Safety net: aunque ya estuviera activo y los flags se limpiaran a mano,
-    // SetEmuActive(true) vuelve a marcar ambos.
+    // Los flags dirty los marcan los sitios de mutacion concretos; SetEmuActive
+    // (incluso idempotente) nunca re-marca etapas intactas.
+    s->compute_state_dirty = true;
+    s->graphics_state_dirty = true;
     s->compute_state_dirty = false;
     s->graphics_state_dirty = false;
     mh::track::SetEmuActive(*s, true);
-    Check(s->compute_state_dirty && s->graphics_state_dirty,
-          "flags: SetEmuActive(true) idempotente re-marca ambos dirty");
+    Check(!s->compute_state_dirty && !s->graphics_state_dirty,
+          "flags: SetEmuActive(true) idempotente no re-marca dirty");
+    s->compute_state_dirty = true;
+    s->graphics_state_dirty = true;
 
     mh::track::OnCmdSetRootSignature(cl, true, reinterpret_cast<void*>(static_cast<uintptr_t>(0xAA)));
     Check(!s->graphics_state_dirty && s->compute_state_dirty, "flags: RS graphics limpia solo graphics");
@@ -442,6 +446,7 @@ void TestRestoreComputeOrderAndNoops() {
     s->emuBoundComputeRs = reinterpret_cast<void*>(static_cast<uintptr_t>(0x9999));
     s->emuBoundOffValid = true;
     mh::track::SetEmuActive(*s, true);
+    s->compute_state_dirty = true;
     s->graphics_state_dirty = false;  // solo compute dirty
 
     mh::emu::RestoreHostComputeStateIfDirty(ClPtr(cl), ops);
@@ -462,6 +467,7 @@ void TestRestoreComputeOrderAndNoops() {
     s->pso = nullptr;
     s->cmp.rs = nullptr;
     mh::track::SetEmuActive(*s, true);
+    s->compute_state_dirty = true;
     s->graphics_state_dirty = false;
     mh::emu::RestoreHostComputeStateIfDirty(ClPtr(cl), ops);
     Check(RecTake() == std::vector<std::string>{"cmp_rs:0x0"},
@@ -472,6 +478,8 @@ void TestRestoreComputeOrderAndNoops() {
     s->cmp.rs = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1234));
     s->cmp.args.clear();
     mh::track::SetEmuActive(*s, true);
+    s->compute_state_dirty = true;
+    s->graphics_state_dirty = true;
     mh::emu::RestoreHostComputeStateIfDirty(ClPtr(cl), ops);
     Check(s->compute_state_dirty == false && s->graphics_state_dirty == true && s->emuActive,
           "restore compute: preserva graphics dirty y emuActive");
@@ -523,6 +531,7 @@ void TestRestoreGraphicsOrderAndNullIb() {
     s->emuBoundArgsVer = 7;
     s->emuBoundOffValid = true;
     mh::track::SetEmuActive(*s, true);
+    s->graphics_state_dirty = true;
     s->compute_state_dirty = false;
 
     mh::emu::RestoreHostGraphicsStateIfDirty(ClPtr(cl), ops);
@@ -545,6 +554,7 @@ void TestRestoreGraphicsOrderAndNullIb() {
     s->hasIb = false;
     s->gfx.args.clear();
     mh::track::SetEmuActive(*s, true);
+    s->graphics_state_dirty = true;
     s->compute_state_dirty = false;
     mh::emu::RestoreHostGraphicsStateIfDirty(ClPtr(cl), ops);
     Check(RecTake() == (std::vector<std::string>{"gfx_rs:0x0", "ib:null", "topo:4"}),
@@ -584,6 +594,7 @@ void TestPrepareNewRootSignatureOrder() {
         s->emuBoundComputeRs = reinterpret_cast<void*>(static_cast<uintptr_t>(0x9999));
         s->emuBoundOffValid = true;
         mh::track::SetEmuActive(*s, true);
+        s->compute_state_dirty = true;
         s->graphics_state_dirty = false;
     }
     mh::emu::PrepareNewComputeRootSignature(ClPtr(cl), ops);
@@ -620,6 +631,7 @@ void TestPrepareNewRootSignatureOrder() {
         s->emuBoundArgsVer = 7;
         s->emuBoundOffValid = true;
         mh::track::SetEmuActive(*s, true);
+        s->graphics_state_dirty = true;
         s->compute_state_dirty = false;
     }
     mh::emu::PrepareNewGraphicsRootSignature(ClPtr(cl2), ops);
@@ -741,8 +753,8 @@ void SeedHostState(void* cl, bool dirtyActive) {
     s->ib.BufferLocation = 0x5000;
     s->ib.SizeInBytes = 60;
     s->ib.Format = static_cast<DXGI_FORMAT>(0);
-    s->compute_state_dirty = false;
-    s->graphics_state_dirty = false;
+    s->compute_state_dirty = dirtyActive;
+    s->graphics_state_dirty = dirtyActive;
     if (dirtyActive) mh::track::SetEmuActive(*s, true);
 }
 
@@ -762,38 +774,49 @@ void TestHooksRootSettersRestoreAndForward() {
     SeedHostState(cl, true);
     auto* clp = reinterpret_cast<ID3D12GraphicsCommandList*>(obj);
 
+    // Hotfix v0.10.9 (paridad Rust): con la etapa activa los root setters se
+    // difieren (tracking-only, sin restore ni forward al driver).
     using FnRootTable = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
     reinterpret_cast<FnRootTable>(vt->s[31])(clp, 3, D3D12_GPU_DESCRIPTOR_HANDLE{0xAAAA});
-    Check(g_st.psoCalls == 1 && g_st.psoLast == 0x1000, "hook c_table: restaura PSO host");
-    Check(g_st.cmpRsCalls == 1 && g_st.cmpRsLast == 0x2000, "hook c_table: restaura compute RS");
-    Check(g_st.gfxRsCalls == 0 && g_st.ibCalls == 0 && g_st.topoCalls == 0,
-          "hook c_table: no restaura graphics");
-    Check(g_st.rootFwdLastSlot == 0 && g_st.rootFwdLastIdx == 3 && g_st.rootFwdLastVal == 0xAAAA,
-          "hook c_table: forwardea root setter con args originales");
+    Check(g_st.psoCalls == 0 && g_st.cmpRsCalls == 0 && g_st.gfxRsCalls == 0 && g_st.ibCalls == 0 &&
+              g_st.topoCalls == 0 && g_st.rootFwdTotal == 0,
+          "hook c_table (compute activo): diferido tracking-only sin llamadas driver");
     {
         auto s = mh::track::GetClState(cl);
         const auto& a = s->cmp.args[3];
         Check(a.kind == mh::track::RootArg::Table && a.value == 0xAAAA,
               "hook c_table: tracking guarda Table(0xAAAA)");
-        Check(!s->compute_state_dirty && s->graphics_state_dirty && s->emuActive,
-              "hook c_table: limpia solo compute dirty");
+        Check(s->compute_state_dirty && s->graphics_state_dirty && s->emuActive,
+              "hook c_table: conserva flags dirty y emuActive");
     }
 
     reinterpret_cast<FnRootTable>(vt->s[32])(clp, 2, D3D12_GPU_DESCRIPTOR_HANDLE{0xBBBB});
-    Check(g_st.psoCalls == 2 && g_st.gfxRsCalls == 1 && g_st.gfxRsLast == 0x3000,
-          "hook g_table: restaura PSO y gfx RS");
-    Check(g_st.ibCalls == 1 && g_st.ibLast == 0x5000 && g_st.topoCalls == 1 && g_st.topoLast == 4,
-          "hook g_table: restaura IB y topologia host");
-    Check(g_st.cmpRsCalls == 1, "hook g_table: no re-restaura compute");
-    Check(g_st.rootFwdLastSlot == 1 && g_st.rootFwdLastIdx == 2 && g_st.rootFwdLastVal == 0xBBBB,
-          "hook g_table: forwardea args originales");
+    Check(g_st.psoCalls == 0 && g_st.gfxRsCalls == 0 && g_st.rootFwdTotal == 0,
+          "hook g_table (graphics activo): diferido tracking-only");
     {
         auto s = mh::track::GetClState(cl);
         const auto& a = s->gfx.args[2];
         Check(a.kind == mh::track::RootArg::Table && a.value == 0xBBBB,
               "hook g_table: tracking guarda Table(0xBBBB)");
-        Check(!s->compute_state_dirty && !s->graphics_state_dirty && !s->emuActive,
-              "hook g_table: ambos limpios bajan emuActive");
+    }
+
+    // Un comando no diferido (Close) restaura ambas etapas y re-aplica los
+    // root args trackeados (actualizados aunque no se reenviaran al driver).
+    using FnClose = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*);
+    const HRESULT hr = reinterpret_cast<FnClose>(vt->s[9])(clp);
+    Check(hr == S_OK, "hook Close: S_OK");
+    Check(g_st.closeCalls == 1, "hook Close: forwardea Close");
+    Check(g_st.psoCalls == 2 && g_st.psoLast == 0x1000, "hook Close: restaura PSO host en ambas etapas");
+    Check(g_st.cmpRsCalls == 1 && g_st.cmpRsLast == 0x2000, "hook Close: restaura compute RS");
+    Check(g_st.gfxRsCalls == 1 && g_st.gfxRsLast == 0x3000, "hook Close: restaura graphics RS");
+    Check(g_st.ibCalls == 1 && g_st.ibLast == 0x5000 && g_st.topoCalls == 1 && g_st.topoLast == 4,
+          "hook Close: restaura IB/topologia host");
+    Check(g_st.rootFwdTotal == 2 && g_st.rootFwdLastSlot == 1 && g_st.rootFwdLastIdx == 2,
+          "hook Close: replay de root args trackeados por etapa");
+    {
+        auto s = mh::track::FindClState(cl);
+        Check(s && !s->compute_state_dirty && !s->graphics_state_dirty && !s->emuActive,
+              "hook Close: flags limpios tras restore");
     }
     CleanupFakeCl(cl);
     Check(!mh::track::AnyEmuActive(), "hook c_table/g_table: sin fuga AnyEmuActive");
@@ -829,16 +852,7 @@ void TestHooksAllTwelveSetters() {
         {41, false, 20, 5, 0x99, "cmp_uav:20:0x99"},
         {42, true, 21, 5, 0x99, "gfx_uav:21:0x99"},
     };
-    for (const Case& c : cases) {
-        ReDirtyBoth(cl);
-        const int psoBefore = g_st.psoCalls;
-        const int cmpBefore = g_st.cmpRsCalls;
-        const int gfxBefore = g_st.gfxRsCalls;
-        const int ibBefore = g_st.ibCalls;
-        const int topoBefore = g_st.topoCalls;
-        const int fwdBefore = g_st.rootFwdTotal;
-        RecTake();
-
+    auto invoke = [&](const Case& c) {
         if (c.kind == 0) {
             using Fn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
             reinterpret_cast<Fn>(vt->s[c.slot])(clp, c.idx, D3D12_GPU_DESCRIPTOR_HANDLE{c.expectVal});
@@ -852,25 +866,52 @@ void TestHooksAllTwelveSetters() {
             using Fn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
             reinterpret_cast<Fn>(vt->s[c.slot])(clp, c.idx, c.expectVal);
         }
+    };
+    for (const Case& c : cases) {
+        // 1) Etapa activa: diferido tracking-only, sin llamadas al driver.
+        ReDirtyBoth(cl);
+        const int psoBefore = g_st.psoCalls;
+        const int cmpBefore = g_st.cmpRsCalls;
+        const int gfxBefore = g_st.gfxRsCalls;
+        const int ibBefore = g_st.ibCalls;
+        const int topoBefore = g_st.topoCalls;
+        const int fwdBefore = g_st.rootFwdTotal;
+        RecTake();
+        invoke(c);
+        Check(g_st.psoCalls == psoBefore && g_st.cmpRsCalls == cmpBefore && g_st.gfxRsCalls == gfxBefore &&
+                  g_st.ibCalls == ibBefore && g_st.topoCalls == topoBefore && g_st.rootFwdTotal == fwdBefore,
+              "hooks 12 setters: etapa activa diferida sin restore/forward");
+        Check(RecTake().empty(), "hooks 12 setters: diferido no llama driver");
 
-        Check(g_st.psoCalls == psoBefore + 1, "hooks 12 setters: restaura host PSO");
-        if (c.graphics) {
-            Check(g_st.gfxRsCalls == gfxBefore + 1 && g_st.cmpRsCalls == cmpBefore,
-                  "hooks 12 setters: graphics restaura solo gfx RS");
-            Check(g_st.ibCalls == ibBefore + 1 && g_st.topoCalls == topoBefore + 1,
-                  "hooks 12 setters: graphics restaura IB/topo");
-        } else {
-            Check(g_st.cmpRsCalls == cmpBefore + 1 && g_st.gfxRsCalls == gfxBefore,
-                  "hooks 12 setters: compute restaura solo cmp RS");
-            Check(g_st.ibCalls == ibBefore && g_st.topoCalls == topoBefore,
-                  "hooks 12 setters: compute no toca IB/topo");
+        // 2) Etapa inactiva: comportamiento normal (forward + tracking, sin
+        // restore porque los flags estan limpios).
+        {
+            auto s = mh::track::GetClState(cl);
+            s->compute_state_dirty = false;
+            s->graphics_state_dirty = false;
+            mh::track::SetEmuActive(*s, false);
         }
-        Check(g_st.rootFwdTotal > fwdBefore, "hooks 12 setters: forwardea el setter original");
-        Check(g_st.rootFwdLastSlot == (c.slot - 31) && g_st.rootFwdLastIdx == c.idx &&
-                  g_st.rootFwdLastVal == c.expectVal,
-              "hooks 12 setters: forwardea slot/idx/valor originales");
+        const int psoBefore2 = g_st.psoCalls;
+        const int cmpBefore2 = g_st.cmpRsCalls;
+        const int gfxBefore2 = g_st.gfxRsCalls;
+        const int ibBefore2 = g_st.ibCalls;
+        const int topoBefore2 = g_st.topoCalls;
+        const int fwdBefore2 = g_st.rootFwdTotal;
+        g_st.rootFwdLastSlot = -1;
+        g_st.rootFwdLastIdx = 0;
+        g_st.rootFwdLastVal = 0;
+        RecTake();
+        invoke(c);
+        Check(g_st.psoCalls == psoBefore2 && g_st.cmpRsCalls == cmpBefore2 &&
+                  g_st.gfxRsCalls == gfxBefore2 && g_st.ibCalls == ibBefore2 &&
+                  g_st.topoCalls == topoBefore2,
+              "hooks 12 setters: etapa inactiva no restaura si limpia");
+        Check(g_st.rootFwdTotal == fwdBefore2 + 1 && g_st.rootFwdLastSlot == (c.slot - 31) &&
+                  g_st.rootFwdLastIdx == c.idx && g_st.rootFwdLastVal == c.expectVal,
+              "hooks 12 setters: etapa inactiva forwardea setter original");
         const std::vector<std::string> rec = RecTake();
-        Check(!rec.empty() && rec.back() == c.expectRec, "hooks 12 setters: registro exacto del root arg");
+        Check(!rec.empty() && rec.back() == c.expectRec,
+              "hooks 12 setters: registro exacto del root arg");
 
         auto s = mh::track::GetClState(cl);
         const mh::track::BindState& bs = c.graphics ? s->gfx : s->cmp;
@@ -1210,6 +1251,7 @@ void TestTraceRoots() {
         s->gfx.args[0].value = 0x66;
         s->topo = 4;
         mh::track::SetEmuActive(*s, true);
+        s->graphics_state_dirty = true;
         s->compute_state_dirty = false;
     }
     mh::emu::EmuClOps ops = MakeRecOps();

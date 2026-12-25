@@ -8,11 +8,19 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "emu_logic.h"
 #include "stream.h"
+
+namespace mh::track {
+struct BindState;
+struct RootArg;
+struct ClState;
+}
 
 namespace mh::emu {
 
@@ -44,8 +52,31 @@ struct RootSigRewrite {
     bool offIsCbv = false;
     std::vector<int32_t> gfxParamMap;
     std::vector<int32_t> computeParamMap;
+    // Hotfix v0.10.9 (paridad Rust root_sig.rs): (orig_idx, num_dwords) de
+    // parametros 32BIT_CONSTANTS convertidos a root CBV en la variante GFX
+    // para caber en el presupuesto de 64 DWORDs (vacio si no hizo falta).
+    std::vector<std::pair<uint32_t, uint32_t>> gfxCbvShrink;
     std::vector<RsParamLayout> params;  // layout original (M8)
 };
+
+// Payload de constantes que debe subirse a un slot dedicado del upload ring
+// cuando un root param convertido a CBV referencia un RootArg::Consts.
+struct ShrinkConstPayload {
+    uint32_t gfxIdx = 0;
+    uint32_t origIdx = 0;
+    uint32_t numDwords = 0;
+};
+
+// Hotfix v0.10.9 (Bloque 1): extrae los payloads Consts->CBV para un snapshot
+// de root args, mapa GFX y lista gfx_cbv_shrink (paridad Rust
+// shrink_const_payloads). Testeable sin GPU.
+std::vector<ShrinkConstPayload> PlanShrinkConstPayloads(
+    const mh::track::BindState& bs, const std::vector<int32_t>& map,
+    const std::vector<std::pair<uint32_t, uint32_t>>& shrink);
+
+// Escribe `vals` (cero-padding hasta numDwords, max 64 dwords = 256 B) en un
+// slot del upload ring. Expuesto para tests unitarios.
+void FillShrinkConstSlot(uint32_t* dst64, const uint32_t* vals, size_t valsCount, uint32_t numDwords) noexcept;
 
 struct EmuDeviceOps {
     HRESULT (*createComputePso)(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, REFIID riid,
@@ -118,9 +149,29 @@ void SetSpoof122(bool v) noexcept;
 bool GetSpoof122() noexcept;
 void SetDeviceNative16(ID3D12Device* dev, bool supported) noexcept;
 bool GetDeviceNative16(ID3D12Device* dev) noexcept;
+// Hotfix v0.10.9 (paridad Rust engine.rs device_barycentrics_supported):
+// consulta D3D12_FEATURE_D3D12_OPTIONS3 (21), struct 20 B, offset 16
+// BarycentricsSupported, cacheado una vez por device (fallo conservador).
+bool DeviceBarycentricsSupported(ID3D12Device* dev) noexcept;
+// Devuelve bytes sanitizados (SV_Barycentrics no usado eliminado) solo cuando
+// el device no soporta barycentrics, la PS declara SV_Barycentrics y DXC logra
+// reensamblar; cache global por fast_hash64(PS original). nullopt si no aplica
+// o falla (Used/nunca se cachea como fallo permanente; warn-once).
+std::shared_ptr<const std::vector<uint8_t>> SanitizePsForDevice(
+    ID3D12Device* dev, const std::vector<uint8_t>& psBytes) noexcept;
+#ifdef MESH_HYBRID_TEST_HOOK_API
+// Override de test: -1 limpia (vuelve a consultar al driver), 0 fuerza false,
+// 1 fuerza true. Solo compilado en mesh_registry_tests.
+void SetDeviceBarycentricsOverrideForTest(ID3D12Device* dev, int value) noexcept;
+void ResetPsBarycentricsCacheForTest() noexcept;
+#endif
 // Hito 7 Fase 2: precarga pso_cache.bin v2 y pipeline_lib.bin en RAM al crear
 // el dispositivo (elimina lecturas de disco / init de identidad en PSO[0]).
 void OnDeviceCreated(ID3D12Device* dev) noexcept;
+// Hotfix v0.10.8 (paridad Rust v0.10.8 on_device_destroyed): al liberar el
+// device (hook Release refcount 0) suelta valores retenidos del TopologyCache
+// (clear_pending_release) y limpia el estado per-device de capacidades.
+void OnDeviceDestroyed(ID3D12Device* dev) noexcept;
 
 // Hotfix v0.10.4: diagnostico de fallos de driver en creacion de PSOs.
 void LogDriverPsoFailure(const char* stage, const char* source, HRESULT hr, ID3D12Device* dev,
@@ -129,7 +180,16 @@ bool IsDeviceRemovedHr(ID3D12Device* dev, HRESULT hr) noexcept;
 // Hotfix v0.10.5 (paridad Rust v0.10.6): detalle extendido con subobjetos del
 // stream y flags de root signature usados en el intento fallido.
 void LogDriverPsoFailureDetail(const char* stage, uint64_t layoutHash, const std::vector<char>& stream, size_t psLen,
-                               uint32_t origRsFlags, uint32_t gfxRsFlags) noexcept;
+                               uint32_t origRsFlags, uint32_t gfxRsFlags, ID3D12Device* dev,
+                               uint64_t auxHash) noexcept;
+
+// Hotfix v0.10.8 (Bloque 3, paridad Rust cache.rs): cache negativa per-device
+// de fallos deterministas de variante PSO (E_INVALIDARG) clave
+// (layout_hash, stage, aux_hash). Testeables (dev solo se usa como clave).
+bool IsPsoVariantFailed(ID3D12Device* dev, uint64_t layoutHash, uint32_t stage, uint64_t auxHash) noexcept;
+void MarkPsoVariantFailed(ID3D12Device* dev, uint64_t layoutHash, uint32_t stage, uint64_t auxHash) noexcept;
+bool ShouldLogPsoFailureDetail(ID3D12Device* dev, uint64_t layoutHash, uint32_t stage,
+                               uint64_t auxHash) noexcept;
 
 // Hotfix v0.10.5 (paridad Rust v0.10.6 Bloque 3): flags GFX/host de root
 // signature: limpia TODOS los DENY_*_SHADER_ROOT_ACCESS, conserva
@@ -236,5 +296,71 @@ using PFN_QueueExecuteCommandLists = void (STDMETHODCALLTYPE*)(ID3D12CommandQueu
                                                                ID3D12CommandList* const*);
 void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12CommandList* const* lists,
                                PFN_QueueExecuteCommandLists orig) noexcept;
+
+#ifdef MESH_HYBRID_TEST_HOOK_API
+// Expone BindRootArgsImpl para tests unitarios de binding CBV shrink.
+void BindRootArgsImplForTest(ID3D12GraphicsCommandList* cl, const EmuClOps& ops,
+                             const mh::track::BindState& b, bool graphics, const std::vector<int32_t>* map,
+                             const std::vector<std::pair<uint32_t, uint32_t>>* shrink,
+                             const std::vector<std::pair<UINT, uint64_t>>* shrinkVas) noexcept;
+// Hotfix v0.10.9 (Bloque 3): delta-binding con cache de root args por RootArg.
+void BindRootArgsImplTrackedForTest(ID3D12GraphicsCommandList* cl, const EmuClOps& ops,
+                                    const mh::track::BindState& b, bool graphics,
+                                    const std::vector<int32_t>* map,
+                                    const std::vector<std::pair<uint32_t, uint32_t>>* shrink,
+                                    const std::vector<std::pair<UINT, uint64_t>>* shrinkVas,
+                                    std::vector<mh::track::RootArg>* last) noexcept;
+
+struct VariantSelectionTest {
+    bool validGroupMatch = false;
+    bool indexEvidence = false;
+    uint32_t inferredIndexSize = 0;
+    bool indexMismatch = false;
+    int32_t choice = 0;
+};
+// Evaluacion pura de seleccion de variante (sin DispatchArgPattern/allocs).
+VariantSelectionTest EvaluateVariantSelectionForTest(const mh::track::BindState& gfx,
+                                                     const std::vector<RsParamLayout>& rsParams, bool hasEntry,
+                                                     uint64_t meshGroupId, uint16_t entryIndexSize,
+                                                     uint16_t entryUviSize, bool autoFast, bool fastAvail,
+                                                     bool fallbackAvail) noexcept;
+// Variante con cache compacta por CL (stateVer/pso/psoGen).
+VariantSelectionTest VariantSelectionCachedForTest(mh::track::ClState& s, uint64_t psoGen,
+                                                   const std::vector<RsParamLayout>& rsParams, bool hasEntry,
+                                                   uint64_t meshGroupId, uint16_t entryIndexSize,
+                                                   uint16_t entryUviSize, bool autoFast, bool fastAvail,
+                                                   bool fallbackAvail, bool refresh) noexcept;
+// Cache EmuPso por CL con generacion global (registro/borrado de prueba).
+void* RegisterDummyEmuPsoForTest(void* key, uint64_t layoutHash) noexcept;
+void UnregisterEmuPsoForTest(void* key) noexcept;
+void* ResolveCachedEmuPsoForTest(void* cl) noexcept;
+
+// Hotfix v0.10.9 (Bloque 2, paridad Rust debug_scratch_ranges/debug_upload_slots):
+// snapshot de rangos scratch activos por CL/owner (omite owners sin rangos
+// reales) y de slots del upload ring reservados por una CL.
+struct ScratchDebugRange {
+    uint64_t clId = 0;
+    uint8_t kind = 0;
+    uint64_t base = 0;
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    uint64_t fence = 0;
+};
+std::vector<ScratchDebugRange> DebugScratchRanges(ID3D12Device* dev) noexcept;
+std::vector<std::pair<uint32_t, uint64_t>> DebugUploadSlots(void* cl) noexcept;
+// Overrides de test: -1 = env/auto, 0 = off, 1 = on.
+void SetBarrierFusionOverrideForTest(int value) noexcept;
+void SetTopoCacheEnabledOverrideForTest(int value) noexcept;
+// Auditoria v0.10.9: estado de slots reservados del upload ring (diagnostico
+// de liberacion en Reset/Destroy) y override de fallo de fence del TopoCache.
+uint32_t DebugUploadRingReservedCount(ID3D12Device* dev) noexcept;
+void SetTopoFenceMissingOverrideForTest(ID3D12Device* dev, bool missing) noexcept;
+bool TopoCacheRouteAllowedForTest(bool cacheEnabled, bool enhancedSeen, bool hasFence) noexcept;
+bool Tier0EnabledForTest() noexcept;
+// EmuDevice minimo de prueba para validar limpieza de slots del upload ring.
+void DebugCreateEmuDeviceForTest(void* key, uint32_t totalSlots) noexcept;
+bool DebugReserveUploadSlotsForTest(void* key, void* cl, uint32_t want) noexcept;
+void DebugDestroyEmuDeviceForTest(void* key) noexcept;
+#endif
 
 }  // namespace mh::emu

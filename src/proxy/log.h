@@ -15,9 +15,18 @@
 namespace mh {
 
 // Mutex compartido de escritura a capture.jsonl: serializa TODOS los writers
-// (flusher asincrono, session_start/AppendCaptureLineSync, LogFlushBestEffort,
+// (flusher asincrono, session_start/WriteCaptureLine, LogFlushBestEffort,
 // EmitClTrace y marcador temprano proxy_attach) para evitar interleaving.
 std::mutex& CaptureFileMutex() noexcept;
+
+// Hotfix v0.10.8 (paridad Rust v0.10.8 Bloque 3): writer persistente de
+// capture.jsonl. Mantiene un unico FILE* abierto por logDir (bajo
+// CaptureFileMutex), escribe la linea completa con write_all equivalente y
+// hace flush por linea (durabilidad ante crash) sin CreateFileW/open/close ni
+// mkdir por linea. No comprueba capture_enabled: lo usan las trazas opt-in
+// (cl_trace / roots_trace) y el logging interno. Devuelve false si no hay
+// logDir o falla la escritura.
+bool WriteCaptureLine(const std::string& line) noexcept;
 
 // Resuelve rutas (logDir ya calculado por proxy.cpp) y guarda dumpEnabled.
 // Crea <logDir>, <logDir>\failed y <logDir>\shaders, y escribe de forma

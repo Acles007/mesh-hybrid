@@ -229,14 +229,65 @@ bool WriteFileSyncAtomic(const std::wstring& path, const char* data, size_t len)
     }
 }
 
+struct CaptureWriterState {
+    std::wstring path;
+    FILE* f = nullptr;
+};
+
+// Writer persistente process-lifetime (como LoggerState, no se destruye al
+// descargar el modulo). Debe usarse con CaptureFileMutex tomado.
+CaptureWriterState& CaptureW() {
+    static auto* w = new CaptureWriterState();
+    return *w;
+}
+
+void CloseCaptureWriterLocked() {
+    CaptureWriterState& w = CaptureW();
+    if (w.f) {
+        fflush(w.f);
+        fclose(w.f);
+        w.f = nullptr;
+    }
+    w.path.clear();
+}
+
+// Abre (si hace falta) <logDir>\capture.jsonl en append y devuelve el FILE*
+// persistente. Requiere CaptureFileMutex tomado. Reabre si logDir cambio.
+FILE* EnsureCaptureWriterLocked(const std::wstring& logDir) {
+    if (logDir.empty()) {
+        CloseCaptureWriterLocked();
+        return nullptr;
+    }
+    const std::wstring path = logDir + L"\\capture.jsonl";
+    CaptureWriterState& w = CaptureW();
+    if (w.f && w.path == path) return w.f;
+    CloseCaptureWriterLocked();
+    EnsureDirTreeW(logDir);
+    FILE* f = OpenAppend(path);
+    if (!f) return nullptr;
+    w.path = path;
+    w.f = f;
+    return f;
+}
+
+bool WriteAllToFile(FILE* f, const char* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        const size_t w = fwrite(data + off, 1, len - off, f);
+        if (w == 0) return false;
+        off += w;
+    }
+    return true;
+}
+
 bool AppendCaptureLineSync(const std::wstring& path, const std::string& line) {
+    (void)path;
     try {
         std::lock_guard<std::mutex> lk(CaptureFileMutex());
-        FILE* f = _wfsopen(path.c_str(), L"ab", _SH_DENYNO);
+        FILE* f = EnsureCaptureWriterLocked(LogDir());
         if (!f) return false;
-        const bool ok = line.empty() || fwrite(line.data(), 1, line.size(), f) == line.size();
+        const bool ok = line.empty() || WriteAllToFile(f, line.data(), line.size());
         fflush(f);
-        fclose(f);
         return ok;
     } catch (...) {
         return false;
@@ -284,7 +335,7 @@ void FlushLoop(LoggerState* st) {
         if (lines.empty() && !dropped) continue;
         {
             std::lock_guard<std::mutex> flk(CaptureFileMutex());
-            FILE* f = OpenAppend(st->capturePath);
+            FILE* f = EnsureCaptureWriterLocked(LogDir());
             if (!f) {
                 // no se puede escribir: desactivar para no acumular memoria
                 st->enabled.store(false);
@@ -302,12 +353,14 @@ void FlushLoop(LoggerState* st) {
                     const uint64_t du = (uint64_t)delta;
                     tUs = (du / fq) * 1000000ull + ((du % fq) * 1000000ull) / fq;
                 }
-                fprintf(f, "{\"time_us\":%llu,\"qpc\":%llu,\"type\":\"log_dropped\",\"count\":%llu}\n",
-                        (unsigned long long)tUs, (unsigned long long)qpc, (unsigned long long)dropped);
+                char buf[160];
+                const int n = std::snprintf(
+                    buf, sizeof buf, "{\"time_us\":%llu,\"qpc\":%llu,\"type\":\"log_dropped\",\"count\":%llu}\n",
+                    (unsigned long long)tUs, (unsigned long long)qpc, (unsigned long long)dropped);
+                if (n > 0 && n < static_cast<int>(sizeof buf)) WriteAllToFile(f, buf, static_cast<size_t>(n));
             }
-            for (const std::string& l : lines) fwrite(l.data(), 1, l.size(), f);
+            for (const std::string& l : lines) WriteAllToFile(f, l.data(), l.size());
             fflush(f);
-            fclose(f);
         }
     }
 }
@@ -392,6 +445,13 @@ bool LogInit(const std::wstring& logDir, bool dumpEnabled, bool deferred, const 
         st->logDir = logDir;
         st->dump.store(dumpEnabled);
         st->capture.store(captureEnabled || dumpEnabled);
+        // Cambio de directorio: cerrar el writer persistente anterior antes de
+        // (re)abrir o desactivar.
+        try {
+            std::lock_guard<std::mutex> capLk(CaptureFileMutex());
+            CloseCaptureWriterLocked();
+        } catch (...) {
+        }
         if (logDir.empty()) return false;
         if (!EnsureDirTreeW(logDir)) return false;
         const DWORD attrs = GetFileAttributesW(logDir.c_str());
@@ -689,7 +749,7 @@ void LogFlushBestEffort() noexcept {
         // mutex de captura, las lineas quedan en cola para el flusher.
         std::unique_lock<std::mutex> capLk(CaptureFileMutex(), std::try_to_lock);
         if (!capLk.owns_lock()) return;
-        FILE* f = OpenAppend(st->capturePath);
+        FILE* f = EnsureCaptureWriterLocked(LogDir());
         if (!f) return;
         if (st->droppedLines) {
             LARGE_INTEGER c;
@@ -702,13 +762,15 @@ void LogFlushBestEffort() noexcept {
                 const uint64_t du = static_cast<uint64_t>(delta);
                 tUs = (du / fq) * 1000000ull + ((du % fq) * 1000000ull) / fq;
             }
-            fprintf(f, "{\"time_us\":%llu,\"qpc\":%llu,\"type\":\"log_dropped\",\"count\":%llu}\n",
-                    static_cast<unsigned long long>(tUs), static_cast<unsigned long long>(qpc),
-                    static_cast<unsigned long long>(st->droppedLines));
+            char buf[160];
+            const int n = std::snprintf(
+                buf, sizeof buf, "{\"time_us\":%llu,\"qpc\":%llu,\"type\":\"log_dropped\",\"count\":%llu}\n",
+                static_cast<unsigned long long>(tUs), static_cast<unsigned long long>(qpc),
+                static_cast<unsigned long long>(st->droppedLines));
+            if (n > 0 && n < static_cast<int>(sizeof buf)) WriteAllToFile(f, buf, static_cast<size_t>(n));
         }
-        for (const std::string& l : st->lines) fwrite(l.data(), 1, l.size(), f);
+        for (const std::string& l : st->lines) WriteAllToFile(f, l.data(), l.size());
         fflush(f);
-        fclose(f);
         st->lines.clear();
         st->lineBytes = 0;
         st->droppedLines = 0;
@@ -763,6 +825,19 @@ size_t SnapshotRecentLines(char* outFlat, size_t stride, size_t maxLines) noexce
     return n;
 }
 
+bool WriteCaptureLine(const std::string& line) noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(CaptureFileMutex());
+        FILE* f = EnsureCaptureWriterLocked(LogDir());
+        if (!f) return false;
+        const bool ok = line.empty() || WriteAllToFile(f, line.data(), line.size());
+        fflush(f);
+        return ok;
+    } catch (...) {
+        return false;
+    }
+}
+
 void LogShutdown() {
     LoggerState* st = PeekState();
     if (!st) return;
@@ -775,6 +850,11 @@ void LogShutdown() {
     }
     if (haveThread && st->thread.get_id() != std::this_thread::get_id()) st->thread.join();
     st->enabled.store(false);
+    try {
+        std::lock_guard<std::mutex> lk(CaptureFileMutex());
+        CloseCaptureWriterLocked();
+    } catch (...) {
+    }
 }
 
 void LogShutdownNoJoin() {
@@ -786,6 +866,13 @@ void LogShutdownNoJoin() {
     st->enabled.store(false);
     st->stop.store(true);
     st->cv.notify_all();
+    // Best-effort: cerrar el writer persistente sin bloquear (si otro writer
+    // tiene el mutex de captura, el SO lo cerrara al terminar el proceso).
+    try {
+        std::unique_lock<std::mutex> capLk(CaptureFileMutex(), std::try_to_lock);
+        if (capLk.owns_lock()) CloseCaptureWriterLocked();
+    } catch (...) {
+    }
 }
 
 std::string JsonStr(const std::string& utf8) {

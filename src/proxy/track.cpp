@@ -111,25 +111,51 @@ std::atomic<int64_t> g_pendingDispatchCls{0};
 
 // -------------------------------------------------------- command list state --
 std::shared_mutex g_clMu;
-// shared_ptr: una expulsión concurrente nunca deja punteros colgantes en la
+// shared_ptr: una expulsion concurrente nunca deja punteros colgantes en la
 // hebra que estaba usando el estado (M5).
 std::unordered_map<void*, std::shared_ptr<ClState>> g_cl;
 std::deque<std::pair<void*, std::weak_ptr<ClState>>> g_clOrder;  // ventana FIFO
 uint64_t g_clEvictions = 0;
 
+// Hotfix v0.10.9 (Bloque 3, paridad Rust track.rs CL_MAP_GEN/LAST_CL):
+// cache thread-local de (cl, generacion, shared_ptr<ClState>) sin locks en el
+// hit. Se incrementa la generacion al eliminar/expulsar para que una direccion
+// reutilizada nunca reciba un estado obsoleto.
+std::atomic<uint64_t> g_clMapGen{1};
+struct ClTlsEntry {
+    void* cl = nullptr;
+    uint64_t gen = 0;
+    std::shared_ptr<ClState> state;
+};
+thread_local ClTlsEntry g_clTls;
+
+uint64_t ClMapGenNow() noexcept { return g_clMapGen.load(std::memory_order_acquire); }
+
+void ClTlsClearIf(void* cl) noexcept {
+    if (g_clTls.cl == cl) g_clTls = ClTlsEntry{};
+}
+
+void ClTlsPut(void* cl, const std::shared_ptr<ClState>& sp) noexcept {
+    g_clTls.cl = cl;
+    g_clTls.gen = ClMapGenNow();
+    g_clTls.state = sp;
+}
+
 std::shared_ptr<ClState> FindCl(void* cl) {
     if (!cl) return nullptr;
-    thread_local void* lastKey = nullptr;
-    thread_local std::weak_ptr<ClState> lastWeak;
-    if (lastKey == cl) {
-        if (auto sp = lastWeak.lock()) return sp;
-    }
+    const uint64_t gen = ClMapGenNow();
+    if (g_clTls.cl == cl && g_clTls.gen == gen && g_clTls.state) return g_clTls.state;
+    // Hotfix v0.10.9 (auditoria BAJO): no retener shared_ptr fuerte obsoleto
+    // en TLS cuando cambia la generacion, se consulta otra CL o el lookup falla.
+    if (g_clTls.cl != cl || g_clTls.gen != gen) g_clTls = ClTlsEntry{};
     std::shared_lock<std::shared_mutex> lk(g_clMu);
     auto it = g_cl.find(cl);
-    if (it == g_cl.end()) return nullptr;
+    if (it == g_cl.end()) {
+        g_clTls = ClTlsEntry{};
+        return nullptr;
+    }
     std::shared_ptr<ClState> sp = it->second;
-    lastKey = cl;
-    lastWeak = sp;
+    ClTlsPut(cl, sp);
     return sp;
 }
 
@@ -141,12 +167,18 @@ bool EvictClLocked() {
         if (it == g_cl.end()) continue;
         std::shared_ptr<ClState> locked = pr.second.lock();
         if (!locked || locked.get() != it->second.get()) continue;
+        void* evictedKey = it->first;
         g_cl.erase(it);
+        g_clMapGen.fetch_add(1, std::memory_order_acq_rel);
+        ClTlsClearIf(evictedKey);
         ++g_clEvictions;
         return true;
     }
     if (!g_cl.empty()) {
+        void* evictedKey = g_cl.begin()->first;
         g_cl.erase(g_cl.begin());
+        g_clMapGen.fetch_add(1, std::memory_order_acq_rel);
+        ClTlsClearIf(evictedKey);
         ++g_clEvictions;
         return true;
     }
@@ -170,9 +202,11 @@ std::shared_ptr<ClState> ClForWrite(void* cl, bool* evicted) {
             g_cl.emplace(cl, sp);
             g_clOrder.emplace_back(cl, std::weak_ptr<ClState>(sp));
             result = std::move(sp);
+            ClTlsPut(cl, result);
         }
     }
     if (evicted) *evicted = didEvict;
+    if (result) ClTlsPut(cl, result);
     if (didEvict) {
         // fuera de g_clMu: nunca anidar locks de datos con el de logger
         DiagLog("warn", "track: g_cl alcanzo el tope; comando list expulsado (FIFO)");
@@ -1050,20 +1084,36 @@ void ClState::emuDirtyReset() noexcept {
     emuBoundGfxRs = nullptr;
     emuBoundArgsVer = 0;
     emuBoundScratchVA = 0;
+    emuBoundGfxArgs.clear();
+    emuBoundCmpArgs.clear();
+    emuVariantCacheValid = false;
 }
 
 bool AnyEmuActive() noexcept {
     return g_activeEmuCls.load(std::memory_order_relaxed) > 0;
 }
 
-void SetEmuActive(ClState& s, bool active) noexcept {
-    if (active) {
-        // Red de seguridad (paridad Rust v0.10.7): activar emulacion marca
-        // ambos stages dirty aunque ya estuviera activa; los call sites
-        // refinan despues el flag concreto.
-        s.compute_state_dirty = true;
-        s.graphics_state_dirty = true;
+StageEmuFlags ClStageEmuFlags(void* cl) noexcept {
+    StageEmuFlags f{};
+    if (!cl) return f;
+    try {
+        auto s = FindClState(cl);
+        if (!s) return f;
+        f.graphics = s->graphics_state_dirty;
+        f.compute = s->compute_state_dirty;
+    } catch (...) {
     }
+    return f;
+}
+
+bool ClEmuGraphicsActive(void* cl) noexcept { return ClStageEmuFlags(cl).graphics; }
+bool ClEmuComputeActive(void* cl) noexcept { return ClStageEmuFlags(cl).compute; }
+
+void SetEmuActive(ClState& s, bool active) noexcept {
+    // Hotfix v0.10.9 (paridad Rust v0.10.9): los flags por etapa
+    // (`compute_state_dirty`/`graphics_state_dirty`) los marcan los sitios de
+    // mutacion concretos; activar emulacion no ensucia etapas intactas (un
+    // TopologyCache HIT solo toca graphics y nunca ensucia compute).
     if (s.emuActive == active) return;
     s.emuActive = active;
     if (active)
@@ -1097,7 +1147,9 @@ void OnCmdReset(void* cl, void* pso) {
         bool evicted = false;
         if (auto s = ClForWrite(cl, &evicted)) {
             s->fullReset(pso);
-            s->emuUploadReset();
+            // Hotfix v0.10.9: nueva grabacion = nueva generacion de owners
+            // scratch (el cleanup de OnClReset ya limpio los no enviados).
+            s->bumpScratchGen();
         }
         (void)evicted;
     } catch (...) {
@@ -1129,11 +1181,22 @@ void OnClEnhancedBarrier(void* cl) noexcept {
     } catch (...) {
     }
 }
+void ClearAllClTopoAccounting() noexcept {
+    try {
+        std::unique_lock<std::shared_mutex> lk(g_clMu);
+        for (auto& kv : g_cl) {
+            if (kv.second) kv.second->clearTopoKeys();
+        }
+    } catch (...) {
+    }
+}
 void OnCmdDestroyed(void* cl) noexcept {
     if (!cl) return;
     try {
         std::unique_lock<std::shared_mutex> lk(g_clMu);
         g_cl.erase(cl);
+        g_clMapGen.fetch_add(1, std::memory_order_acq_rel);
+        ClTlsClearIf(cl);
         // Limpia tambien la ventana FIFO para no dejar entradas pendientes de
         // este puntero (la reutilizacion de direccion queda protegida por id).
         for (auto it = g_clOrder.begin(); it != g_clOrder.end();) {
@@ -1167,10 +1230,12 @@ void OnCmdSetRootSignature(void* cl, bool graphics, void* rs) {
                 s->emuBoundGfxRs = nullptr;
                 s->emuBoundArgsVer = 0;
                 s->emuBoundOffValid = false;
+                s->emuBoundGfxArgs.clear();
             } else {
                 s->compute_state_dirty = false;
                 s->emuBoundComputeRs = nullptr;
                 s->emuBoundOffValid = false;
+                s->emuBoundCmpArgs.clear();
             }
             if (!s->graphics_state_dirty && !s->compute_state_dirty) {
                 SetEmuActive(*s, false);

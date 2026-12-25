@@ -108,12 +108,15 @@ void TestHitMiss() {
     Check(store.Get(kSrv) == nullptr, "deps_hash distinto (SRV distinta) => miss");
     Check(store.misses == 3, "total misses = 3");
 
-    // Reemplazo de clave existente no cuenta como eviction.
+    // Reemplazo de clave existente no cuenta como eviction; la instancia
+    // antigua se retira a pending hasta observar un fence completado.
     store.Insert(k1, 43u, {0x1000}, false, 1024, inv);
     uint32_t* v2 = store.Get(k1);
     Check(v2 != nullptr && *v2 == 43u, "reemplazo actualiza valor");
     Check(store.evictions == 0, "reemplazo no evicta");
-    Check(store.totalBytes() == 1024, "reemplazo conserva budget");
+    Check(store.pendingBytes() == 1024, "reemplazo retira instancia previa a pending");
+    Check(store.DrainReleased(0) == 1, "reemplazo: drain libera instancia previa");
+    Check(store.totalBytes() == 1024, "reemplazo conserva budget tras drain");
 }
 
 void TestInvalidations() {
@@ -126,10 +129,12 @@ void TestInvalidations() {
     store.Insert(kB, 2u, {0x5000}, false, 1024, inv);
     store.Insert(kTbl, 3u, {}, true, 1024, inv);
 
-    // CopyBufferRegion solapando 0x2000 invalida solo kA.
+    // CopyBufferRegion solapando 0x2000 invalida solo kA (retirada a pending:
+    // los bytes pendientes siguen contabilizados en totalBytes hasta drain).
     store.InvalidateVaRange(0x1800, 0x1000);
     Check(store.Get(kA) == nullptr, "InvalidateVaRange invalida kA");
-    Check(store.totalBytes() == 2048, "InvalidateVaRange libera solo kA");
+    Check(store.activeBytes() == 2048 && store.pendingBytes() == 1024,
+          "InvalidateVaRange retira solo kA a pending");
     uint32_t* vb = store.Get(kB);
     Check(vb != nullptr && *vb == 2u, "InvalidateVaRange conserva kB");
 
@@ -157,16 +162,21 @@ void TestInvalidations() {
     store.SyncGlobalInvalidations();
     Check(store.Get(kD) == nullptr, "NotifyResourceMutated(0) invalida todo");
 
-    // InvalidateAll directo.
+    // InvalidateAll directo (retira a pending; drain con fence 0 los libera).
     const TopologyCacheKey kE = MkKey(7, 4, 4, 70);
     store.Insert(kE, 7u, {}, false, 1024, CurrentInvSnapshot());
     store.InvalidateAll();
-    Check(store.empty() && store.totalBytes() == 0, "InvalidateAll vacia el store");
+    Check(store.empty() && store.len() == 0u, "InvalidateAll vacia el store activo");
+    Check(store.totalBytes() > 0u, "InvalidateAll conserva bytes pendientes hasta drain");
     Check(store.Get(kE) == nullptr, "InvalidateAll => miss");
+    (void)store.DrainReleased(0);
+    Check(store.totalBytes() == 0u, "InvalidateAll + DrainReleased(0) libera todo");
 }
 
 void TestLru() {
     TopoCacheStore<uint32_t> store(2048);
+    // Observar un fence completado 0: entradas nunca usadas ya son evictables.
+    store.DrainReleased(0);
     const InvSnapshot inv = CurrentInvSnapshot();
     const TopologyCacheKey k1 = MkKey(1, 1, 1, 1);
     const TopologyCacheKey k2 = MkKey(1, 2, 1, 1);
@@ -532,48 +542,318 @@ void TestSanitizeResolvedIndexCount() {
           "sanitize: None => max sin clamp");
 }
 
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.8 (paridad Rust v0.10.8 topo_cache.rs): retiro diferido por
+// last_used_fence/pending_uses, presupuesto activo+pendiente, puerta de
+// admision estricta y aislamiento por entry_id con misma key.
+// ---------------------------------------------------------------------------
+struct DropCounted {
+    std::shared_ptr<int> drops;
+    DropCounted() = default;
+    explicit DropCounted(std::shared_ptr<int> d) : drops(std::move(d)) {}
+    DropCounted(const DropCounted&) = default;
+    DropCounted& operator=(const DropCounted&) = default;
+    DropCounted(DropCounted&& o) noexcept : drops(std::move(o.drops)) { o.drops.reset(); }
+    DropCounted& operator=(DropCounted&& o) noexcept {
+        if (this != &o) {
+            drops = std::move(o.drops);
+            o.drops.reset();
+        }
+        return *this;
+    }
+    ~DropCounted() {
+        if (drops) ++(*drops);
+    }
+};
+
 void TestDeferredPendingRelease() {
     const InvSnapshot inv = CurrentInvSnapshot();
-    TopoCacheStore<uint32_t> store(2048);
-    store.SetRetireFence(11);
+    auto drops = std::make_shared<int>(0);
+    auto mk = [&]() { return DropCounted(drops); };
+    TopoCacheStore<DropCounted> store(4096);
     const TopologyCacheKey k1 = MkKey(301, 1, 1, 1);
     const TopologyCacheKey k2 = MkKey(301, 2, 1, 1);
     const TopologyCacheKey k3 = MkKey(301, 3, 1, 1);
     const TopologyCacheKey k4 = MkKey(301, 4, 1, 1);
-    store.Insert(k1, 1u, {0x1000}, false, 1024, inv);
-    store.Insert(k2, 2u, {0x2000}, false, 1024, inv);
+    const uint64_t id1 = store.Insert(k1, mk(), {0x1000}, false, 1024, inv);
+    store.MarkUsed(id1);
+    store.SealSubmission({{id1, 1}}, 11);
+    const uint64_t id2 = store.Insert(k2, mk(), {0x2000}, false, 1024, inv);
+    store.MarkUsed(id2);
+    store.SealSubmission({{id2, 1}}, 11);
     Check(store.PendingReleaseLen() == 0 && store.len() == 2, "deferred: estado inicial");
 
-    // Insertar k3 evicta k1 -> moving a pending (no se destruye aun).
-    store.Insert(k3, 3u, {}, false, 1024, inv);
-    Check(store.evictions == 1 && store.len() == 2 && store.totalBytes() == 2048,
-          "deferred: eviction conserva contadores");
-    Check(store.PendingReleaseLen() == 1, "deferred: eviction a pending");
+    // Invalidaciones retiran a pending sin destruir.
+    store.InvalidateVaRange(0x1000, 0x100);
+    Check(store.len() == 1 && store.PendingReleaseLen() == 1, "deferred: invalidate_va_range retira");
     Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{11u}, "deferred: min fence=11");
+    Check(*drops == 0, "deferred: invalidate no Drop");
+    store.InvalidatePso(301);
+    Check(store.len() == 0 && store.PendingReleaseLen() == 2, "deferred: invalidate_pso retira");
+    Check(*drops == 0, "deferred: invalidate_pso no Drop");
+
+    const uint64_t id3 = store.Insert(k3, mk(), {}, false, 1024, inv);
+    store.MarkUsed(id3);
+    store.SealSubmission({{id3, 1}}, 11);
+    store.InvalidateAll();
+    Check(store.PendingReleaseLen() == 3, "deferred: invalidate_all retira");
+    Check(*drops == 0, "deferred: invalidate_all no Drop");
 
     // Fence incompleto no libera.
-    Check(store.DrainReleased(10) == 0 && store.PendingReleaseLen() == 1,
-          "deferred: fence incompleto no libera");
+    Check(store.DrainReleased(10) == 0 && store.PendingReleaseLen() == 3, "deferred: fence incompleto no libera");
+    Check(*drops == 0, "deferred: fence incompleto no Drop");
 
-    // Invalidaciones tambien retiran en lugar de destruir.
-    store.InvalidateVaRange(0x2000, 0x100);
-    Check(store.PendingReleaseLen() == 2, "deferred: invalidate_va_range retira");
-    store.InvalidatePso(301);
-    Check(store.PendingReleaseLen() == 3, "deferred: invalidate_pso retira (k2+k3)");
-    Check(store.len() == 0, "deferred: sin entradas activas");
+    // Fence completado libera lo estampado <= 11.
+    Check(store.DrainReleased(11) == 3 && store.PendingReleaseLen() == 0, "deferred: fence completo libera");
+    Check(*drops == 3, "deferred: Drops exactos tras drain");
+    Check(store.pendingBytes() == 0 && store.totalBytes() == 0, "deferred: presupuesto a 0");
 
-    // Fence completado libera todo lo estampado <= 11.
-    Check(store.DrainReleased(11) == 3 && store.PendingReleaseLen() == 0,
-          "deferred: fence completo libera");
-
-    // Default retire_fence=UINT64_MAX retiene hasta ClearPendingRelease.
-    TopoCacheStore<uint32_t> hold(1024);
-    hold.Insert(k4, 4u, {}, false, 512, inv);
+    // Nunca sellada: retire fence = last_used_fence = 0; solo drain(0) libera.
+    TopoCacheStore<DropCounted> hold(1024);
+    hold.Insert(k4, mk(), {}, false, 512, inv);
     hold.InvalidateAll();
-    Check(hold.PendingReleaseLen() == 1, "deferred: invalidate_all retira");
-    Check(hold.DrainReleased(~0ull - 1ull) == 0, "deferred: UINT64_MAX retiene");
+    Check(hold.PendingReleaseLen() == 1, "deferred: invalidate_all retira hold");
+    Check(hold.PendingReleaseMinFence() == std::optional<uint64_t>{0u}, "deferred: min fence=0");
+    Check(*drops == 3, "deferred: hold no Drop aun");
+    Check(hold.DrainReleased(0) == 1 && *drops == 4, "deferred: drain(0) libera hold");
+    Check(hold.PendingReleaseLen() == 0, "deferred: hold drenado");
     hold.ClearPendingRelease();
-    Check(hold.PendingReleaseLen() == 0, "deferred: ClearPendingRelease libera");
+}
+
+void TestLruEvictionDefersDropUntilCompletedFence() {
+    const InvSnapshot inv = CurrentInvSnapshot();
+    auto drops = std::make_shared<int>(0);
+    auto mk = [&]() { return DropCounted(drops); };
+    TopoCacheStore<DropCounted> store(2048);
+    const TopologyCacheKey k1 = MkKey(401, 1, 1, 1);
+    const TopologyCacheKey k2 = MkKey(401, 2, 1, 1);
+    const TopologyCacheKey k3 = MkKey(401, 3, 1, 1);
+    const uint64_t id1 = store.Insert(k1, mk(), {}, false, 1024, inv);
+    store.MarkUsed(id1);
+    store.SealSubmission({{id1, 1}}, 21);
+    const uint64_t id2 = store.Insert(k2, mk(), {}, false, 1024, inv);
+    store.MarkUsed(id2);
+    store.SealSubmission({{id2, 1}}, 21);
+    Check(store.Get(k1) != nullptr, "lru deferred: touch k1 => k2 LRU");
+
+    // Sin fence completado no hay evictable: insercion rechazada conservadora.
+    Check(store.Insert(k3, mk(), {}, false, 1024, inv) == 0u, "lru deferred: rechazo sin fence");
+    Check(store.len() == 2 && store.pendingBytes() == 0, "lru deferred: estado intacto");
+    Check(*drops == 1, "lru deferred: solo el valor rechazado se destruyo por el llamador");
+
+    // drain(21): activas siguen activas pero ya seguras de evictar por LRU.
+    Check(store.DrainReleased(21) == 0, "lru deferred: drain no toca activas");
+    Check(store.Insert(k3, mk(), {}, false, 1024, inv) != 0u, "lru deferred: admite tras drain");
+    Check(store.evictions == 1 && *drops == 2, "lru deferred: k2 (LRU segura) liberada");
+    Check(store.len() == 2 && store.Get(k1) != nullptr && store.Get(k3) != nullptr,
+          "lru deferred: k1 conservada y k3 presente");
+    Check(store.totalBytes() == 2048, "lru deferred: total budget");
+}
+
+void TestRetiredEntryWithPendingUsesHeld() {
+    const InvSnapshot inv = CurrentInvSnapshot();
+    auto drops = std::make_shared<int>(0);
+    auto mk = [&]() { return DropCounted(drops); };
+    TopoCacheStore<DropCounted> store(4096);
+    const TopologyCacheKey k = MkKey(501, 9, 9, 7);
+    const uint64_t id = store.Insert(k, mk(), {0x3000}, false, 1024, inv);
+    store.MarkUsed(id);
+    store.InvalidatePso(501);
+    Check(store.len() == 0 && store.PendingReleaseLen() == 1, "pending uses: retirada");
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{~0ull}, "pending uses: MAX bloqueado");
+    Check(store.DrainReleased(~0ull - 1ull) == 0 && *drops == 0, "pending uses: no libera con usos");
+
+    store.SealSubmission({{id, 1}}, 33);
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{33u}, "pending uses: fence sellado");
+    Check(store.DrainReleased(32) == 0 && *drops == 0, "pending uses: incompleto no libera");
+    Check(store.DrainReleased(33) == 1 && *drops == 1, "pending uses: completa libera");
+    Check(store.pendingBytes() == 0, "pending uses: pending bytes 0");
+
+    // Ruta cancel (CL reset sin enviar) desbloquea a fence 0.
+    const TopologyCacheKey k2 = MkKey(502, 9, 9, 8);
+    const uint64_t id2 = store.Insert(k2, mk(), {}, false, 1024, inv);
+    store.MarkUsed(id2);
+    Check(store.ForceRetireId(id2, "cl_unsubmitted"), "cancel: force_retire_id retira activa");
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{~0ull}, "cancel: MAX");
+    store.CancelPendingUse(id2, 1);
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{0u}, "cancel: fence 0");
+    Check(store.DrainReleased(0) == 1 && *drops == 2, "cancel: drain libera");
+}
+
+void TestBudgetCountsPendingAndHoldRetired() {
+    const InvSnapshot inv = CurrentInvSnapshot();
+    auto drops = std::make_shared<int>(0);
+    auto mk = [&]() { return DropCounted(drops); };
+    TopoCacheStore<DropCounted> store(2048);
+    const TopologyCacheKey k1 = MkKey(601, 1, 1, 1);
+    const TopologyCacheKey k2 = MkKey(601, 2, 1, 1);
+    const TopologyCacheKey k3 = MkKey(601, 3, 1, 1);
+    const uint64_t id1 = store.Insert(k1, mk(), {}, false, 1024, inv);
+    store.MarkUsed(id1);
+    store.SealSubmission({{id1, 1}}, 7);
+    store.Insert(k2, mk(), {}, false, 1024, inv);
+    store.InvalidateAll();
+    Check(store.activeBytes() == 0 && store.pendingBytes() == 2048 && store.totalBytes() == 2048,
+          "budget pending: 2048 pendientes");
+    Check(store.Insert(k3, mk(), {}, false, 1024, inv) == 0u, "budget pending: rechaza con presupuesto lleno");
+    Check(store.len() == 0 && *drops == 1, "budget pending: rechazo conservador");
+    Check(store.DrainReleased(7) == 2 && store.pendingBytes() == 0 && store.totalBytes() == 0,
+          "budget pending: drain libera pendientes");
+    Check(*drops == 3, "budget pending: drops");
+    Check(store.Insert(k3, mk(), {}, false, 1024, inv) != 0u && store.totalBytes() == 1024,
+          "budget pending: admite tras drenar");
+
+    // hold_retired mantiene valor no insertado vivo (pending=1, fence MAX).
+    const TopologyCacheKey kh = MkKey(601, 4, 1, 1);
+    const uint64_t hid = store.HoldRetired(kh, mk(), 1024);
+    Check(hid != 0 && store.PendingReleaseLen() == 1, "hold_retired: id y pending");
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{~0ull}, "hold_retired: MAX");
+    Check(store.DrainReleased(~0ull - 1ull) == 0, "hold_retired: no libera");
+    store.SealSubmission({{hid, 1}}, 9);
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{9u}, "hold_retired: fence 9");
+    Check(store.DrainReleased(9) == 1 && *drops == 4, "hold_retired: libera tras seal+drain");
+}
+
+void TestVramBudgetAdmissionGateIsStrict() {
+    const InvSnapshot inv = CurrentInvSnapshot();
+    auto drops = std::make_shared<int>(0);
+    auto mk = [&]() { return DropCounted(drops); };
+    TopoCacheStore<DropCounted> store(2048);
+    const TopologyCacheKey k1 = MkKey(801, 1, 1, 1);
+    const TopologyCacheKey k2 = MkKey(801, 2, 1, 1);
+    const uint64_t id1 = store.Insert(k1, mk(), {0x1000}, false, 1024, inv);
+    store.MarkUsed(id1);
+    store.SealSubmission({{id1, 1}}, 21);
+    const uint64_t id2 = store.Insert(k2, mk(), {0x2000}, false, 1024, inv);
+    store.MarkUsed(id2);
+    store.SealSubmission({{id2, 1}}, 21);
+    Check(store.ContainsActive(k1) && store.ActiveIsTableIndependent(k1), "gate: contains/table_independent");
+    Check(!store.CanAdmitBatch({}, 1024), "gate: sin fence completado no admite");
+    Check(store.DrainReleased(21) == 0, "gate: drain activas no libera");
+    Check(store.CanAdmitBatch({k1}, 1024), "gate: k2 evictable");
+    Check(!store.CanAdmitBatch({k1, k2}, 1024), "gate: touched no reclamable");
+    Check(!store.CanAdmitBatch({}, 2049), "gate: entrada > max rechazada");
+    // Retirar k2 a pending (sigue contabilizado); solo k1 evictable.
+    store.InvalidateVaRange(0x2000, 1);
+    Check(store.pendingBytes() == 1024, "gate: k2 pendiente");
+    Check(store.CanAdmitBatch({}, 1024), "gate: k1 evictable con pending");
+    Check(!store.CanAdmitBatch({k1}, 1024), "gate: touched + pending bloquea");
+    Check(!store.CanAdmitBatch({}, 1025), "gate: pending + new > cap");
+    const uint64_t id3 = store.Insert(MkKey(801, 3, 1, 1), mk(), {}, false, 1024, inv);
+    Check(id3 != 0 && store.totalBytes() <= 2048, "gate: insert admitido dentro de presupuesto");
+}
+
+void TestSameKeyInstancesCancelIsolated() {
+    const InvSnapshot inv = CurrentInvSnapshot();
+    auto drops = std::make_shared<int>(0);
+    auto mk = [&]() { return DropCounted(drops); };
+    TopoCacheStore<DropCounted> store(4096);
+    const TopologyCacheKey k = MkKey(701, 9, 9, 123);
+    const uint64_t e1 = store.Insert(k, mk(), {}, false, 1024, inv);
+    store.MarkUsed(e1);
+    Check(e1 != 0, "iso cancel: e1");
+    store.InvalidateAll();
+    Check(store.len() == 0 && store.PendingReleaseLen() == 1, "iso cancel: e1 retirada");
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{~0ull}, "iso cancel: e1 MAX");
+
+    const uint64_t e2 = store.Insert(k, mk(), {}, false, 1024, inv);
+    Check(e2 != e1, "iso cancel: ids distintos");
+    store.MarkUsed(e2);
+    Check(store.len() == 1 && *drops == 0, "iso cancel: e2 activa");
+
+    Check(!store.ForceRetireId(e1, "cl1_unsubmitted"), "iso cancel: force e1 ya no activa");
+    store.CancelPendingUse(e1, 1);
+    Check(store.len() == 1 && store.Get(k) != nullptr, "iso cancel: e2 intacta");
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{0u}, "iso cancel: e1 fence 0");
+    Check(store.DrainReleased(0) == 1 && *drops == 1, "iso cancel: solo e1 liberada");
+    Check(store.len() == 1 && store.PendingReleaseLen() == 0, "iso cancel: e2 activa sigue");
+
+    store.InvalidateAll();
+    Check(store.PendingReleaseLen() == 1 &&
+              store.PendingReleaseMinFence() == std::optional<uint64_t>{~0ull},
+          "iso cancel: e2 bloqueada por uso pendiente");
+    Check(store.DrainReleased(~0ull - 1ull) == 0 && *drops == 1, "iso cancel: no libera e2");
+    store.SealSubmission({{e2, 1}}, 77);
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{77u}, "iso cancel: e2 fence 77");
+    Check(store.DrainReleased(76) == 0 && *drops == 1, "iso cancel: incompleto");
+    Check(store.DrainReleased(77) == 1 && *drops == 2, "iso cancel: e2 liberada");
+}
+
+void TestSameKeyInstancesSealIsolated() {
+    const InvSnapshot inv = CurrentInvSnapshot();
+    auto drops = std::make_shared<int>(0);
+    auto mk = [&]() { return DropCounted(drops); };
+    TopoCacheStore<DropCounted> store(4096);
+    const TopologyCacheKey k = MkKey(702, 4, 1, 55);
+    const uint64_t e1 = store.Insert(k, mk(), {}, false, 1024, inv);
+    store.MarkUsed(e1);
+    store.InvalidateAll();
+    const uint64_t e2 = store.Insert(k, mk(), {}, false, 1024, inv);
+    Check(e2 != e1, "iso seal: ids distintos");
+    store.MarkUsed(e2);
+    Check(*drops == 0, "iso seal: sin drops");
+    store.SealSubmission({{e1, 1}}, 11);
+    store.InvalidateAll();
+    Check(store.PendingReleaseLen() == 2, "iso seal: 2 pendientes");
+    Check(store.DrainReleased(11) == 1 && *drops == 1, "iso seal: libera solo e1");
+    Check(store.PendingReleaseLen() == 1 &&
+              store.PendingReleaseMinFence() == std::optional<uint64_t>{~0ull},
+          "iso seal: e2 sigue MAX");
+    store.SealSubmission({{e2, 1}}, 12);
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{12u}, "iso seal: e2 fence 12");
+    Check(store.DrainReleased(11) == 0 && *drops == 1, "iso seal: e2 no libera con 11");
+    Check(store.DrainReleased(12) == 1 && *drops == 2, "iso seal: e2 libera con 12");
+}
+
+void TestSameKeyHeldAndActiveIsolated() {
+    const InvSnapshot inv = CurrentInvSnapshot();
+    auto drops = std::make_shared<int>(0);
+    auto mk = [&]() { return DropCounted(drops); };
+    TopoCacheStore<DropCounted> store(2048);
+    const TopologyCacheKey k = MkKey(703, 2, 2, 99);
+    const uint64_t e1 = store.Insert(k, mk(), {}, false, 1024, inv);
+    store.MarkUsed(e1);
+    store.InvalidateAll();
+    const uint64_t e2 = store.Insert(k, mk(), {}, false, 1024, inv);
+    Check(e2 != e1, "iso held: ids distintos e2");
+    store.MarkUsed(e2);
+    store.InvalidateAll();
+    Check(store.PendingReleaseLen() == 2, "iso held: 2 pendientes");
+
+    const auto deferred = store.InsertOrDefer(k, mk(), {}, false, 1024, inv);
+    const uint64_t e3 = deferred.first;
+    Check(!deferred.second && e3 != e1 && e3 != e2, "iso held: e3 diferida con id propio");
+    Check(store.PendingReleaseLen() == 3 && store.len() == 0 && *drops == 0, "iso held: 3 pendientes");
+    store.CancelPendingUse(e1, 1);
+    Check(store.DrainReleased(0) == 1 && *drops == 1, "iso held: solo e1 cancelada libera");
+    Check(store.PendingReleaseLen() == 2, "iso held: e2/e3 siguen");
+    store.SealSubmission({{e2, 1}}, 5);
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{5u}, "iso held: min 5");
+    Check(store.DrainReleased(12) == 1 && *drops == 2, "iso held: solo e2 libera");
+    Check(store.PendingReleaseLen() == 1 &&
+              store.PendingReleaseMinFence() == std::optional<uint64_t>{~0ull},
+          "iso held: e3 sigue MAX");
+    store.SealSubmission({{e3, 1}}, 6);
+    Check(store.PendingReleaseMinFence() == std::optional<uint64_t>{6u}, "iso held: e3 fence 6");
+    Check(store.DrainReleased(5) == 0 && store.DrainReleased(6) == 1 && *drops == 3,
+          "iso held: e3 libera con 6");
+
+    // Fase 2: held y activa coexisten con la misma key; cancel/seal de held
+    // no afecta a la activa.
+    TopoCacheStore<DropCounted> store2(4096);
+    const uint64_t held = store2.HoldRetired(k, mk(), 1024);
+    const uint64_t active = store2.Insert(k, mk(), {}, false, 1024, inv);
+    Check(held != active, "iso held: ids held/active");
+    store2.MarkUsed(active);
+    auto got = store2.GetMutWithId(k);
+    Check(got.first == active && got.second != nullptr, "iso held: get_mut_with_id activa");
+    store2.SealSubmission({{held, 1}}, 9);
+    Check(store2.DrainReleased(9) == 1 && *drops == 4, "iso held: held libera con 9");
+    Check(store2.Get(k) != nullptr && store2.len() == 1, "iso held: activa preservada");
+    Check(store2.ForceRetireId(active, "test_retire"), "iso held: force activa");
+    Check(store2.PendingReleaseMinFence() == std::optional<uint64_t>{~0ull}, "iso held: activa MAX");
+    store2.SealSubmission({{active, 1}}, 10);
+    Check(store2.DrainReleased(10) == 1 && *drops == 5, "iso held: activa libera con 10");
 }
 
 void TestTrackClStateCloseAndEnhancedBarriers() {
@@ -640,7 +920,24 @@ void TestTrackClStateCloseAndEnhancedBarriers() {
         track::OnCmdReset(cl, nullptr);
         Check(s && !s->enhancedBarriersSeen, "track eb: reset limpia flag");
         track::OnClEnhancedBarrier(cl);
-        if (s) s->emuUploadReset();
+        if (s) {
+            using namespace mh::emu;
+            TopologyCacheKey key{};
+            key.psoKey = 77;
+            Check(s->noteTopoUsed(key, 501), "track topo: primer uso");
+            Check(!s->noteTopoUsed(key, 501), "track topo: uso repetido no duplica");
+            Check(s->topoUsed.size() == 1 && s->topoUsedCount(501) == 2, "track topo: counts por id");
+            Check(s->noteTopoUsed(key, 502) && s->topoUsed.size() == 2, "track topo: segundo id");
+            s->noteTopoCreated(key, 502);
+            s->noteTopoCreated(key, 502);
+            Check(s->topoCreated.size() == 1, "track topo: created dedup por id");
+            s->fullReset(nullptr);
+            Check(s->topoUsed.size() == 2, "track topo: fullReset conserva topo keys");
+            s->emuUploadReset();
+            Check(s->topoUsed.empty() && s->topoUsedCounts.empty() && s->topoCreated.empty() &&
+                      s->topoUsedSet.empty() && s->topoCreatedSet.empty(),
+                  "track topo: emuUploadReset limpia contabilidad");
+        }
         Check(s && !s->enhancedBarriersSeen, "track eb: emuUploadReset limpia flag");
         track::OnCmdDestroyed(cl);
     }
@@ -676,6 +973,13 @@ int test_hito9_topo_cache_main() {
     TestPlanTopoMiss();
     TestSanitizeResolvedIndexCount();
     TestDeferredPendingRelease();
+    TestLruEvictionDefersDropUntilCompletedFence();
+    TestRetiredEntryWithPendingUsesHeld();
+    TestBudgetCountsPendingAndHoldRetired();
+    TestVramBudgetAdmissionGateIsStrict();
+    TestSameKeyInstancesCancelIsolated();
+    TestSameKeyInstancesSealIsolated();
+    TestSameKeyHeldAndActiveIsolated();
     TestTrackClStateCloseAndEnhancedBarriers();
     TestCompactHlslString();
     if (g_failures) {

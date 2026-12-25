@@ -737,6 +737,7 @@ void RunScenario(ID3D12Device* dev, ID3D12Device2* dev2, ID3D12CommandQueue* que
                  ID3D12RootSignature* hostCsRs, ID3D12RootSignature* hostGfxRs, const ShaderSet& shaders,
                  const std::wstring& logDir, ScenarioKind kind, bool expectTopologyPath, bool expectCompactor) {
     const char* label = KindLabel(kind);
+    const bool tier0Force = mh::emu::Tier0EnabledForTest();
     const mh::emu::EmuClOps cops = ClOps();
 
     // --- PSOs --------------------------------------------------------------
@@ -899,7 +900,11 @@ void RunScenario(ID3D12Device* dev, ID3D12Device2* dev2, ID3D12CommandQueue* que
         auto s = mh::track::FindClState(cl);
         CheckS(s != nullptr, std::string(label) + ": ClState presente");
         if (!s) return;
-        CheckS(s->compute_state_dirty, std::string(label) + ": compute dirty tras DispatchMesh");
+        if (tier0Force) {
+            CheckS(!s->compute_state_dirty, std::string(label) + ": Tier-0 no ensucia compute");
+        } else {
+            CheckS(s->compute_state_dirty, std::string(label) + ": compute dirty tras DispatchMesh");
+        }
         CheckS(s->graphics_state_dirty, std::string(label) + ": graphics dirty tras DispatchMesh");
         CheckS(s->emuActive, std::string(label) + ": emuActive tras DispatchMesh");
     }
@@ -913,7 +918,9 @@ void RunScenario(ID3D12Device* dev, ID3D12Device2* dev2, ID3D12CommandQueue* que
         CheckS(s && s->emuActive, std::string(label) + ": emuActive se conserva con graphics dirty");
         CheckS(s && s->cmp.rs == static_cast<void*>(hostCsRs), std::string(label) + ": host compute RS restaurado");
         CheckS(s && s->emuBoundComputeRs == nullptr, std::string(label) + ": emuBoundComputeRs limpio");
-        CheckS(s && !s->emuBoundOffValid, std::string(label) + ": emuBoundOffValid limpio (compute)");
+        if (!tier0Force) {
+            CheckS(s && !s->emuBoundOffValid, std::string(label) + ": emuBoundOffValid limpio (compute)");
+        }
     }
     for (UINT idx : {4u, 5u, 7u}) {
         BindOneParam(cl, false, idx, plan[idx], gpuStart, gpuInc, dataVa);
@@ -1039,6 +1046,7 @@ void RunScenario(ID3D12Device* dev, ID3D12Device2* dev2, ID3D12CommandQueue* que
     const std::vector<size_t> posRc = TraceEventPositions(traceNew, "restore_compute");
     const std::vector<size_t> posRg = TraceEventPositions(traceNew, "restore_graphics");
 
+    if (!tier0Force) {
     CheckS(!posEmuCs.empty() && !posEmuGfx.empty(),
            std::string(label) + ": trazas emu_cs_rs/emu_gfx_rs presentes");
     CheckS(!posRc.empty() && !posRg.empty(), std::string(label) + ": trazas restore_compute/graphics presentes");
@@ -1105,16 +1113,22 @@ void RunScenario(ID3D12Device* dev, ID3D12Device2* dev2, ID3D12CommandQueue* que
         }
     }
 
-    if (expectTopologyPath) {
-        CheckS(captureAfter.find("topo_cache=miss") != std::string::npos,
-               std::string(label) + ": ruta TopologyCache miss ejercitada");
     } else {
-        CheckS(captureAfter.find("DispatchMesh emulado variant=FAST") != std::string::npos,
-               std::string(label) + ": ruta FAST generica ejercitada");
+        CheckS(captureAfter.find("DispatchMesh emulado variant=TIER0") != std::string::npos,
+               std::string(label) + ": ruta Tier-0 directa (force) ejercitada");
     }
-    if (expectCompactor) {
-        CheckS(captureAfter.find("compact=true") != std::string::npos,
-               std::string(label) + ": ruta miss compact=true ejercitada");
+    if (!tier0Force) {
+        if (expectTopologyPath) {
+            CheckS(captureAfter.find("topo_cache=miss") != std::string::npos,
+                   std::string(label) + ": ruta TopologyCache miss ejercitada");
+        } else {
+            CheckS(captureAfter.find("DispatchMesh emulado variant=FAST") != std::string::npos,
+                   std::string(label) + ": ruta FAST generica ejercitada");
+        }
+        if (expectCompactor) {
+            CheckS(captureAfter.find("compact=true") != std::string::npos,
+                   std::string(label) + ": ruta miss compact=true ejercitada");
+        }
     }
     CheckS(captureAfter.find("driver_pso_failure") == std::string::npos,
            std::string(label) + ": sin driver_pso_failure inesperado");

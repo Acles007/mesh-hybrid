@@ -848,12 +848,19 @@ int test_v0105_gpu_topo_debug_layer_main() {
                 capture = ReadAllFile(logDir + L"\\capture.jsonl");
                 capText = capture.c_str();
             }
-            Check(capture.find("topo_cache=miss compact=true bytes=100608") != std::string::npos,
-                  "GPU (b): capture registra miss forense bytes=100608");
-            Check(capture.find("topo_cache=hit compact=true") != std::string::npos,
-                  "GPU (b): capture registra hit (validacion + pendingRb promocionado)");
-            Check(capture.find("TopologyCache omitido (enhanced_barriers)") != std::string::npos,
-                  "GPU (b): capture registra fail-safe enhanced_barriers");
+            if (mh::emu::Tier0EnabledForTest()) {
+                // Con MESH_HYBRID_TIER0=force la ruta directa Tier-0 sustituye a
+                // FAST/TopologyCache; se valida que la emulacion sigue siendo OK.
+                Check(capture.find("variant=TIER0") != std::string::npos,
+                      "GPU (b): capture registra ruta Tier-0 directa (force)");
+            } else {
+                Check(capture.find("topo_cache=miss compact=true bytes=100608") != std::string::npos,
+                      "GPU (b): capture registra miss forense bytes=100608");
+                Check(capture.find("topo_cache=hit compact=true") != std::string::npos,
+                      "GPU (b): capture registra hit (validacion + pendingRb promocionado)");
+                Check(capture.find("TopologyCache omitido (enhanced_barriers)") != std::string::npos,
+                      "GPU (b): capture registra fail-safe enhanced_barriers");
+            }
             Check(capture.find("driver_pso_failure") == std::string::npos,
                   "GPU (b): sin driver_pso_failure inesperado");
             (void)capText;

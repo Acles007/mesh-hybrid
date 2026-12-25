@@ -97,7 +97,18 @@ bool TopoCacheEnabledFromEnv(const char* val) noexcept {
     return true;
 }
 
+namespace {
+std::atomic<int> g_topoCacheEnabledOverride{-1};
+}
+
+void SetTopoCacheEnabledOverrideForTest(int value) noexcept {
+    g_topoCacheEnabledOverride.store(value < 0 ? -1 : (value == 0 ? 0 : 1), std::memory_order_release);
+}
+
 bool TopoCacheEnabled() noexcept {
+    const int ov = g_topoCacheEnabledOverride.load(std::memory_order_acquire);
+    if (ov == 1) return true;
+    if (ov == 0) return false;
     static const bool enabled = []() noexcept -> bool {
         char buf[64]{};
         const DWORD n = GetEnvironmentVariableA("MESH_HYBRID_TOPO_CACHE", buf, static_cast<DWORD>(sizeof(buf)));

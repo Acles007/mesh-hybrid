@@ -9,6 +9,7 @@
 
 #include <d3d12.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -125,24 +126,8 @@ struct TopoDeps {
 TopoDeps ResolveTopoDeps(const mh::dxil::StaticTopologyInfo& info, const std::vector<RsParamLayout>& rsParams);
 
 // ---------------------------------------------------------------------------
-// Cache key & hashing
+// Cache key hash (TopologyCacheKey definido en track.h para ClState)
 // ---------------------------------------------------------------------------
-struct TopologyCacheKey {
-    uint64_t psoKey = 0;
-    uint32_t ox = 0;
-    uint32_t oy = 0;
-    uint32_t oz = 0;
-    uint32_t nx = 0;
-    uint32_t ny = 0;
-    uint32_t nz = 0;
-    uint64_t depsHash = 0;
-
-    bool operator==(const TopologyCacheKey& o) const noexcept {
-        return psoKey == o.psoKey && ox == o.ox && oy == o.oy && oz == o.oz && nx == o.nx && ny == o.ny &&
-               nz == o.nz && depsHash == o.depsHash;
-    }
-};
-
 struct TopologyCacheKeyHash {
     size_t operator()(const TopologyCacheKey& k) const noexcept;
 };
@@ -184,11 +169,23 @@ void DrainPendingInvalidations(std::vector<std::pair<uint64_t, uint64_t>>* range
 }  // namespace topo_detail
 
 // ---------------------------------------------------------------------------
-// TopoCacheStore<V> generico (LRU + invalidacion, sin GPU, testeable)
+// TopoCacheStore<V> generico (retiro diferido por fence por entrada, sin GPU)
 // ---------------------------------------------------------------------------
+// Paridad con Rust topo_cache.rs v0.10.8+:
+//  - entry_id monotono por instancia (0 nunca asignado), nunca reutilizado.
+//  - Por entrada: last_used_fence y pending_uses. Las operaciones de uso/retiro
+//    se indexan por entry_id, nunca por key (dos instancias con la misma key
+//    coexisten: retirada + reinsertada activa/retenida).
+//  - pending_release almacena {id, value, last_used_fence, fence, pending_uses,
+//    byte_size} (sin key) y contabiliza bytes pendientes en total_bytes()
+//    (presupuesto activo + pendiente).
+//  - Eviccion/invalidaciones retiran a pending release sin destruir hasta que
+//    drain_released(completed) observe fence != UINT64_MAX && pending_uses == 0
+//    && fence <= completed.
 template <typename V>
 class TopoCacheStore {
     struct Entry {
+        uint64_t id = 0;
         V value;
         std::vector<uint64_t> trackedVas;
         bool hasTableDep = false;
@@ -196,29 +193,79 @@ class TopoCacheStore {
         uint64_t createdTableBufGen = 0;
         uint64_t byteSize = 0;
         uint64_t lastUsedTick = 0;
+        uint64_t lastUsedFence = 0;
+        uint32_t pendingUses = 0;
+    };
+
+    struct PendingRelease {
+        uint64_t id = 0;
+        V value;
+        uint64_t lastUsedFence = 0;
+        uint64_t fence = ~0ull;
+        uint32_t pendingUses = 0;
+        uint64_t byteSize = 0;
     };
 
     static uint64_t SatAdd(uint64_t a, uint64_t b) noexcept {
         return (a > ~0ull - b) ? ~0ull : a + b;
     }
     static uint64_t SatSub(uint64_t a, uint64_t b) noexcept { return (a < b) ? 0ull : a - b; }
+    static uint32_t SatSub32(uint32_t a, uint32_t b) noexcept { return (a < b) ? 0u : a - b; }
+    static uint32_t SatAdd32(uint32_t a, uint32_t b) noexcept {
+        return (a > 0xFFFFFFFFu - b) ? 0xFFFFFFFFu : a + b;
+    }
+
+    struct InsertOutcome {
+        uint64_t id = 0;
+        bool inserted = false;
+    };
 
     std::unordered_map<TopologyCacheKey, Entry, TopologyCacheKeyHash> entries_;
-    // Valores retirados esperando que la GPU complete antes de soltar recursos
-    // COM (evita UAF/hang al evictar/invalidar). Cada uno guarda el fence value
-    // que debe completarse primero.
-    std::vector<std::pair<V, uint64_t>> pendingRelease_;
-    // Fence value estampado en los valores retirados desde ahora.
-    // UINT64_MAX = retener hasta reset/teardown (sin fence de dispositivo util).
-    uint64_t retireFence_ = ~0ull;
+    std::vector<PendingRelease> pendingRelease_;
+    uint64_t nextId_ = 0;
     uint64_t maxBytes_ = kMinTopoEntryBytes;
-    uint64_t totalBytes_ = 0;
+    uint64_t activeBytes_ = 0;
+    uint64_t pendingBytes_ = 0;
+    // Highest completed fence observed through DrainReleased. Antes del primer
+    // drain no hay valor: ninguna entrada es evictable sin observacion explicita.
+    std::optional<uint64_t> lastCompletedFence_;
     uint64_t tick_ = 0;
     uint64_t seenAllGen_ = 0;
     uint64_t seenPendingSeq_ = 0;
 
-    // Mueve un valor retirado del mapa a la cola de liberacion diferida.
-    void RetireValue(V&& v) { pendingRelease_.emplace_back(std::move(v), retireFence_); }
+    uint64_t AllocId() noexcept {
+        for (;;) {
+            ++nextId_;
+            if (nextId_ != 0) return nextId_;
+        }
+    }
+
+    static bool EntrySafeToDrop(const std::optional<uint64_t>& lastCompleted, const Entry& e) noexcept {
+        return e.pendingUses == 0 && e.lastUsedFence != ~0ull && lastCompleted.has_value() &&
+               e.lastUsedFence <= *lastCompleted;
+    }
+
+    void RetireValue(uint64_t id, V&& value, uint64_t byteSize, uint64_t lastUsedFence,
+                     uint32_t pendingUses) {
+        const uint64_t fence = pendingUses > 0 ? ~0ull : lastUsedFence;
+        pendingRelease_.push_back(
+            PendingRelease{id, std::move(value), lastUsedFence, fence, pendingUses, byteSize});
+        pendingBytes_ = SatAdd(pendingBytes_, byteSize);
+    }
+
+    bool RemoveActiveToPending(const TopologyCacheKey& key) {
+        auto it = entries_.find(key);
+        if (it == entries_.end()) return false;
+        const uint64_t id = it->second.id;
+        const uint64_t byteSize = it->second.byteSize;
+        const uint64_t lastUsedFence = it->second.lastUsedFence;
+        const uint32_t pendingUses = it->second.pendingUses;
+        V value = std::move(it->second.value);
+        entries_.erase(it);
+        activeBytes_ = SatSub(activeBytes_, byteSize);
+        RetireValue(id, std::move(value), byteSize, lastUsedFence, pendingUses);
+        return true;
+    }
 
 public:
     uint64_t hits = 0;
@@ -237,38 +284,129 @@ public:
 
     size_t len() const noexcept { return entries_.size(); }
     bool empty() const noexcept { return entries_.empty(); }
-    uint64_t totalBytes() const noexcept { return totalBytes_; }
+    uint64_t totalBytes() const noexcept { return SatAdd(activeBytes_, pendingBytes_); }
     uint64_t maxBytes() const noexcept { return maxBytes_; }
-
-    // Fence value estampado en los valores retirados desde ahora. El motor lo
-    // fija al siguiente fence de submission para no destruir recursos aun en
-    // vuelo. `max(1)` por paridad Rust (0 no es un fence valido).
-    void SetRetireFence(uint64_t fence) noexcept { retireFence_ = fence < 1ull ? 1ull : fence; }
-
-    // Numero de valores retirados esperando finalizacion de GPU.
+    uint64_t activeBytes() const noexcept { return activeBytes_; }
+    uint64_t pendingBytes() const noexcept { return pendingBytes_; }
     size_t PendingReleaseLen() const noexcept { return pendingRelease_.size(); }
 
     // Menor fence entre los valores retirados (diagnostico/tests).
     std::optional<uint64_t> PendingReleaseMinFence() const noexcept {
         std::optional<uint64_t> m;
         for (const auto& p : pendingRelease_) {
-            if (!m.has_value() || p.second < *m) m = p.second;
+            if (!m.has_value() || p.fence < *m) m = p.fence;
         }
         return m;
     }
 
-    // Libera los valores retirados cuyo fence ya completo (fence <= completed).
-    // Los estampados UINT64_MAX se conservan hasta ClearPendingRelease().
+    // Incrementa pending_uses en la instancia exacta `id` (activa o retirada).
+    // No-op si `id` es desconocido.
+    void MarkUsed(uint64_t id) {
+        if (id == 0) return;
+        for (auto& kv : entries_) {
+            if (kv.second.id == id) {
+                kv.second.pendingUses = SatAdd32(kv.second.pendingUses, 1u);
+            }
+        }
+        for (auto& p : pendingRelease_) {
+            if (p.id == id) {
+                p.pendingUses = SatAdd32(p.pendingUses, 1u);
+                p.fence = ~0ull;
+            }
+        }
+    }
+
+    // Sella una submission: para cada (entry_id, use_count) decrementa
+    // pending_uses de esa instancia exacta y actualiza
+    // last_used_fence = max(last_used_fence, fence). Una entrada retirada
+    // bloqueada en UINT64_MAX pasa a liberable cuando llega a 0 usos.
+    void SealSubmission(const std::vector<std::pair<uint64_t, uint32_t>>& uses, uint64_t fence) {
+        const uint64_t f = fence < 1ull ? 1ull : fence;
+        for (const auto& uc : uses) {
+            const uint64_t id = uc.first;
+            const uint32_t count = uc.second;
+            if (id == 0 || count == 0) continue;
+            for (auto& kv : entries_) {
+                if (kv.second.id == id) {
+                    if (f > kv.second.lastUsedFence) kv.second.lastUsedFence = f;
+                    kv.second.pendingUses = SatSub32(kv.second.pendingUses, count);
+                }
+            }
+            for (auto& p : pendingRelease_) {
+                if (p.id == id) {
+                    if (f > p.lastUsedFence) p.lastUsedFence = f;
+                    p.pendingUses = SatSub32(p.pendingUses, count);
+                    if (p.fence == ~0ull && p.pendingUses == 0) p.fence = p.lastUsedFence;
+                }
+            }
+        }
+    }
+
+    // Cancela `count` usos pendientes de la instancia exacta `id` (CL reseteada
+    // sin enviar). Si retirada llega a 0 usos su fence pasa a last_used_fence.
+    void CancelPendingUse(uint64_t id, uint32_t count) {
+        if (id == 0 || count == 0) return;
+        for (auto& kv : entries_) {
+            if (kv.second.id == id) kv.second.pendingUses = SatSub32(kv.second.pendingUses, count);
+        }
+        for (auto& p : pendingRelease_) {
+            if (p.id == id) {
+                p.pendingUses = SatSub32(p.pendingUses, count);
+                if (p.fence == ~0ull && p.pendingUses == 0) p.fence = p.lastUsedFence;
+            }
+        }
+    }
+
+    // Fuerza el retiro de la instancia activa exacta `id` (CL que creo la
+    // entrada se resetea sin enviar). No afecta a otras instancias con la
+    // misma key. Devuelve true si estaba activa y se retiro.
+    bool ForceRetireId(uint64_t id, const char* /*reason*/ = nullptr) {
+        if (id == 0) return false;
+        TopologyCacheKey key{};
+        bool found = false;
+        for (const auto& kv : entries_) {
+            if (kv.second.id == id) {
+                key = kv.first;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+        if (!RemoveActiveToPending(key)) return false;
+        ++invalidations;
+        return true;
+    }
+
+    // Retiene un valor que no pudo insertarse (presion de presupuesto) pero
+    // cuyos recursos GPU referencia la CL en grabacion. Devuelve el id nuevo;
+    // la entrada queda pendiente con 1 uso sin sellar (fence UINT64_MAX).
+    uint64_t HoldRetired(const TopologyCacheKey& /*key*/, V&& value, uint64_t byteSize) {
+        const uint64_t cost = byteSize < kMinTopoEntryBytes ? kMinTopoEntryBytes : byteSize;
+        const uint64_t id = AllocId();
+        pendingRelease_.push_back(PendingRelease{id, std::move(value), 0, ~0ull, 1u, cost});
+        pendingBytes_ = SatAdd(pendingBytes_, cost);
+        return id;
+    }
+
+    // Libera valores retirados cuyo fence completo (fence == 0 || fence <=
+    // completed) y sin usos pendientes. Los bloqueados en UINT64_MAX esperan a
+    // SealSubmission/CancelPendingUse.
     size_t DrainReleased(uint64_t completedFence) {
+        if (!lastCompletedFence_.has_value() || completedFence > *lastCompletedFence_) {
+            lastCompletedFence_ = completedFence;
+        }
         if (pendingRelease_.empty()) return 0;
         const size_t before = pendingRelease_.size();
-        std::vector<std::pair<V, uint64_t>> kept;
+        std::vector<PendingRelease> kept;
         kept.reserve(before);
         for (auto& p : pendingRelease_) {
-            if (p.second != ~0ull && p.second <= completedFence) {
-                // p.first se destruye al salir del scope.
+            const bool releasable =
+                p.pendingUses == 0 && p.fence != ~0ull && (p.fence == 0 || p.fence <= completedFence);
+            if (releasable) {
+                pendingBytes_ = SatSub(pendingBytes_, p.byteSize);
+                // p.value se destruye al salir del scope.
             } else {
-                kept.emplace_back(std::move(p.first), p.second);
+                kept.push_back(std::move(p));
             }
         }
         pendingRelease_ = std::move(kept);
@@ -276,7 +414,48 @@ public:
     }
 
     // Suelta todos los valores retenidos (teardown/reset de dispositivo).
-    void ClearPendingRelease() { pendingRelease_.clear(); }
+    void ClearPendingRelease() {
+        pendingRelease_.clear();
+        pendingBytes_ = 0;
+    }
+
+    // Devuelve true si `key` esta actualmente en el mapa activo.
+    bool ContainsActive(const TopologyCacheKey& key) const noexcept {
+        return entries_.find(key) != entries_.end();
+    }
+
+    // Devuelve true si `key` es una entrada activa cuyos usos no dependen de
+    // generaciones de descriptores/tablas (hit estable para planificacion).
+    bool ActiveIsTableIndependent(const TopologyCacheKey& key) const noexcept {
+        auto it = entries_.find(key);
+        return it != entries_.end() && !it->second.hasTableDep;
+    }
+
+    // Puerta estricta de admision no mutante para un lote de chunks. Solo las
+    // entradas activas ya completadas fuera de `touchedKeys` son evictables;
+    // los bytes pendientes nunca son reclamables.
+    bool CanAdmitBatch(const std::vector<TopologyCacheKey>& touchedKeys, uint64_t newBytes) const {
+        if (newBytes == 0) return true;
+        if (newBytes > maxBytes_) return false;
+        if (SatAdd(pendingBytes_, newBytes) > maxBytes_) return false;
+        const uint64_t total = SatAdd(SatAdd(activeBytes_, pendingBytes_), newBytes);
+        if (total <= maxBytes_) return true;
+        const uint64_t need = total - maxBytes_;
+        uint64_t evictable = 0;
+        for (const auto& kv : entries_) {
+            bool touched = false;
+            for (const TopologyCacheKey& tk : touchedKeys) {
+                if (tk == kv.first) {
+                    touched = true;
+                    break;
+                }
+            }
+            if (!touched && EntrySafeToDrop(lastCompletedFence_, kv.second)) {
+                evictable = SatAdd(evictable, kv.second.byteSize);
+            }
+        }
+        return evictable >= need;
+    }
 
     void SyncGlobalInvalidations() {
         const uint64_t allGen = topo_detail::LoadGlobalAllGen();
@@ -293,59 +472,132 @@ public:
             for (const auto& r : ranges) InvalidateVaRange(r.first, r.second);
             for (uint64_t pk : psos) InvalidatePso(pk);
         }
+        // Re-chequear all_gen tras drenar rangos pendientes (una barrera global
+        // concurrente entre las dos cargas no puede dejar entradas validas).
+        const uint64_t allGenPost = topo_detail::LoadGlobalAllGen();
+        if (allGenPost != seenAllGen_) {
+            seenAllGen_ = allGenPost;
+            InvalidateAll();
+        }
     }
 
-    // Devuelve puntero al valor valido; null si no existe o se invalida ahora.
-    // El llamador no debe mutar el mapa mientras usa el puntero devuelto.
-    V* Get(const TopologyCacheKey& key) {
+    // Busca la entrada activa para `key` y devuelve (entry_id, valor mutable).
+    std::pair<uint64_t, V*> GetMutWithId(const TopologyCacheKey& key) {
         const uint64_t descGen = topo_detail::LoadGlobalDescGen();
         const uint64_t tbGen = topo_detail::LoadGlobalTableBufGen();
         auto it = entries_.find(key);
         if (it != entries_.end() && it->second.hasTableDep &&
             (it->second.createdDescGen != descGen || it->second.createdTableBufGen != tbGen)) {
-            totalBytes_ = SatSub(totalBytes_, it->second.byteSize);
-            auto nh = entries_.extract(it);
-            RetireValue(std::move(nh.mapped().value));
+            const uint64_t id = it->second.id;
+            const uint64_t byteSize = it->second.byteSize;
+            const uint64_t lastUsedFence = it->second.lastUsedFence;
+            const uint32_t pendingUses = it->second.pendingUses;
+            V value = std::move(it->second.value);
+            entries_.erase(it);
+            activeBytes_ = SatSub(activeBytes_, byteSize);
             ++invalidations;
             ++misses;
-            return nullptr;
+            RetireValue(id, std::move(value), byteSize, lastUsedFence, pendingUses);
+            return {0, nullptr};
         }
         if (it != entries_.end()) {
             ++tick_;
             it->second.lastUsedTick = tick_;
             ++hits;
-            return &it->second.value;
+            return {it->second.id, &it->second.value};
         }
         ++misses;
-        return nullptr;
+        return {0, nullptr};
     }
 
-    void Insert(const TopologyCacheKey& key, V&& value, std::vector<uint64_t> trackedVas, bool hasTableDep,
-                uint64_t byteSize, InvSnapshot inv) {
+    V* Get(const TopologyCacheKey& key) { return GetMutWithId(key).second; }
+
+    // Intenta insertar en la cache activa. Solo evicta entradas ya seguras
+    // (pending_uses==0 y last_used_fence <= last_completed_fence); el resto es
+    // un no-op conservador. Si `value` se rechaza no se mueve (el llamador
+    // conserva su valor).
+    InsertOutcome InsertChecked(const TopologyCacheKey& key, V&& value, std::vector<uint64_t>&& trackedVas,
+                                bool hasTableDep, uint64_t byteSize, InvSnapshot inv) {
         const uint64_t cost = byteSize < kMinTopoEntryBytes ? kMinTopoEntryBytes : byteSize;
-        // Si la entrada no cabe en el presupuesto no se debe destruir/evictar
-        // nada: la operacion es un no-op conservador.
-        if (cost > maxBytes_) return;
-        auto old = entries_.find(key);
-        if (old != entries_.end()) {
-            totalBytes_ = SatSub(totalBytes_, old->second.byteSize);
-            auto nh = entries_.extract(old);
-            RetireValue(std::move(nh.mapped().value));
+        if (cost > maxBytes_) return InsertOutcome{};
+        uint64_t active = activeBytes_;
+        uint64_t pending = pendingBytes_;
+
+        // Reemplazar una key activa retira primero la instancia antigua; sigue
+        // contabilizada en el presupuesto pendiente hasta que su fence complete.
+        auto oldIt = entries_.find(key);
+        if (oldIt != entries_.end()) {
+            Entry& old = oldIt->second;
+            active = SatSub(active, old.byteSize);
+            pending = SatAdd(pending, old.byteSize);
+            const uint64_t fence = old.pendingUses > 0 ? ~0ull : old.lastUsedFence;
+            PendingRelease pr{};
+            pr.id = old.id;
+            pr.value = std::move(old.value);
+            pr.lastUsedFence = old.lastUsedFence;
+            pr.fence = fence;
+            pr.pendingUses = old.pendingUses;
+            pr.byteSize = old.byteSize;
+            entries_.erase(oldIt);
+            pendingRelease_.push_back(std::move(pr));
         }
-        while (SatAdd(totalBytes_, cost) > maxBytes_ && !entries_.empty()) {
-            auto lru = entries_.end();
-            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-                if (lru == entries_.end() || it->second.lastUsedTick < lru->second.lastUsedTick) lru = it;
+
+        // Si los bytes pendientes solos no dejan hueco: no-op conservador.
+        if (SatAdd(pending, cost) > maxBytes_) {
+            activeBytes_ = active;
+            pendingBytes_ = pending;
+            return InsertOutcome{};
+        }
+
+        if (SatAdd(SatAdd(active, pending), cost) > maxBytes_) {
+            const uint64_t need = SatAdd(SatAdd(active, pending), cost) - maxBytes_;
+            struct Cand {
+                uint64_t tick;
+                TopologyCacheKey key;
+                uint64_t size;
+            };
+            std::vector<Cand> cands;
+            cands.reserve(entries_.size());
+            for (const auto& kv : entries_) {
+                if (EntrySafeToDrop(lastCompletedFence_, kv.second)) {
+                    cands.push_back(Cand{kv.second.lastUsedTick, kv.first, kv.second.byteSize});
+                }
             }
-            if (lru == entries_.end()) break;
-            totalBytes_ = SatSub(totalBytes_, lru->second.byteSize);
-            auto nh = entries_.extract(lru);
-            RetireValue(std::move(nh.mapped().value));
-            ++evictions;
+            std::sort(cands.begin(), cands.end(),
+                      [](const Cand& a, const Cand& b) { return a.tick < b.tick; });
+            uint64_t freed = 0;
+            std::vector<TopologyCacheKey> chosen;
+            for (const Cand& c : cands) {
+                if (freed >= need) break;
+                freed = SatAdd(freed, c.size);
+                chosen.push_back(c.key);
+            }
+            if (freed < need) {
+                activeBytes_ = active;
+                pendingBytes_ = pending;
+                return InsertOutcome{};
+            }
+            for (const TopologyCacheKey& k : chosen) {
+                auto evIt = entries_.find(k);
+                if (evIt == entries_.end()) continue;
+                const uint64_t sz = evIt->second.byteSize;
+                // Segura: sin usos pendientes y fence ya observado completado.
+                entries_.erase(evIt);
+                active = SatSub(active, sz);
+                ++evictions;
+            }
+        }
+        if (SatAdd(SatAdd(active, pending), cost) > maxBytes_) {
+            activeBytes_ = active;
+            pendingBytes_ = pending;
+            return InsertOutcome{};
         }
         ++tick_;
-        totalBytes_ = SatAdd(totalBytes_, cost);
+        const uint64_t id = AllocId();
+        activeBytes_ = SatAdd(active, cost);
+        pendingBytes_ = pending;
         Entry e{};
+        e.id = id;
         e.value = std::move(value);
         e.trackedVas = std::move(trackedVas);
         e.hasTableDep = hasTableDep;
@@ -353,7 +605,31 @@ public:
         e.createdTableBufGen = inv.tableBufGen;
         e.byteSize = cost;
         e.lastUsedTick = tick_;
+        e.lastUsedFence = 0;
+        e.pendingUses = 0;
         entries_.emplace(key, std::move(e));
+        return InsertOutcome{id, true};
+    }
+
+    // Inserta o, si el presupuesto rechaza el slot activo, retiene via
+    // HoldRetired con id fresco. Devuelve (entry_id, insertedActive):
+    //  - true: activa pendiente_uses==0; el llamador debe MarkUsed(id).
+    //  - false: retenida con 1 uso sin sellar ya contabilizado; NO MarkUsed.
+    std::pair<uint64_t, bool> InsertOrDefer(const TopologyCacheKey& key, V&& value,
+                                            std::vector<uint64_t>&& trackedVas, bool hasTableDep,
+                                            uint64_t byteSize, InvSnapshot inv) {
+        InsertOutcome out = InsertChecked(key, std::move(value), std::move(trackedVas), hasTableDep, byteSize, inv);
+        if (out.inserted) return {out.id, true};
+        const uint64_t id = HoldRetired(key, std::move(value), byteSize);
+        return {id, false};
+    }
+
+    // Wrapper historico: descarta `value` si el presupuesto rechaza la entrada.
+    // Devuelve el id asignado o 0 si se rechazo.
+    uint64_t Insert(const TopologyCacheKey& key, V&& value, std::vector<uint64_t>&& trackedVas,
+                    bool hasTableDep, uint64_t byteSize, InvSnapshot inv) {
+        InsertOutcome out = InsertChecked(key, std::move(value), std::move(trackedVas), hasTableDep, byteSize, inv);
+        return out.inserted ? out.id : 0u;
     }
 
     void InvalidateVaRange(uint64_t va, uint64_t size) {
@@ -368,18 +644,11 @@ public:
                 }
             }
         }
-        uint64_t freed = 0;
+        uint64_t count = 0;
         for (const TopologyCacheKey& k : hitKeys) {
-            auto it = entries_.find(k);
-            if (it == entries_.end()) continue;
-            freed = SatAdd(freed, it->second.byteSize);
-            auto nh = entries_.extract(it);
-            RetireValue(std::move(nh.mapped().value));
+            if (RemoveActiveToPending(k)) ++count;
         }
-        if (!hitKeys.empty()) {
-            totalBytes_ = SatSub(totalBytes_, freed);
-            invalidations += hitKeys.size();
-        }
+        if (count != 0) invalidations += count;
     }
 
     void InvalidatePso(uint64_t psoKey) {
@@ -387,35 +656,21 @@ public:
         for (const auto& kv : entries_) {
             if (kv.first.psoKey == psoKey) hitKeys.push_back(kv.first);
         }
-        uint64_t freed = 0;
+        uint64_t count = 0;
         for (const TopologyCacheKey& k : hitKeys) {
-            auto it = entries_.find(k);
-            if (it == entries_.end()) continue;
-            freed = SatAdd(freed, it->second.byteSize);
-            auto nh = entries_.extract(it);
-            RetireValue(std::move(nh.mapped().value));
+            if (RemoveActiveToPending(k)) ++count;
         }
-        if (!hitKeys.empty()) {
-            totalBytes_ = SatSub(totalBytes_, freed);
-            invalidations += hitKeys.size();
-        }
+        if (count != 0) invalidations += count;
     }
 
     void InvalidateAll() {
-        if (!entries_.empty()) {
-            const uint64_t n = static_cast<uint64_t>(entries_.size());
-            std::vector<TopologyCacheKey> keys;
-            keys.reserve(entries_.size());
-            for (const auto& kv : entries_) keys.push_back(kv.first);
-            for (const TopologyCacheKey& k : keys) {
-                auto it = entries_.find(k);
-                if (it == entries_.end()) continue;
-                auto nh = entries_.extract(it);
-                RetireValue(std::move(nh.mapped().value));
-            }
-            invalidations += n;
-            totalBytes_ = 0;
-        }
+        if (entries_.empty()) return;
+        const uint64_t n = static_cast<uint64_t>(entries_.size());
+        std::vector<TopologyCacheKey> keys;
+        keys.reserve(entries_.size());
+        for (const auto& kv : entries_) keys.push_back(kv.first);
+        for (const TopologyCacheKey& k : keys) (void)RemoveActiveToPending(k);
+        invalidations += n;
     }
 };
 

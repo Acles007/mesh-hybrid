@@ -329,6 +329,71 @@ bool ReleaseReservedUploadSlot(uint32_t slot, uint64_t reservaId, std::vector<ui
                                std::vector<uint64_t>& ownerReservaId) noexcept;
 
 // ---------------------------------------------------------------------------
+// Hotfix v0.10.8 (paridad Rust v0.10.8 logic.rs): upload ring multi-bloque.
+// Bloques de 4096 slots x 256 B (1 MiB) creados bajo demanda hasta 32 bloques
+// (32 MiB / 131072 slots). Logica pura/testeable (sin GPU).
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kUploadSlotsPerBlock = 4096u;
+inline constexpr uint32_t kUploadMaxBlocks = 32u;
+inline constexpr uint32_t kUploadMaxSlots = kUploadSlotsPerBlock * kUploadMaxBlocks;
+
+struct UploadBlockIndex {
+    uint32_t block = 0;
+    uint32_t local = 0;
+};
+
+// Convierte un slot global en (bloque, slot local) para bloques fijos.
+UploadBlockIndex UploadSlotBlockLocal(uint32_t slot, uint32_t slotsPerBlock) noexcept;
+
+// Escaneo circular sobre los slots existentes del anillo (posible multi-bloque)
+// reservando hasta `want` slots libres/reciclables por fence. Actualiza cursor
+// al slot siguiente al ultimo examinado. `acceptedRefs` recibe las reservas.
+uint64_t ReserveUploadRingExisting(std::vector<uint64_t>& slotPending, std::vector<uint64_t>& slotReservaId,
+                                   uint32_t& cursor, uint64_t& reservaCounter, uint64_t want,
+                                   uint64_t completed, std::vector<UploadSlotRef>& acceptedRefs) noexcept;
+
+struct UploadGrowthPlan {
+    size_t newBlocks = 0;
+    uint64_t accepted = 0;
+};
+
+// Planifica cuantos bloques nuevos crear para satisfacer `want` reservas con
+// `alreadyAccepted` ya disponibles, con tope `maxBlocks`.
+UploadGrowthPlan PlanUploadGrowth(size_t currentBlocks, uint32_t slotsPerBlock, size_t maxBlocks,
+                                  uint64_t alreadyAccepted, uint64_t want) noexcept;
+
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.8 (Bloque 2 causa raiz 2): coordenadas de chunk por indice
+// lineal (slices Z -> filas Y -> runs X). Lo comparten la fusion y la ruta
+// inmediata para reanudar desde el chunk no emitido sin reiniciar en 0.
+// ---------------------------------------------------------------------------
+struct ChunkCoord {
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+    uint32_t oz = 0;
+    uint32_t nx = 0;
+    uint32_t ny = 0;
+    uint32_t nz = 0;
+};
+
+bool ChunkCoordsAt(size_t k, uint32_t x, uint32_t y, uint32_t z, uint32_t cx, uint32_t cy, uint32_t cz,
+                   ChunkCoord* out) noexcept;
+
+// Cache negativa de fallos PSO: solo E_INVALIDARG (0x80070057) es determinista
+// y cacheable; DEVICE_REMOVED/HUNG/E_OUTOFMEMORY/transitorios nunca.
+inline constexpr bool IsCacheablePsoFailureHr(int32_t hr) noexcept {
+    return static_cast<uint32_t>(hr) == 0x80070057u;
+}
+
+// Hotfix v0.10.9 (paridad Rust engine.rs SANITIZED_PS_AUX_MIX): mix aplicado a
+// gfx_aux_hash / claves de pipeline cuando la PS fue sanitizada por
+// barycentrics. Solo se aplica si sanitized==true.
+inline constexpr uint64_t kSanitizedPsAuxMix = 0x9E3779B97F4A7C15ull;
+inline constexpr uint64_t MixGfxAuxHash(uint64_t base, bool sanitized) noexcept {
+    return sanitized ? (base ^ kSanitizedPsAuxMix) : base;
+}
+
+// ---------------------------------------------------------------------------
 // Hito 6 (Objetivo 1): parseo puro de D3D12_COMMAND_SIGNATURE_DESC con
 // DISPATCH_MESH, offsets de argumentos, validacion contra la root signature,
 // rangos del argument/count buffer y chunking del pre-pass GPU de count.
@@ -470,12 +535,89 @@ struct ScratchSlotAlloc {
     uint64_t idxHi = 0;
     uint64_t vtxLo = 0;
     uint64_t vtxHi = 0;
+    // Draw-args region actually written by compacted variants
+    // [base + kScratchDrawArgsOffset, + min(usedIdx, kScratchDrawArgsRegionBytes)).
+    uint64_t extraLo = 0;
+    uint64_t extraHi = 0;
 };
 
 bool TryAllocScratchSlot(const ScratchSlotAlloc* existing, size_t existingCount, uint32_t maxSlots,
                          uint64_t slotStride, uint64_t totalScratchBytes, uint64_t scratchLayoutTotal,
                          uint64_t usedIdxBytes, uint64_t idxRegion, uint64_t usedVtxBytes,
                          bool indexOnly, ScratchSlotAlloc& out) noexcept;
+
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.9 (Bloque 2, paridad Rust v0.10.9 logic.rs): scratch por CL con
+// owners por generacion, reciclado por fence y allocator por intervalos.
+// ---------------------------------------------------------------------------
+inline constexpr uint64_t kScratchCapBytes = 256ull << 20;
+inline constexpr uint64_t kScratchDrawArgsOffset = 256ull << 20;
+inline constexpr uint64_t kScratchDrawArgsRegionBytes = 64ull * 1024ull;
+inline constexpr uint64_t kScratchItemMaxRel =
+    kScratchDrawArgsOffset + kScratchDrawArgsRegionBytes + (1ull << 20);
+inline constexpr uint64_t kScratchFastSlotStride = 2ull << 20;
+inline constexpr uint32_t kScratchFastSlots = 32u;
+inline constexpr uint64_t kScratchFastZoneBytes = kScratchFastSlotStride * kScratchFastSlots;
+inline constexpr uint32_t kScratchNoSlot = 0xFFFFFFFFu;
+
+enum class ScratchOwnerKind : uint8_t {
+    kFast = 0,
+    kFallback = 1,
+    kAs = 2,
+};
+
+struct ScratchByteRange {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+};
+
+bool ScratchRangesOverlap(uint64_t aLo, uint64_t aHi, uint64_t bLo, uint64_t bHi) noexcept;
+bool ScratchAllocsOverlap(const ScratchSlotAlloc& a, const ScratchSlotAlloc& b) noexcept;
+bool ScratchRangesConflictOtherCl(uint64_t aCl, const ScratchByteRange* aRanges, size_t aCount,
+                                  uint64_t bCl, const ScratchByteRange* bRanges,
+                                  size_t bCount) noexcept;
+
+// Valida un item en `base` absoluto contra el layout real de scratch
+// (indices, vertices, draw-args y trash) y limites de `totalScratchBytes`.
+bool MakeScratchAlloc(uint32_t slot, uint64_t base, uint64_t totalScratchBytes, uint64_t usedIdxBytes,
+                      uint64_t idxRegion, uint64_t usedVtxBytes, bool indexOnly,
+                      ScratchSlotAlloc& out) noexcept;
+
+// Alloc dentro de una ventana del CL (FAST tight-packing / FALLBACK stride).
+bool TryAllocScratchWindowed(const ScratchSlotAlloc* existing, size_t existingCount,
+                             const ScratchSlotAlloc* foreign, size_t foreignCount, uint32_t slot,
+                             uint64_t windowBase, uint64_t windowSize, uint64_t slotStride,
+                             uint64_t totalScratchBytes, uint64_t usedIdxBytes, uint64_t idxRegion,
+                             uint64_t usedVtxBytes, bool indexOnly, ScratchSlotAlloc& out) noexcept;
+
+// Valida un item en una base absoluta contra `existing` y `foreign`.
+bool TryAllocScratchAtBase(const ScratchSlotAlloc* existing, size_t existingCount,
+                           const ScratchSlotAlloc* foreign, size_t foreignCount, uint32_t slot,
+                           uint64_t baseOffset, uint64_t totalScratchBytes, uint64_t usedIdxBytes,
+                           uint64_t idxRegion, uint64_t usedVtxBytes, bool indexOnly,
+                           ScratchSlotAlloc& out) noexcept;
+
+// Rangos fisicos reales [idx, vtx, draw-args] de un item en `base`.
+void ScratchItemRanges(uint64_t base, uint64_t usedIdx, uint64_t idxRegion, uint64_t usedVtx,
+                       bool indexOnly, ScratchByteRange out[3]) noexcept;
+
+// Predicados de identidad/generacion/fence de owners scratch.
+bool ScratchOwnerActive(uint64_t ownerCl, uint64_t ownerGen, uint64_t cl, uint64_t gen) noexcept;
+bool ScratchOwnerShouldSeal(uint64_t ownerCl, uint64_t ownerGen, uint64_t fence, uint64_t cl,
+                            uint64_t gen) noexcept;
+bool ScratchOwnerShouldDrain(uint64_t fence, uint64_t completed) noexcept;
+bool ScratchOwnerShouldReleaseUnsubmitted(uint64_t ownerCl, uint64_t fence, uint64_t cl) noexcept;
+
+// Tope de batch de fusion (ring_slots; degenerado 0 => 1).
+bool ScratchBatchFull(size_t pendingLen, uint32_t ringSlots) noexcept;
+
+// Busqueda O(M log M) de la primera base 256-aligned en [start, maxBase] sin
+// solape con `obstacles` (rangos absolutos half-open) ni `forbiddenExactBases`.
+bool FindFreeScratchBase(const ScratchByteRange* obstacles, size_t obstacleCount,
+                         const uint64_t* forbiddenExactBases, size_t forbiddenCount, uint64_t start,
+                         uint64_t maxBase, uint64_t totalScratchBytes, uint64_t usedIdxBytes,
+                         uint64_t idxRegion, uint64_t usedVtxBytes, bool indexOnly,
+                         uint64_t& outBase) noexcept;
 
 std::vector<size_t> PlanCsEmissionOrder(const std::vector<std::pair<uint64_t, uintptr_t>>& keys,
                                         bool hasGameUav);

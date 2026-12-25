@@ -480,6 +480,84 @@ bool ReleaseReservedUploadSlot(uint32_t slot, uint64_t reservaId, std::vector<ui
     return true;
 }
 
+UploadBlockIndex UploadSlotBlockLocal(uint32_t slot, uint32_t slotsPerBlock) noexcept {
+    if (slotsPerBlock == 0u) return UploadBlockIndex{};
+    return UploadBlockIndex{slot / slotsPerBlock, slot % slotsPerBlock};
+}
+
+uint64_t ReserveUploadRingExisting(std::vector<uint64_t>& slotPending, std::vector<uint64_t>& slotReservaId,
+                                   uint32_t& cursor, uint64_t& reservaCounter, uint64_t want,
+                                   uint64_t completed, std::vector<UploadSlotRef>& acceptedRefs) noexcept {
+    const uint32_t total = static_cast<uint32_t>(slotPending.size());
+    if (total == 0u || want == 0ull) return 0ull;
+    const uint32_t start = cursor % total;
+    uint32_t idx = start;
+    uint64_t accepted = 0ull;
+    for (uint32_t examined = 0; examined < total; ++examined) {
+        if (accepted >= want) break;
+        const uint32_t slotIdx = idx;
+        idx = (slotIdx + 1u) % total;
+        const uint64_t pending = slotPending[slotIdx];
+        if (pending != 0ull && !UploadSlotFreeForReserve(pending, completed)) continue;
+        const uint64_t rid = NextUploadReservationId(reservaCounter);
+        ReserveUploadSlot(slotIdx, rid, slotPending, slotReservaId);
+        try {
+            acceptedRefs.push_back(UploadSlotRef{slotIdx, rid});
+        } catch (...) {
+            (void)ReleaseReservedUploadSlot(slotIdx, rid, slotPending, slotReservaId);
+            break;
+        }
+        cursor = (slotIdx + 1u) % total;
+        ++accepted;
+    }
+    return accepted;
+}
+
+UploadGrowthPlan PlanUploadGrowth(size_t currentBlocks, uint32_t slotsPerBlock, size_t maxBlocks,
+                                  uint64_t alreadyAccepted, uint64_t want) noexcept {
+    UploadGrowthPlan plan{};
+    plan.accepted = alreadyAccepted;
+    if (alreadyAccepted >= want || slotsPerBlock == 0u) return plan;
+    if (currentBlocks >= maxBlocks) return plan;
+    const uint64_t remaining = want - alreadyAccepted;
+    const size_t capBlocks = maxBlocks - currentBlocks;
+    const uint64_t slotsU64 = static_cast<uint64_t>(slotsPerBlock);
+    uint64_t needed = remaining / slotsU64 + ((remaining % slotsU64) != 0 ? 1ull : 0ull);
+    const size_t newBlocks = needed > static_cast<uint64_t>(capBlocks) ? capBlocks : static_cast<size_t>(needed);
+    const uint64_t addedSlots =
+        static_cast<uint64_t>(newBlocks) > (~0ull) / slotsU64 ? ~0ull : static_cast<uint64_t>(newBlocks) * slotsU64;
+    const uint64_t extra = remaining < addedSlots ? remaining : addedSlots;
+    plan.accepted = alreadyAccepted > ~0ull - extra ? ~0ull : alreadyAccepted + extra;
+    plan.newBlocks = newBlocks;
+    return plan;
+}
+
+bool ChunkCoordsAt(size_t k, uint32_t x, uint32_t y, uint32_t z, uint32_t cx, uint32_t cy, uint32_t cz,
+                   ChunkCoord* out) noexcept {
+    if (!out || x == 0u || y == 0u || z == 0u || cx == 0u || cy == 0u || cz == 0u) return false;
+    const uint32_t gridX = (x + cx - 1u) / cx;
+    const uint32_t gridY = (y + cy - 1u) / cy;
+    const uint32_t gridZ = (z + cz - 1u) / cz;
+    if (gridX == 0u || gridY == 0u || gridZ == 0u) return false;
+    const uint64_t perZ = static_cast<uint64_t>(gridX) * static_cast<uint64_t>(gridY);
+    const uint64_t total = perZ * static_cast<uint64_t>(gridZ);
+    if (static_cast<uint64_t>(k) >= total) return false;
+    const uint64_t kk = static_cast<uint64_t>(k);
+    const uint32_t iz = static_cast<uint32_t>(kk / perZ);
+    const uint64_t rem = kk % perZ;
+    const uint32_t iy = static_cast<uint32_t>(rem / gridX);
+    const uint32_t ix = static_cast<uint32_t>(rem % gridX);
+    ChunkCoord c{};
+    c.ox = ix * cx;
+    c.oy = iy * cy;
+    c.oz = iz * cz;
+    c.nx = (std::min)(cx, x - c.ox);
+    c.ny = (std::min)(cy, y - c.oy);
+    c.nz = (std::min)(cz, z - c.oz);
+    *out = c;
+    return true;
+}
+
 const char* IndirectArgTypeName(uint32_t type) noexcept {
     switch (static_cast<IndirectArgType>(type)) {
     case IndirectArgType::kDraw: return "draw";
@@ -830,7 +908,6 @@ bool TryAllocScratchSlot(const ScratchSlotAlloc* existing, size_t existingCount,
                          uint64_t usedIdxBytes, uint64_t idxRegion, uint64_t usedVtxBytes,
                          bool indexOnly, ScratchSlotAlloc& out) noexcept {
     out = ScratchSlotAlloc{};
-    constexpr uint64_t kScratchCapBytes = 256ull << 20;
     const uint32_t slot = static_cast<uint32_t>(existingCount);
     if (slot >= maxSlots || usedIdxBytes == 0u) return false;
     if (existingCount > 0 && !existing) return false;
@@ -895,6 +972,277 @@ bool TryAllocScratchSlot(const ScratchSlotAlloc* existing, size_t existingCount,
     out.vtxLo = vtxLo;
     out.vtxHi = vtxHi;
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Hotfix v0.10.9 (Bloque 2, paridad Rust v0.10.9 logic.rs): scratch por CL.
+// ---------------------------------------------------------------------------
+namespace {
+
+inline uint64_t SatAddU64(uint64_t a, uint64_t b) noexcept {
+    return (a > (std::numeric_limits<uint64_t>::max)() - b) ? (std::numeric_limits<uint64_t>::max)()
+                                                             : a + b;
+}
+
+inline bool AlignUp256(uint64_t x, uint64_t& out) noexcept {
+    if (x > (std::numeric_limits<uint64_t>::max)() - 255ull) return false;
+    out = (x + 255ull) & ~255ull;
+    return true;
+}
+
+}  // namespace
+
+bool ScratchRangesOverlap(uint64_t aLo, uint64_t aHi, uint64_t bLo, uint64_t bHi) noexcept {
+    return aLo < aHi && bLo < bHi && aLo < bHi && bLo < aHi;
+}
+
+bool ScratchRangesConflictOtherCl(uint64_t aCl, const ScratchByteRange* aRanges, size_t aCount,
+                                  uint64_t bCl, const ScratchByteRange* bRanges,
+                                  size_t bCount) noexcept {
+    // Misma CL: el reuso de scratch queda ordenado por sus transiciones
+    // K_SCRATCH_READ -> UAV -> K_SCRATCH_READ (incluido AS + no-AS).
+    if (aCl == bCl) return false;
+    if ((aCount > 0u && !aRanges) || (bCount > 0u && !bRanges)) return false;
+    for (size_t i = 0; i < aCount; ++i) {
+        for (size_t j = 0; j < bCount; ++j) {
+            if (ScratchRangesOverlap(aRanges[i].lo, aRanges[i].hi, bRanges[j].lo, bRanges[j].hi)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool ScratchAllocsOverlap(const ScratchSlotAlloc& a, const ScratchSlotAlloc& b) noexcept {
+    return ScratchRangesOverlap(a.idxLo, a.idxHi, b.idxLo, b.idxHi) ||
+           ScratchRangesOverlap(a.idxLo, a.idxHi, b.vtxLo, b.vtxHi) ||
+           ScratchRangesOverlap(a.idxLo, a.idxHi, b.extraLo, b.extraHi) ||
+           ScratchRangesOverlap(a.vtxLo, a.vtxHi, b.idxLo, b.idxHi) ||
+           ScratchRangesOverlap(a.vtxLo, a.vtxHi, b.vtxLo, b.vtxHi) ||
+           ScratchRangesOverlap(a.vtxLo, a.vtxHi, b.extraLo, b.extraHi) ||
+           ScratchRangesOverlap(a.extraLo, a.extraHi, b.idxLo, b.idxHi) ||
+           ScratchRangesOverlap(a.extraLo, a.extraHi, b.vtxLo, b.vtxHi) ||
+           ScratchRangesOverlap(a.extraLo, a.extraHi, b.extraLo, b.extraHi);
+}
+
+bool MakeScratchAlloc(uint32_t slot, uint64_t base, uint64_t totalScratchBytes, uint64_t usedIdxBytes,
+                      uint64_t idxRegion, uint64_t usedVtxBytes, bool indexOnly,
+                      ScratchSlotAlloc& out) noexcept {
+    out = ScratchSlotAlloc{};
+    if (usedIdxBytes == 0u || (base & 255ull) != 0ull) return false;
+    if (base > (std::numeric_limits<uint64_t>::max)() - usedIdxBytes) return false;
+    const uint64_t idxLo = base;
+    const uint64_t idxHi = base + usedIdxBytes;
+    if (indexOnly && idxHi > kScratchCapBytes) return false;
+
+    uint64_t vtxLo = 0u;
+    uint64_t vtxHi = 0u;
+    if (!indexOnly && usedVtxBytes > 0u) {
+        if (base > (std::numeric_limits<uint64_t>::max)() - idxRegion) return false;
+        vtxLo = base + idxRegion;
+        if (vtxLo > (std::numeric_limits<uint64_t>::max)() - usedVtxBytes) return false;
+        vtxHi = vtxLo + usedVtxBytes;
+        if (base > (std::numeric_limits<uint64_t>::max)() - kScratchCapBytes) return false;
+        if (vtxHi > base + kScratchCapBytes) return false;
+    }
+    if (base > (std::numeric_limits<uint64_t>::max)() - kScratchDrawArgsOffset) return false;
+    const uint64_t extraLo = base + kScratchDrawArgsOffset;
+    const uint64_t extraLen =
+        usedIdxBytes < kScratchDrawArgsRegionBytes ? usedIdxBytes : kScratchDrawArgsRegionBytes;
+    if (extraLo > (std::numeric_limits<uint64_t>::max)() - extraLen) return false;
+    const uint64_t extraHi = extraLo + extraLen;
+    if (base > (std::numeric_limits<uint64_t>::max)() - kScratchItemMaxRel) return false;
+    if (base + kScratchItemMaxRel > totalScratchBytes) return false;
+
+    out.slot = slot;
+    out.baseOffset = base;
+    out.idxLo = idxLo;
+    out.idxHi = idxHi;
+    out.vtxLo = vtxLo;
+    out.vtxHi = vtxHi;
+    out.extraLo = extraLo;
+    out.extraHi = extraHi;
+    return true;
+}
+
+bool TryAllocScratchWindowed(const ScratchSlotAlloc* existing, size_t existingCount,
+                             const ScratchSlotAlloc* foreign, size_t foreignCount, uint32_t slot,
+                             uint64_t windowBase, uint64_t windowSize, uint64_t slotStride,
+                             uint64_t totalScratchBytes, uint64_t usedIdxBytes, uint64_t idxRegion,
+                             uint64_t usedVtxBytes, bool indexOnly, ScratchSlotAlloc& out) noexcept {
+    out = ScratchSlotAlloc{};
+    if (usedIdxBytes == 0u || windowSize == 0u || (windowBase & 255ull) != 0ull) return false;
+    if (existingCount > 0u && !existing) return false;
+    if (foreignCount > 0u && !foreign) return false;
+    uint64_t rel = 0u;
+    if (indexOnly) {
+        uint64_t next = 0u;
+        if (existingCount > 0u) {
+            const uint64_t prevHi = existing[existingCount - 1u].idxHi;
+            const uint64_t raw = prevHi > windowBase ? (prevHi - windowBase) : 0u;
+            if (!AlignUp256(raw, next)) return false;
+        }
+        if (next > windowSize || usedIdxBytes > windowSize - next) return false;
+        rel = next;
+    } else {
+        const uint64_t len = static_cast<uint64_t>(existingCount);
+        if (len != 0u && slotStride > (std::numeric_limits<uint64_t>::max)() / len) return false;
+        rel = len * slotStride;
+        if (rel >= windowSize || usedIdxBytes > windowSize - rel) return false;
+    }
+    if (windowBase > (std::numeric_limits<uint64_t>::max)() - rel) return false;
+    const uint64_t base = windowBase + rel;
+    if (!MakeScratchAlloc(slot, base, totalScratchBytes, usedIdxBytes, idxRegion, usedVtxBytes,
+                          indexOnly, out)) {
+        return false;
+    }
+    for (size_t i = 0; i < existingCount; ++i) {
+        if (ScratchAllocsOverlap(out, existing[i])) return false;
+    }
+    for (size_t i = 0; i < foreignCount; ++i) {
+        if (ScratchAllocsOverlap(out, foreign[i])) return false;
+    }
+    return true;
+}
+
+bool TryAllocScratchAtBase(const ScratchSlotAlloc* existing, size_t existingCount,
+                           const ScratchSlotAlloc* foreign, size_t foreignCount, uint32_t slot,
+                           uint64_t baseOffset, uint64_t totalScratchBytes, uint64_t usedIdxBytes,
+                           uint64_t idxRegion, uint64_t usedVtxBytes, bool indexOnly,
+                           ScratchSlotAlloc& out) noexcept {
+    out = ScratchSlotAlloc{};
+    if (existingCount > 0u && !existing) return false;
+    if (foreignCount > 0u && !foreign) return false;
+    if (!MakeScratchAlloc(slot, baseOffset, totalScratchBytes, usedIdxBytes, idxRegion, usedVtxBytes,
+                          indexOnly, out)) {
+        return false;
+    }
+    for (size_t i = 0; i < existingCount; ++i) {
+        if (ScratchAllocsOverlap(out, existing[i])) return false;
+    }
+    for (size_t i = 0; i < foreignCount; ++i) {
+        if (ScratchAllocsOverlap(out, foreign[i])) return false;
+    }
+    return true;
+}
+
+void ScratchItemRanges(uint64_t base, uint64_t usedIdx, uint64_t idxRegion, uint64_t usedVtx,
+                       bool indexOnly, ScratchByteRange out[3]) noexcept {
+    if (!out) return;
+    out[0].lo = base;
+    out[0].hi = SatAddU64(base, usedIdx);
+    out[1].lo = 0u;
+    out[1].hi = 0u;
+    if (!indexOnly && usedVtx > 0u) {
+        const uint64_t lo = SatAddU64(base, idxRegion);
+        out[1].lo = lo;
+        out[1].hi = SatAddU64(lo, usedVtx);
+    }
+    const uint64_t extraLo = SatAddU64(base, kScratchDrawArgsOffset);
+    const uint64_t extraLen =
+        usedIdx < kScratchDrawArgsRegionBytes ? usedIdx : kScratchDrawArgsRegionBytes;
+    out[2].lo = extraLo;
+    out[2].hi = SatAddU64(extraLo, extraLen);
+}
+
+bool ScratchOwnerActive(uint64_t ownerCl, uint64_t ownerGen, uint64_t cl, uint64_t gen) noexcept {
+    return ownerCl == cl && ownerGen == gen;
+}
+
+bool ScratchOwnerShouldSeal(uint64_t ownerCl, uint64_t ownerGen, uint64_t fence, uint64_t cl,
+                            uint64_t gen) noexcept {
+    return ownerCl == cl && ownerGen == gen && fence == 0u;
+}
+
+bool ScratchOwnerShouldDrain(uint64_t fence, uint64_t completed) noexcept {
+    return fence != 0u && fence <= completed;
+}
+
+bool ScratchOwnerShouldReleaseUnsubmitted(uint64_t ownerCl, uint64_t fence, uint64_t cl) noexcept {
+    return ownerCl == cl && fence == 0u;
+}
+
+bool ScratchBatchFull(size_t pendingLen, uint32_t ringSlots) noexcept {
+    const size_t cap = ringSlots == 0u ? 1u : static_cast<size_t>(ringSlots);
+    return pendingLen >= cap;
+}
+
+bool FindFreeScratchBase(const ScratchByteRange* obstacles, size_t obstacleCount,
+                         const uint64_t* forbiddenExactBases, size_t forbiddenCount, uint64_t start,
+                         uint64_t maxBase, uint64_t totalScratchBytes, uint64_t usedIdxBytes,
+                         uint64_t idxRegion, uint64_t usedVtxBytes, bool indexOnly,
+                         uint64_t& outBase) noexcept {
+    if (usedIdxBytes == 0u) return false;
+    if (obstacleCount > 0u && !obstacles) return false;
+    if (forbiddenCount > 0u && !forbiddenExactBases) return false;
+    const uint64_t totalCap = totalScratchBytes > kScratchItemMaxRel
+                                  ? totalScratchBytes - kScratchItemMaxRel
+                                  : 0ull;
+    const uint64_t effMaxBase = maxBase < totalCap ? maxBase : totalCap;
+    if (start > effMaxBase) return false;
+    if (!indexOnly && SatAddU64(idxRegion, usedVtxBytes) > kScratchCapBytes) return false;
+
+    const uint64_t extraLen =
+        usedIdxBytes < kScratchDrawArgsRegionBytes ? usedIdxBytes : kScratchDrawArgsRegionBytes;
+    struct Comp {
+        uint64_t off;
+        uint64_t len;
+    };
+    const Comp comps[3] = {{0ull, usedIdxBytes},
+                           {idxRegion, indexOnly ? 0ull : usedVtxBytes},
+                           {kScratchDrawArgsOffset, extraLen}};
+    std::vector<ScratchByteRange> intervals;
+    intervals.reserve(obstacleCount * 3u + forbiddenCount);
+    for (size_t i = 0; i < obstacleCount; ++i) {
+        const uint64_t lo = obstacles[i].lo;
+        const uint64_t hi = obstacles[i].hi;
+        if (lo >= hi) continue;
+        for (const Comp& comp : comps) {
+            if (comp.len == 0u) continue;
+            if (hi <= comp.off) continue;
+            const uint64_t t = SatAddU64(comp.off, comp.len);
+            const uint64_t loB = lo >= t ? (lo - t + 1u) : 0u;
+            uint64_t hiB = hi - comp.off - 1u;
+            if (hiB > effMaxBase) hiB = effMaxBase;
+            if (loB > hiB) continue;
+            const uint64_t hiExcl =
+                hiB == (std::numeric_limits<uint64_t>::max)() ? hiB : hiB + 1u;
+            if (hiExcl > loB) intervals.push_back(ScratchByteRange{loB, hiExcl});
+        }
+    }
+    for (size_t i = 0; i < forbiddenCount; ++i) {
+        const uint64_t b = forbiddenExactBases[i];
+        if (b <= effMaxBase) {
+            const uint64_t end =
+                b == (std::numeric_limits<uint64_t>::max)() ? b : SatAddU64(b, 1u);
+            intervals.push_back(ScratchByteRange{b, end});
+        }
+    }
+    std::sort(intervals.begin(), intervals.end(),
+              [](const ScratchByteRange& a, const ScratchByteRange& b) noexcept { return a.lo < b.lo; });
+    std::vector<ScratchByteRange> merged;
+    merged.reserve(intervals.size());
+    for (const ScratchByteRange& iv : intervals) {
+        if (!merged.empty() && iv.lo <= merged.back().hi) {
+            if (iv.hi > merged.back().hi) merged.back().hi = iv.hi;
+            continue;
+        }
+        merged.push_back(iv);
+    }
+    uint64_t candidate = 0u;
+    if (!AlignUp256(start, candidate)) return false;
+    for (const ScratchByteRange& iv : merged) {
+        if (candidate < iv.lo) break;
+        if (candidate < iv.hi) {
+            if (!AlignUp256(iv.hi, candidate)) return false;
+            if (candidate > effMaxBase) return false;
+        }
+    }
+    if (candidate <= effMaxBase) {
+        outBase = candidate;
+        return true;
+    }
+    return false;
 }
 
 std::vector<size_t> PlanCsEmissionOrder(const std::vector<std::pair<uint64_t, uintptr_t>>& keys,

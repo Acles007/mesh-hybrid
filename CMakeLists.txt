@@ -428,6 +428,18 @@ if(MESH_HYBRID_BUILD_TESTS)
                  COMMAND mesh_registry_tests --gpu-block3-root-sig-auto)
         add_test(NAME mesh_block3_root_sig_isolation_topo_off
                  COMMAND mesh_registry_tests --gpu-block3-root-sig-topo-off)
+        add_test(NAME mesh_v0109_barycentrics_root_sig
+                 COMMAND mesh_registry_tests --gpu-v0109-barycentrics-root-sig)
+        add_test(NAME gpu_v0109_scratch_reuse_debug_layer
+                 COMMAND mesh_registry_tests --gpu-v0109-scratch-reuse)
+        add_test(NAME gpu_v0109_parallel_cl_scratch_debug_layer
+                 COMMAND mesh_registry_tests --gpu-v0109-parallel-cl-scratch)
+        add_test(NAME gpu_v0109_as_and_non_as_same_cl_debug_layer
+                 COMMAND mesh_registry_tests --gpu-v0109-as-non-as-same-cl)
+        add_test(NAME gpu_v0109_tier0_upload_reset_debug_layer
+                 COMMAND mesh_registry_tests --gpu-v0109-tier0-upload-reset)
+        add_test(NAME mesh_v0109_cpu_prep_microbench
+                 COMMAND mesh_registry_tests --cpu-microbench)
         add_test(NAME mesh_warmer_debug_smoke COMMAND mesh_registry_tests --warmer-debug-smoke)
         add_test(NAME mesh_coldstart_debug_layer
                  COMMAND powershell -NoProfile -ExecutionPolicy Bypass

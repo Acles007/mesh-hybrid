@@ -1381,6 +1381,16 @@ int test_v0105_gpu_topo_debug_layer_main();
 int test_warmer_debug_smoke_main();
 int test_warmer_logic_main();
 int test_log_sync_main();
+int test_v0108_hotfix_main();
+int test_v0109_block1_main();
+int test_v0109_block2_main();
+int test_v0109_block3_main();
+int test_v0109_block3_microbench_main();
+int test_v0109_gpu_barycentrics_root_sig_main();
+int test_v0109_gpu_scratch_reuse_main();
+int test_v0109_gpu_parallel_cl_scratch_main();
+int test_v0109_gpu_as_non_as_same_cl_main();
+int test_v0109_gpu_tier0_upload_reset_main();
 
 int main(int argc, char** argv) {
     ConfigureAgilitySdkExportsAtStartup();
@@ -1391,6 +1401,16 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[1], "--gpu-topo-debug-layer") == 0) return test_v0105_gpu_topo_debug_layer_main();
         if (std::strcmp(argv[1], "--gpu-block3-root-sig-auto") == 0) return test_v0106_gpu_block3_auto_main();
         if (std::strcmp(argv[1], "--gpu-block3-root-sig-topo-off") == 0) return test_v0106_gpu_block3_topo_off_main();
+        if (std::strcmp(argv[1], "--gpu-v0109-barycentrics-root-sig") == 0)
+            return test_v0109_gpu_barycentrics_root_sig_main();
+        if (std::strcmp(argv[1], "--gpu-v0109-scratch-reuse") == 0) return test_v0109_gpu_scratch_reuse_main();
+        if (std::strcmp(argv[1], "--gpu-v0109-parallel-cl-scratch") == 0)
+            return test_v0109_gpu_parallel_cl_scratch_main();
+        if (std::strcmp(argv[1], "--gpu-v0109-as-non-as-same-cl") == 0)
+            return test_v0109_gpu_as_non_as_same_cl_main();
+        if (std::strcmp(argv[1], "--gpu-v0109-tier0-upload-reset") == 0)
+            return test_v0109_gpu_tier0_upload_reset_main();
+        if (std::strcmp(argv[1], "--cpu-microbench") == 0) return test_v0109_block3_microbench_main();
         if (std::strcmp(argv[1], "--warmer-debug-smoke") == 0) return test_warmer_debug_smoke_main();
         if (std::strcmp(argv[1], "--dump-registry") == 0 && argc == 3) {
             const std::wstring path = WidenArg(argv[2]);
@@ -1398,7 +1418,11 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "uso: mesh_registry_tests [--gpu-hooks | --gpu-swapchain | --gpu-execute-indirect | "
                              "--gpu-topo-debug-layer | --gpu-block3-root-sig-auto | "
-                             "--gpu-block3-root-sig-topo-off | --warmer-debug-smoke | --dump-registry <path>]\n");
+                             "--gpu-block3-root-sig-topo-off | --gpu-v0109-barycentrics-root-sig | "
+                             "--gpu-v0109-scratch-reuse | --gpu-v0109-parallel-cl-scratch | "
+                             "--gpu-v0109-as-non-as-same-cl | --gpu-v0109-tier0-upload-reset | "
+                             "--cpu-microbench | --warmer-debug-smoke | "
+                             "--dump-registry <path>]\n");
         return 2;
     }
     int rc = test_proxy_utils_main();
@@ -1434,6 +1458,14 @@ int main(int argc, char** argv) {
     rc = test_warmer_logic_main();
     if (rc != 0) return rc;
     rc = test_log_sync_main();
+    if (rc != 0) return rc;
+    rc = test_v0108_hotfix_main();
+    if (rc != 0) return rc;
+    rc = test_v0109_block1_main();
+    if (rc != 0) return rc;
+    rc = test_v0109_block2_main();
+    if (rc != 0) return rc;
+    rc = test_v0109_block3_main();
     if (rc != 0) return rc;
     rc = RunRegistryLoaderTests();
     if (rc != 0) return rc;

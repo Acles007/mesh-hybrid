@@ -444,7 +444,8 @@ void TestRootSignatureVariants() {
         Check(g.cost == 64u && c.cost == 64u, "56dw: coste exacto 64/64");
     }
 
-    // 3) 62 DWORDs mixto: intento1 no cabe, intento2 full, coste 54/54.
+    // 3) 62 DWORDs mixto: v0.10.9 encoge 32BIT_CONSTANTS >2 DW a CBV en el
+    // intento 1 (conserva MESH) hasta caber en full (42+12=54).
     {
         const D3D12_ROOT_PARAMETER1 params[] = {
             RsConstParam(0, 20, D3D12_SHADER_VISIBILITY_MESH),
@@ -463,23 +464,32 @@ void TestRootSignatureVariants() {
         Check(mh::emu::BuildRootSignatureVariants(blob.data(), blob.size(), rw, false),
               "62dw: variantes construidas");
         Check(!rw.offIsCbv, "62dw: full (42+12=54)");
-        Check((rw.gfxParamMap == std::vector<int32_t>{-1, 0, 1}), "62dw: gfxParamMap [-1,0,1]");
+        Check((rw.gfxParamMap == std::vector<int32_t>{0, 1, 2}), "62dw: gfxParamMap [0,1,2]");
+        Check((rw.gfxCbvShrink == std::vector<std::pair<uint32_t, uint32_t>>{{2u, 22u}}),
+              "62dw: gfxCbvShrink [(2,22)]");
         Check((rw.computeParamMap == std::vector<int32_t>{0, -1, 1}), "62dw: computeParamMap [0,-1,1]");
-        Check(rw.emuUav == 2 && rw.emuArgsCompute == 4 && rw.emuOffCompute == 5 && rw.emuSrv == 3 &&
-                  rw.emuArgsGfx == 4 && rw.emuOffGfx == 5,
+        Check(rw.emuUav == 2 && rw.emuArgsCompute == 4 && rw.emuOffCompute == 5 && rw.emuSrv == 4 &&
+                  rw.emuArgsGfx == 5 && rw.emuOffGfx == 6,
               "62dw: indices exactos full");
         InspectedRs g, c;
         Check(InspectRsBlob(api, rw.gfxBlob, g) && InspectRsBlob(api, rw.computeBlob, c), "62dw: deserializa");
         Check(g.cost == 54u && c.cost == 54u, "62dw: coste 54/54");
-        Check(g.paramRegs.size() >= 2 && g.paramRegs[0] == 1 && g.paramRegs[1] == 2,
-              "62dw: gfx conserva PIXEL/ALL");
-        Check((g.paramVis.size() >= 2 && g.paramVis[0] == static_cast<UINT>(D3D12_SHADER_VISIBILITY_PIXEL) &&
-               g.paramVis[1] == static_cast<UINT>(D3D12_SHADER_VISIBILITY_ALL)),
-              "62dw: gfx vis PIXEL/ALL");
+        Check(g.paramRegs.size() >= 3 && g.paramRegs[0] == 0 && g.paramRegs[1] == 1 && g.paramRegs[2] == 2,
+              "62dw: gfx conserva MESH/PIXEL/ALL (reg 0/1/2)");
+        Check((g.paramVis.size() >= 3 && g.paramVis[0] == static_cast<UINT>(D3D12_SHADER_VISIBILITY_VERTEX) &&
+               g.paramVis[1] == static_cast<UINT>(D3D12_SHADER_VISIBILITY_PIXEL) &&
+               g.paramVis[2] == static_cast<UINT>(D3D12_SHADER_VISIBILITY_ALL)),
+              "62dw: gfx vis VERTEX/PIXEL/ALL");
+        Check(g.paramTypes.size() >= 3 && g.paramTypes[2] == D3D12_ROOT_PARAMETER_TYPE_CBV,
+              "62dw: parametro ALL sobre 2DW convertido a root CBV");
         Check(g.paramTypes.back() == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
               "62dw: full usa root constants b0[6]");
         Check(g.paramSpaces.back() == 999u, "62dw: b0 full space999");
-        Check((g.samplerRegs == std::vector<UINT>{1, 2}), "62dw: gfx samplers PIXEL/ALL");
+        Check((g.samplerRegs == std::vector<UINT>{0, 1, 2}), "62dw: gfx samplers MESH/PIXEL/ALL");
+        Check((g.samplerVis == std::vector<UINT>{static_cast<UINT>(D3D12_SHADER_VISIBILITY_VERTEX),
+                                                 static_cast<UINT>(D3D12_SHADER_VISIBILITY_PIXEL),
+                                                 static_cast<UINT>(D3D12_SHADER_VISIBILITY_ALL)}),
+              "62dw: gfx sampler vis VERTEX/PIXEL/ALL");
         Check(c.paramRegs.size() >= 2 && c.paramRegs[0] == 0 && c.paramRegs[1] == 2,
               "62dw: compute conserva MESH/ALL");
         Check(c.paramVis[0] == static_cast<UINT>(D3D12_SHADER_VISIBILITY_ALL) &&
@@ -488,7 +498,7 @@ void TestRootSignatureVariants() {
         Check((c.samplerRegs == std::vector<UINT>{0, 2}), "62dw: compute samplers MESH/ALL");
     }
 
-    // 4) 64 DWORDs mixto: full, coste 56/56.
+    // 4) 64 DWORDs mixto: encoge ALL 24 DW a CBV en intento 1; full 54/56.
     {
         const D3D12_ROOT_PARAMETER1 params[] = {
             RsConstParam(0, 20, D3D12_SHADER_VISIBILITY_MESH),
@@ -507,11 +517,17 @@ void TestRootSignatureVariants() {
         Check(mh::emu::BuildRootSignatureVariants(blob.data(), blob.size(), rw, false),
               "64dw-mix: variantes construidas");
         Check(!rw.offIsCbv, "64dw-mix: full");
-        Check((rw.gfxParamMap == std::vector<int32_t>{-1, 0, 1}), "64dw-mix: gfxMap");
+        Check((rw.gfxParamMap == std::vector<int32_t>{0, 1, 2}), "64dw-mix: gfxMap [0,1,2]");
+        Check((rw.gfxCbvShrink == std::vector<std::pair<uint32_t, uint32_t>>{{2u, 24u}}),
+              "64dw-mix: gfxCbvShrink [(2,24)]");
         Check((rw.computeParamMap == std::vector<int32_t>{0, -1, 1}), "64dw-mix: computeMap");
+        Check(rw.emuUav == 2 && rw.emuSrv == 4 && rw.emuArgsGfx == 5 && rw.emuOffGfx == 6,
+              "64dw-mix: indices exactos full");
         InspectedRs g, c;
         Check(InspectRsBlob(api, rw.gfxBlob, g) && InspectRsBlob(api, rw.computeBlob, c), "64dw-mix: deserializa");
-        Check(g.cost == 56u && c.cost == 56u, "64dw-mix: coste 56/56");
+        Check(g.cost == 54u && c.cost == 56u, "64dw-mix: coste 54/56");
+        Check(g.paramTypes.size() >= 3 && g.paramTypes[2] == D3D12_ROOT_PARAMETER_TYPE_CBV,
+              "64dw-mix: ALL encogido a CBV en GFX");
     }
 
     // 5) 64 DWORDs todo ALL: no cabe ni en compact -> false limpio.
@@ -533,7 +549,8 @@ void TestRootSignatureVariants() {
               "64dw-all: salida reseteada sin variantes");
     }
 
-    // 6) MESH+PIXEL grandes: intento1 (70) no cabe, intento2 sin MESH (full) si.
+    // 6) MESH+PIXEL grandes: v0.10.9 encoge MESH 30 DW a CBV y conserva MESH
+    // en GFX (full 54/62).
     {
         const D3D12_ROOT_PARAMETER1 params[] = {
             RsConstParam(0, 30, D3D12_SHADER_VISIBILITY_MESH),
@@ -551,15 +568,23 @@ void TestRootSignatureVariants() {
         mh::emu::RootSigRewrite rw;
         Check(mh::emu::BuildRootSignatureVariants(blob.data(), blob.size(), rw, false),
               "large: variantes construidas");
-        Check(!rw.offIsCbv, "large: full (compute 62, gfx 52)");
-        Check((rw.gfxParamMap == std::vector<int32_t>{-1, 0, 1}), "large: GFX descarta MESH");
+        Check(!rw.offIsCbv, "large: full (compute 62, gfx 54)");
+        Check((rw.gfxParamMap == std::vector<int32_t>{0, 1, 2}), "large: GFX conserva MESH");
+        Check((rw.gfxCbvShrink == std::vector<std::pair<uint32_t, uint32_t>>{{0u, 30u}}),
+              "large: gfxCbvShrink [(0,30)]");
         Check((rw.computeParamMap == std::vector<int32_t>{0, -1, 1}), "large: compute conserva MESH");
         InspectedRs g, c;
         Check(InspectRsBlob(api, rw.gfxBlob, g) && InspectRsBlob(api, rw.computeBlob, c), "large: deserializa");
-        Check(g.cost == 52u && c.cost == 62u, "large: costes 52/62");
-        Check(g.paramRegs.size() >= 2 && g.paramRegs[0] == 1 && g.paramRegs[1] == 2,
-              "large: gfx PIXEL/ALL");
-        Check((g.samplerRegs == std::vector<UINT>{1, 2}), "large: gfx samplers PIXEL/ALL");
+        Check(g.cost == 54u && c.cost == 62u, "large: costes 54/62");
+        Check(g.paramRegs.size() >= 3 && g.paramRegs[0] == 0 && g.paramRegs[1] == 1 && g.paramRegs[2] == 2,
+              "large: gfx MESH/PIXEL/ALL");
+        Check(g.paramTypes.size() >= 3 && g.paramTypes[0] == D3D12_ROOT_PARAMETER_TYPE_CBV,
+              "large: MESH b0[30] encogido a root CBV");
+        Check((g.paramVis.size() >= 3 && g.paramVis[0] == static_cast<UINT>(D3D12_SHADER_VISIBILITY_VERTEX) &&
+               g.paramVis[1] == static_cast<UINT>(D3D12_SHADER_VISIBILITY_PIXEL) &&
+               g.paramVis[2] == static_cast<UINT>(D3D12_SHADER_VISIBILITY_ALL)),
+              "large: gfx vis VERTEX/PIXEL/ALL");
+        Check((g.samplerRegs == std::vector<UINT>{0, 1, 2}), "large: gfx samplers MESH/PIXEL/ALL");
         Check(c.paramRegs[0] == 0 && c.paramRegs[1] == 2, "large: compute MESH/ALL");
         Check((c.samplerRegs == std::vector<UINT>{0, 2}), "large: compute samplers MESH/ALL");
     }
