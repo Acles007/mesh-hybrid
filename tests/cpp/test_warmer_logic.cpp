@@ -143,26 +143,43 @@ void TestDiscoveryAndPlanning() {
     const fs::path tmp = fs::temp_directory_path(ec) /
                          ("mesh_hybrid_warmer_test_" + std::to_string(stamp));
     if (ec) return;
-    const fs::path v10 = tmp / "v10";
-    fs::create_directories(v10 / "0000000000000002", ec);
-    fs::create_directories(v10 / "0000000000000001", ec);
-    fs::create_directories(v10 / "not_a_hash", ec);
-    fs::create_directories(v10 / "0000000000000003", ec);
+    const fs::path v11 = tmp / "v11_cg14";
+    fs::create_directories(v11 / "0000000000000002", ec);
+    fs::create_directories(v11 / "0000000000000001", ec);
+    fs::create_directories(v11 / "not_a_hash", ec);
+    fs::create_directories(v11 / "0000000000000003", ec);
+    fs::create_directories(v11 / "0000000000000004_np", ec);
     {
-        // Un fichero suelto en v10 debe ignorarse.
-        std::FILE* f = std::fopen((v10 / "archivo.txt").string().c_str(), "wb");
+        // Un fichero suelto en <rev> debe ignorarse.
+        std::FILE* f = std::fopen((v11 / "archivo.txt").string().c_str(), "wb");
         if (f) std::fclose(f);
     }
+    {
+        uint64_t h = 0;
+        bool packed = true;
+        Check(ParseBundleDirName("0123456789ABCDEF", h, packed) && h == 0x0123456789abcdefull && packed,
+              "ParseBundleDirName packed");
+        Check(ParseBundleDirName("0123456789abcdef_np", h, packed) && h == 0x0123456789abcdefull && !packed,
+              "ParseBundleDirName _np");
+        Check(!ParseBundleDirName("0123456789abcdef_xx", h, packed), "ParseBundleDirName sufijo invalido");
+        Check(!ParseBundleDirName("_np", h, packed), "ParseBundleDirName _np vacio");
+    }
     const auto found = DiscoverBundles(tmp.wstring(), 10);
-    Check(found.size() == 4, "DiscoverBundles encuentra 4 directorios (ignora ficheros)");
-    Check(found.size() >= 4 && found[0].dirName == "0000000000000001" && found[1].dirName == "0000000000000002",
+    Check(found.size() == 5, "DiscoverBundles encuentra 5 directorios (ignora ficheros)");
+    Check(found.size() >= 5 && found[0].dirName == "0000000000000001" && found[1].dirName == "0000000000000002" &&
+              found[2].dirName == "0000000000000003" && found[3].dirName == "0000000000000004_np",
           "DiscoverBundles orden deterministico");
     bool sawInvalid = false;
+    bool sawNp = false;
     for (const auto& d : found) {
         if (d.dirName == "not_a_hash") sawInvalid = !d.nameValid;
+        if (d.dirName == "0000000000000004_np" && d.nameValid) {
+            sawNp = !d.packedAttr && d.layoutHash == 4ull;
+        }
         if (d.nameValid) Check(d.layoutHash != 0 || d.dirName == "0000000000000000", "DiscoverBundles hash");
     }
     Check(sawInvalid, "DiscoverBundles marca nombre invalido");
+    Check(sawNp, "DiscoverBundles marca _np como non-packed");
     Check(DiscoverBundles((tmp / "missing").wstring(), 10).empty(), "DiscoverBundles sin raiz vacio");
     fs::remove_all(tmp, ec);
 
@@ -362,13 +379,13 @@ void TestRegistryDiscoveryAndFailure() {
         Check(!missingCands.empty() && m == missingCands.front(), "default = primer candidato");
     }
 
-    // Cache root: primer candidato con bundles (v10/<hash>) gana.
+    // Cache root: primer candidato con bundles (v11_cg14/<hash>) gana.
     const fs::path cacheExe = exeDir / "cache" / "translated";
     const fs::path cacheBuild = cwd / "cache" / "translated";
     const fs::path cacheWarm = cwd / "build" / "warm_sample" / "cache" / "translated";
-    fs::create_directories(cacheExe / "v10" / "0000000000000001", ec);
-    fs::create_directories(cacheBuild / "v10" / "0000000000000002", ec);
-    fs::create_directories(cacheWarm / "v10" / "0000000000000003", ec);
+    fs::create_directories(cacheExe / "v11_cg14" / "0000000000000001", ec);
+    fs::create_directories(cacheBuild / "v11_cg14" / "0000000000000002", ec);
+    fs::create_directories(cacheWarm / "v11_cg14" / "0000000000000003", ec);
     const auto cacheCands = BuildCacheRootCandidates(exeDir.wstring(), cwd.wstring());
     Check(cacheCands.size() >= 3, "BuildCacheRootCandidates incluye exeDir/cwd/build/cache");
     bool hasBundles = false;

@@ -862,6 +862,7 @@ class TestVertexStrideSyncMetadata(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             from test_analyze_cache_root import (  # noqa: WPS433
                 V_AVAILABLE,
+                V_NAN,
                 build_bundle,
                 prepare_case,
             )
@@ -874,7 +875,7 @@ class TestVertexStrideSyncMetadata(unittest.TestCase):
                 fast_flags=0,
                 fast_cs=None,
                 fast_vs=None,
-                fallback_flags=V_AVAILABLE,
+                fallback_flags=V_AVAILABLE | V_NAN,
                 fallback_overrides={"vertex_bytes": 48},
             )
             meta, _arts, _crc = am.load_bundle(

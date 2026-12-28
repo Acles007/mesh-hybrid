@@ -221,8 +221,8 @@ FastCheckInput MakeValidFast() {
     f.fastIndexSize = 4;
     f.fastIndexR16 = false;
     f.fastCompacted = false;
-    f.fastDrawArgsOffset = 256u << 20;
-    f.fastTrashOffset = (256u << 20) + (64u * 1024u);
+    f.fastDrawArgsOffset = 48u << 20;
+    f.fastTrashOffset = (48u << 20) + (64u * 1024u);
     return f;
 }
 
@@ -340,12 +340,12 @@ void TestFastFallbackValidation() {
     fb.entryNumThreadsY = 1;
     fb.entryNumThreadsZ = 1;
     fb.entryOutputTopology = 3;
-    fb.scratchCap = 256u << 20;
+    fb.scratchCap = 48u << 20;
     fb.fallbackIndexSize = 4;
     fb.fallbackIndexR16 = false;
     fb.fallbackCompacted = false;
-    fb.fallbackDrawArgsOffset = 256u << 20;
-    fb.fallbackTrashOffset = (256u << 20) + (64u * 1024u);
+    fb.fallbackDrawArgsOffset = 48u << 20;
+    fb.fallbackTrashOffset = (48u << 20) + (64u * 1024u);
     Check(ValidateFallbackVariant(fb) == FastReject::kNone, "FALLBACK valido pasa");
     {
         // Hito 6 (B4): flags de VariantMeta.fallback (ABI 11).
@@ -404,7 +404,7 @@ void TestFastFallbackValidation() {
     }
     {
         FallbackCheckInput f2 = fb;
-        f2.fallbackIdxRegion = 256u << 20;
+        f2.fallbackIdxRegion = 48u << 20;
         f2.fallbackVertexBytes = 32;
         Check(ValidateFallbackVariant(f2) == FastReject::kMetaVertsMismatch, "FALLBACK scratch overflow");
     }
@@ -420,11 +420,11 @@ void TestFastFallbackValidation() {
         f2.fallbackVertexBytes = 0xFFFFFFFFu;
         Check(ValidateFallbackVariant(f2) == FastReject::kMetaVertsMismatch, "FALLBACK vertexBytes UINT32_MAX rechazado");
         FallbackCheckInput f3 = fb;
-        f3.fallbackIdxRegion = (256u << 20) + 1u;
+        f3.fallbackIdxRegion = (48u << 20) + 1u;
         Check(ValidateFallbackVariant(f3) == FastReject::kMetaVertsMismatch, "FALLBACK idx_region > scratchCap");
         // frontera exacta de layout de scratch (indices + vertices)
         FallbackCheckInput f4 = fb;
-        const uint64_t cap = 256ull << 20;
+        const uint64_t cap = 48ull << 20;
         const uint64_t idxPerGroup = 126ull * 12ull;
         uint64_t maxG = cap / (idxPerGroup + 64ull * 32ull);
         uint64_t idxReg = (maxG * idxPerGroup + 255ull) & ~255ull;
@@ -452,8 +452,8 @@ void TestFastFallbackValidation() {
 
 void TestFastCompactedValidation() {
     using namespace mh::registry;
-    constexpr uint32_t kCap = 256u << 20;
-    constexpr uint32_t kDrawArgsOffset = 256u << 20;
+    constexpr uint32_t kCap = 48u << 20;
+    constexpr uint32_t kDrawArgsOffset = 48u << 20;
     constexpr uint32_t kArgsRegion = 64u * 1024u;
     constexpr uint32_t kTrashOffset = kCap + kArgsRegion;
     auto expectFast = [](FastCheckInput f, FastReject want, const char* what) {
@@ -566,7 +566,7 @@ void TestFastCompactedValidation() {
         f.fastDrawArgsOffset = 0x1234;
         expectFast(f, FastReject::kMetaOffsetsMismatch, "draw_args_offset incoherente rechazado");
         FastCheckInput f2 = makeCompactedR16();
-        f2.fastTrashOffset = (256u << 20) + 256u;  // offset ABI 10
+        f2.fastTrashOffset = (48u << 20) + 256u;  // offset incoherente
         expectFast(f2, FastReject::kMetaOffsetsMismatch, "trash_offset ABI10 rechazado");
     }
     // FALLBACK: index_size==4 y sin INDEX_R16/COMPACTED; offsets ABI 11.

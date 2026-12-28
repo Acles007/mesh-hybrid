@@ -89,17 +89,23 @@ struct DiscoveredBundle {
     std::wstring dirPath;
     std::string dirName;
     uint64_t layoutHash = 0;
+    bool packedAttr = false;
     bool nameValid = false;
 };
 
 // Nombre exactamente 16 digitos hex (valor = parse interpretando texto como
 // %016llx, igual que FormatHex16).
 bool ParseLayoutHashDirName(const std::string& name, uint64_t& out) noexcept;
+// v0.10.11: <layout16> (packed) o <layout16>_np (non-packed).
+bool ParseBundleDirName(const std::string& name, uint64_t& outHash, bool& outPacked) noexcept;
 
-// Escanea <cache_root>\v<convertAbi>\<layout_hash_hex16>\ (solo directorios),
+// Escanea <cache_root>\<DxilCacheDir>\<layout16|layout16_np> (solo directorios),
 // ordenado deterministicamente por nombre. Nunca lanza; si no existe devuelve
 // vacio.
-std::vector<DiscoveredBundle> DiscoverBundles(const std::wstring& cacheRoot, uint32_t convertAbi);
+std::vector<DiscoveredBundle> DiscoverBundles(const std::wstring& cacheRoot);
+inline std::vector<DiscoveredBundle> DiscoverBundles(const std::wstring& cacheRoot, uint32_t /*convertAbi*/) {
+    return DiscoverBundles(cacheRoot);
+}
 
 // ---------------------------------------------------------------------------
 // Hito 4.1: autodescubrimiento de registro y cache root (solo cuando no hay
@@ -114,8 +120,12 @@ std::wstring DiscoverRegistryPath(const std::vector<std::wstring>& candidates, b
 std::vector<std::wstring> BuildCacheRootCandidates(const std::wstring& exeDir, const std::wstring& cwd);
 // Devuelve el primer candidato con bundles (hasBundlesOut=true) o el primero
 // por defecto (hasBundlesOut=false; el caller avisa no_bundles).
-std::wstring DiscoverCacheRoot(const std::vector<std::wstring>& candidates, uint32_t convertAbi,
+std::wstring DiscoverCacheRoot(const std::vector<std::wstring>& candidates,
                                bool* hasBundlesOut = nullptr) noexcept;
+inline std::wstring DiscoverCacheRoot(const std::vector<std::wstring>& candidates, uint32_t /*convertAbi*/,
+                                      bool* hasBundlesOut = nullptr) noexcept {
+    return DiscoverCacheRoot(candidates, hasBundlesOut);
+}
 
 // Directorios de sidecars (RS o shaders/PS): ordenados y deduplicados por ruta
 // normalizada (case-insensitive en Windows). Prioridad: explicitos

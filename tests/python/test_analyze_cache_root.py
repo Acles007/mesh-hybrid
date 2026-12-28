@@ -58,6 +58,9 @@ ARTIFACT_ORDER = (
     "fallback_vs.dxil",
 )
 
+# Revision de codegen DXIL de la cache (Rust v0.10.16); el ABI sigue siendo 11.
+CODEGEN_DIR = "v11_cg14"
+
 
 def run_analyze(
     out_dir: Path,
@@ -140,7 +143,7 @@ def compute_fast_layout(
         return 0, 0
     if index_size not in (2, 4):
         return 0, 0
-    if flags & V_COMPACTED:
+    if flags & (V_COMPACTED | V_INDEX_R16):
         idx_bytes = max_prims * 3 * index_size
         limit = am.KMAX_FAST_GROUPS
         if index_size == 2:
@@ -156,12 +159,57 @@ def compute_fast_layout(
     return exp_groups, exp_region
 
 
+def _noncompacted_layout(
+    max_verts: int, max_prims: int, vertex_bytes: int, bpp: int
+) -> tuple[int, int] | None:
+    cap = am.KSCRATCH_CAP
+    ib = max_prims * bpp
+    if vertex_bytes > cap or (
+        vertex_bytes != 0 and max_verts > cap // vertex_bytes
+    ):
+        return None
+    vb = max_verts * vertex_bytes
+    denom = ib + vb
+    if denom == 0 or denom > cap:
+        return None
+    groups = cap // denom
+    if groups == 0:
+        return None
+    region = ((groups * ib + 255) // 256) * 256
+    while groups > 0 and region + groups * vb > cap:
+        groups -= 1
+    if groups == 0:
+        return None
+    return groups, region
+
+
+def compute_fallback_layout(
+    max_verts: int,
+    max_prims: int,
+    vertex_bytes: int,
+    output_topology: int = rs.MregOutputTopology.TRIANGLE,
+) -> tuple[int, int]:
+    """Calcula (max_groups, idx_region) esperados por ABI 11 para FALLBACK."""
+    if not (1 <= max_verts <= 256) or not (1 <= max_prims <= 256):
+        return 0, 0
+    if vertex_bytes <= 0:
+        return 0, 0
+    bpp = 8 if output_topology == 2 else 12
+    result = _noncompacted_layout(max_verts, max_prims, vertex_bytes, bpp)
+    if result is not None:
+        return result
+    alt = _noncompacted_layout(
+        max_verts, max_prims, vertex_bytes, 12 if bpp == 8 else 8
+    )
+    return alt if alt is not None else (0, 0)
+
+
 def build_bundle(
     cache_root: Path,
     entry: rs.RegistryEntry,
     *,
     fast_flags: int = V_AVAILABLE | V_INDEX_ONLY,
-    fallback_flags: int = V_AVAILABLE,
+    fallback_flags: int = V_AVAILABLE | V_NAN,
     fast_cs: bytes | None = b"FAST-CS-DXIL-0123456789",
     fast_vs: bytes | None = b"FAST-VS-DXIL-ABCDEFGHIJ",
     fallback_cs: bytes | None = b"FALLBACK-CS-DXIL-0123456789",
@@ -172,8 +220,15 @@ def build_bundle(
     bundle_crc_override: int | None = None,
     write_crc_file: bool = True,
     crc_text_override: str | None = None,
+    dir_parity: bool | None = None,
 ) -> tuple[Path, int]:
-    """Crea un bundle sintético válido (salvo overrides) y devuelve (dir, crc)."""
+    """Crea un bundle sintético válido (salvo overrides) y devuelve (dir, crc).
+
+    El directorio canonico es ``v11_cg14/<layout16>`` si el flag efectivo del
+    fallback incluye ``V_PACKED_ATTR`` o ``v11_cg14/<layout16>_np`` si no.
+    ``dir_parity`` fuerza la paridad del directorio (p. ej. para probar un
+    meta packed colocado en ``_np``).
+    """
     geo = entry.geometry
     ident = entry.identity
     abi = rs.KCONVERT_ABI_CURRENT
@@ -228,10 +283,14 @@ def build_bundle(
     )
     fopts.setdefault("max_groups", fgroups)
     fopts.setdefault("idx_region", fregion)
-    # El analizador conserva la validez laxa previa para fallback (layout no
-    # validado); los fixtures usan 0 salvo override.
-    bopts.setdefault("max_groups", 0)
-    bopts.setdefault("idx_region", 0)
+    bgroups, bregion = compute_fallback_layout(
+        bopts["max_verts"],
+        bopts["max_prims"],
+        bopts["vertex_bytes"],
+        getattr(geo, "output_topology", rs.MregOutputTopology.TRIANGLE),
+    )
+    bopts.setdefault("max_groups", bgroups)
+    bopts.setdefault("idx_region", bregion)
 
     payloads = {
         "fast_cs.dxil": fast_cs,
@@ -292,7 +351,10 @@ def build_bundle(
     meta[192:196] = struct.pack("<I", final_crc)
     meta[196:208] = b"\x00" * 12
 
-    bdir = cache_root / f"v{abi}" / f"{lh:016x}"
+    effective_packed = bool(bopts["flags"] & V_PACKED_ATTR)
+    parity = effective_packed if dir_parity is None else bool(dir_parity)
+    bname = f"{lh:016x}" + ("" if parity else "_np")
+    bdir = cache_root / CODEGEN_DIR / bname
     bdir.mkdir(parents=True, exist_ok=True)
     (bdir / "meta.bin").write_bytes(bytes(meta))
     for name, payload in payloads.items():
@@ -347,7 +409,12 @@ class TestCacheRootValidBundle(unittest.TestCase):
                 fallback_flags=V_AVAILABLE | V_NAN,
             )
             self.assertNotEqual(expected_crc, 0)
-            self.assertEqual(bdir, cache_root / f"v{rs.KCONVERT_ABI_CURRENT}" / f"{base_entry.identity.layout_hash:016x}")
+            self.assertEqual(
+                bdir,
+                cache_root
+                / CODEGEN_DIR
+                / f"{base_entry.identity.layout_hash:016x}_np",
+            )
 
             out = root / "out_cache"
             proc = run_analyze(out, assets, logs, cache_root)
@@ -430,25 +497,31 @@ class TestCacheRootValidBundle(unittest.TestCase):
             for name in ARTIFACT_ORDER:
                 self.assertIn(name, arts)
 
-    def test_valid_bundle_without_index_only_does_not_set_fast_flag(self):
+    def test_fast_available_without_index_only_is_rejected_fail_closed(self):
+        """Paridad Rust v0.10.16 (`bundle_flags_valid`): FAST AVAILABLE sin
+        INDEX_ONLY es una combinacion invalida y se rechaza fail-closed."""
         with tempfile.TemporaryDirectory() as td:
             root, assets, logs, _out_base, base_entry = prepare_case(td)
             cache_root = root / "cache"
-            # FAST disponible pero sin INDEX_ONLY -> no se marca bit 16.
-            _bdir, expected_crc = build_bundle(
-                cache_root, base_entry, fast_flags=V_AVAILABLE
-            )
+            lh = base_entry.identity.layout_hash
+            build_bundle(cache_root, base_entry, fast_flags=V_AVAILABLE)
+            with self.assertRaises(am.BundleError):
+                am.load_bundle(cache_root, lh, rs.KCONVERT_ABI_CURRENT)
             out = root / "out_cache"
             proc = run_analyze(out, assets, logs, cache_root)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             ent = rs.read_registry(out / "mesh_registry.bin").entries[0]
-            self.assertEqual(ent.name_artifact.artifact_crc32, expected_crc)
+            self.assertEqual(ent.name_artifact.artifact_crc32, 0)
             self.assertFalse(
                 ent.classify.flags & rs.MregFlags.INDEX_ONLY_FASTPATH
             )
-            # FAST AVAILABLE sin INDEX_ONLY no cuenta como FAST realmente
-            # disponible: se aplica el stride empaquetado del FALLBACK.
-            self.assertEqual(ent.geometry.vertex_stride, 24)
+            self.assertEqual(ent.geometry.vertex_stride, 0)
+            rep = json.loads((out / "mesh_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["summary"]["bundles_invalid"], 1)
+            self.assertEqual(
+                rep["groups"][0]["effective_decision"],
+                rs.MregClassification.FULL_COMPUTE_FALLBACK,
+            )
 
     def test_valid_fallback_only_bundle_fills_crc_without_index_only(self):
         with tempfile.TemporaryDirectory() as td:
@@ -522,7 +595,7 @@ class TestCacheRootValidBundle(unittest.TestCase):
                 fast_flags=0,
                 fast_cs=None,
                 fast_vs=None,
-                fallback_flags=V_AVAILABLE | V_LOWER16,
+                fallback_flags=V_AVAILABLE | V_NAN | V_LOWER16,
                 fallback_overrides={"vertex_bytes": 48},
             )
             out = root / "out_cache"
@@ -638,7 +711,6 @@ class TestCacheRootFailSafe(unittest.TestCase):
                         base_entry,
                         meta_overrides={"layout_hash": ident.layout_hash ^ 0x1},
                     )
-                    bdir = cache_root / f"v{rs.KCONVERT_ABI_CURRENT}" / f"{ident.layout_hash:016x}"
                 elif case == "wrong_ms_hash":
                     build_bundle(
                         cache_root,
@@ -691,8 +763,7 @@ class TestCacheRootFailSafe(unittest.TestCase):
                         fast_overrides={"vertex_bytes": 24},
                     )
                 elif case == "bad_meta_bundle_crc":
-                    build_bundle(cache_root, base_entry)
-                    bdir = cache_root / f"v{rs.KCONVERT_ABI_CURRENT}" / f"{ident.layout_hash:016x}"
+                    bdir, _crc = build_bundle(cache_root, base_entry)
                     raw = bytearray((bdir / "meta.bin").read_bytes())
                     raw[192] ^= 0xFF
                     (bdir / "meta.bin").write_bytes(bytes(raw))
@@ -716,7 +787,6 @@ class TestCacheRootFailSafe(unittest.TestCase):
                     )
                 else:
                     bdir, _crc = build_bundle(cache_root, base_entry)
-                    bdir = cache_root / f"v{rs.KCONVERT_ABI_CURRENT}" / f"{ident.layout_hash:016x}"
                     if case == "bad_magic":
                         raw = bytearray((bdir / "meta.bin").read_bytes())
                         raw[0:4] = struct.pack("<I", 0x12345678)
@@ -763,7 +833,9 @@ class TestNanFreeFastVariant(unittest.TestCase):
             self.assertNotEqual(expected_crc, 0)
             self.assertEqual(
                 bdir,
-                cache_root / f"v{rs.KCONVERT_ABI_CURRENT}" / f"{base_entry.identity.layout_hash:016x}",
+                cache_root
+                / CODEGEN_DIR
+                / f"{base_entry.identity.layout_hash:016x}_np",
             )
 
             meta, artifacts, crc = am.load_bundle(
@@ -899,7 +971,7 @@ class TestHito5BFlagsAbi11(unittest.TestCase):
             ),
         ]
         expected_layout = {
-            "fast_r32_legacy": (177536, 268434432),
+            "fast_r32_legacy": (33288, 50331648),
             "fast_compacted_r32": (3264, 4935168),
             "fast_compacted_r16": (1024, 774144),
         }
@@ -1092,14 +1164,14 @@ class TestHito5BFlagsAbi11(unittest.TestCase):
                 "legacy_idx_region_incoherent",
                 {
                     "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
-                    "fast_overrides": {"idx_region": 268434432 + 256},
+                    "fast_overrides": {"idx_region": 50331648 + 256},
                 },
             ),
             (
                 "legacy_max_groups_incoherent",
                 {
                     "fast_flags": V_AVAILABLE | V_INDEX_ONLY,
-                    "fast_overrides": {"max_groups": 177537},
+                    "fast_overrides": {"max_groups": 33289},
                 },
             ),
             (

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -28,14 +30,61 @@ struct TrackedBuffer {
     bool isUpload = false;
 };
 
+struct VaIndexEntry {
+    uint64_t sizeBytes = 0;
+    uintptr_t resPtr = 0;
+    bool isUpload = false;
+};
+
 struct GlobalInvQueue {
     std::unordered_map<uintptr_t, TrackedBuffer> buffers;
+    std::map<uint64_t, VaIndexEntry> vaIndex;
     std::vector<std::pair<uint64_t, uint64_t>> pendingRanges;
     std::vector<uint64_t> pendingPsos;
     // Si el mapa de buffers supera kMaxTrackedBuffers se marca overflow y
     // IsUploadHeapVa pasa a devolver true (fail-safe conservador).
     std::atomic<bool> overflow{false};
 };
+
+std::atomic<uint64_t>& InvQueuePushes() noexcept {
+    static std::atomic<uint64_t> a{0};
+    return a;
+}
+void NoteInvQueuePush() noexcept { InvQueuePushes().fetch_add(1, std::memory_order_relaxed); }
+
+std::atomic<uint64_t>& ActiveTopoEntries() noexcept {
+    static std::atomic<uint64_t> a{0};
+    return a;
+}
+std::atomic<uint64_t>& ActiveTopoDirectEntries() noexcept {
+    static std::atomic<uint64_t> a{0};
+    return a;
+}
+std::atomic<uint64_t>& TopoDynamicSkips() noexcept {
+    static std::atomic<uint64_t> a{0};
+    return a;
+}
+std::atomic<uint64_t>& TopoClBypassSkips() noexcept {
+    static std::atomic<uint64_t> a{0};
+    return a;
+}
+
+std::mutex& MsPoolMutex() noexcept {
+    static std::mutex* m = new std::mutex();
+    return *m;
+}
+std::unordered_map<uint64_t, std::vector<uint8_t>>& MsDxbcPool() noexcept {
+    static auto* p = new std::unordered_map<uint64_t, std::vector<uint8_t>>();
+    return *p;
+}
+std::unordered_map<uint64_t, std::optional<mh::dxil::StaticTopologyInfo>>& TopoAnalysisCache() noexcept {
+    static auto* p = new std::unordered_map<uint64_t, std::optional<mh::dxil::StaticTopologyInfo>>();
+    return *p;
+}
+std::atomic<uint64_t>& TopoAnalysisCalls() noexcept {
+    static std::atomic<uint64_t> a{0};
+    return a;
+}
 
 std::mutex& QueueMutex() noexcept {
     static std::mutex* m = new std::mutex();
@@ -235,12 +284,12 @@ size_t TopologyCacheKeyHash::operator()(const TopologyCacheKey& k) const noexcep
     return static_cast<size_t>(h);
 }
 
-std::optional<TopoDepsKey> BuildTopoDepsKey(const TopoDeps& deps, const track::BindState& bs,
-                                            bool (*isUploadVa)(uint64_t)) noexcept {
+std::optional<uint64_t> BuildTopoDepsKeyInto(const TopoDeps& deps, const track::BindState& bs,
+                                             bool (*isUploadVa)(uint64_t),
+                                             std::vector<uint64_t>& trackedVas) noexcept {
+    trackedVas.clear();
     try {
         uint64_t h = 0x517CC1B727220A95ull;
-        TopoDepsKey out{};
-        out.trackedVas.reserve(deps.srvRootParams.size() + deps.cbvRootParams.size());
         auto argAt = [&](uint32_t rp) -> const track::RootArg* {
             if (static_cast<size_t>(rp) >= bs.args.size()) return nullptr;
             return &bs.args[static_cast<size_t>(rp)];
@@ -250,7 +299,7 @@ std::optional<TopoDepsKey> BuildTopoDepsKey(const TopoDeps& deps, const track::B
             if (!a || a->kind != track::RootArg::Srv || a->value == 0) return std::nullopt;
             h = Fold(h, (static_cast<uint64_t>(rp) << 3) | 1ull);
             h = Fold(h, a->value);
-            out.trackedVas.push_back(a->value);
+            trackedVas.push_back(a->value);
         }
         for (uint32_t rp : deps.cbvRootParams) {
             const track::RootArg* a = argAt(rp);
@@ -258,7 +307,7 @@ std::optional<TopoDepsKey> BuildTopoDepsKey(const TopoDeps& deps, const track::B
             if (isUploadVa && isUploadVa(a->value)) return std::nullopt;
             h = Fold(h, (static_cast<uint64_t>(rp) << 3) | 2ull);
             h = Fold(h, a->value);
-            out.trackedVas.push_back(a->value);
+            trackedVas.push_back(a->value);
         }
         for (uint32_t rp : deps.constRootParams) {
             const track::RootArg* a = argAt(rp);
@@ -273,7 +322,20 @@ std::optional<TopoDepsKey> BuildTopoDepsKey(const TopoDeps& deps, const track::B
             h = Fold(h, (static_cast<uint64_t>(rp) << 3) | 3ull);
             h = Fold(h, a->value);
         }
-        out.hash = h;
+        return h;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<TopoDepsKey> BuildTopoDepsKey(const TopoDeps& deps, const track::BindState& bs,
+                                            bool (*isUploadVa)(uint64_t)) noexcept {
+    try {
+        TopoDepsKey out{};
+        out.trackedVas.reserve(deps.srvRootParams.size() + deps.cbvRootParams.size());
+        const auto h = BuildTopoDepsKeyInto(deps, bs, isUploadVa, out.trackedVas);
+        if (!h.has_value()) return std::nullopt;
+        out.hash = *h;
         return out;
     } catch (...) {
         return std::nullopt;
@@ -373,38 +435,45 @@ void RegisterTrackedBuffer(uintptr_t resPtr, uint64_t gpuVa, uint64_t sizeBytes,
     try {
         std::lock_guard<std::mutex> lk(QueueMutex());
         GlobalInvQueue& q = Queue();
-        auto existing = q.buffers.find(resPtr);
-        if (existing == q.buffers.end() && q.buffers.size() >= kMaxTrackedBuffers) {
-            // Tope de tracking: vaciar mapa, invalidar todo y marcar overflow
-            // para que IsUploadHeapVa devuelva true (fail-safe conservador).
+        if (!q.buffers.count(resPtr) && q.buffers.size() >= kMaxTrackedBuffers) {
             q.buffers.clear();
+            q.vaIndex.clear();
             q.overflow.store(true, std::memory_order_release);
             AllGen().fetch_add(1, std::memory_order_release);
             TableBufGen().fetch_add(1, std::memory_order_release);
             PendingSeq().fetch_add(1, std::memory_order_release);
         }
+        auto old = q.buffers.find(resPtr);
+        if (old != q.buffers.end()) {
+            auto vit = q.vaIndex.find(old->second.gpuVa);
+            if (vit != q.vaIndex.end() && vit->second.resPtr == resPtr) q.vaIndex.erase(vit);
+        }
         q.buffers[resPtr] = TrackedBuffer{gpuVa, sizeBytes, isUploadHeap};
+        q.vaIndex[gpuVa] = VaIndexEntry{sizeBytes, resPtr, isUploadHeap};
     } catch (...) {
     }
 }
 
 void UnregisterTrackedBuffer(uintptr_t resPtr) noexcept {
-    if (resPtr == 0) return;
+    if (!TopoCacheEnabled() || resPtr == 0) return;
     try {
         std::lock_guard<std::mutex> lk(QueueMutex());
         GlobalInvQueue& q = Queue();
         auto it = q.buffers.find(resPtr);
         if (it == q.buffers.end()) return;
-        // Con la cache deshabilitada se borra la entrada pero no se acumulan
-        // rangos pendientes ni se hacen bumps innecesarios.
-        if (TopoCacheEnabled()) {
-            if (it->second.gpuVa != 0 && it->second.sizeBytes != 0) {
-                q.pendingRanges.emplace_back(it->second.gpuVa, it->second.sizeBytes);
+        const uint64_t gpuVa = it->second.gpuVa;
+        const uint64_t sizeBytes = it->second.sizeBytes;
+        q.buffers.erase(it);
+        auto vit = q.vaIndex.find(gpuVa);
+        if (vit != q.vaIndex.end() && vit->second.resPtr == resPtr) q.vaIndex.erase(vit);
+        TableBufGen().fetch_add(1, std::memory_order_release);
+        if (ActiveTopoDirectEntries().load(std::memory_order_acquire) != 0u) {
+            if (gpuVa != 0 && sizeBytes != 0) {
+                q.pendingRanges.emplace_back(gpuVa, sizeBytes);
+                NoteInvQueuePush();
             }
-            TableBufGen().fetch_add(1, std::memory_order_release);
             PendingSeq().fetch_add(1, std::memory_order_release);
         }
-        q.buffers.erase(it);
     } catch (...) {
     }
 }
@@ -415,36 +484,37 @@ bool IsUploadHeapVa(uint64_t va) noexcept {
         std::lock_guard<std::mutex> lk(QueueMutex());
         const GlobalInvQueue& q = Queue();
         if (q.overflow.load(std::memory_order_acquire)) return true;
-        for (const auto& kv : q.buffers) {
-            const TrackedBuffer& b = kv.second;
-            if (b.isUpload && va >= b.gpuVa && (va - b.gpuVa) < b.sizeBytes) return true;
-        }
-        return false;
+        auto it = q.vaIndex.upper_bound(va);
+        if (it == q.vaIndex.begin()) return false;
+        --it;
+        const VaIndexEntry& e = it->second;
+        return e.isUpload && va >= it->first && va < it->first + e.sizeBytes;
     } catch (...) {
-        return true;  // fail-safe: tratar como UPLOAD si no se puede bloquear
+        return true;
     }
 }
 
 void NotifyResourceMutated(uintptr_t resPtr) noexcept {
     if (!TopoCacheEnabled()) return;
+    TableBufGen().fetch_add(1, std::memory_order_release);
     if (resPtr == 0) {
         AllGen().fetch_add(1, std::memory_order_release);
-        TableBufGen().fetch_add(1, std::memory_order_release);
-        PendingSeq().fetch_add(1, std::memory_order_release);
         return;
     }
+    if (ActiveTopoDirectEntries().load(std::memory_order_acquire) == 0u) return;
     try {
         std::lock_guard<std::mutex> lk(QueueMutex());
         GlobalInvQueue& q = Queue();
         auto it = q.buffers.find(resPtr);
         if (it != q.buffers.end()) {
-            q.pendingRanges.emplace_back(it->second.gpuVa, it->second.sizeBytes);
-            TableBufGen().fetch_add(1, std::memory_order_release);
+            if (it->second.gpuVa != 0 && it->second.sizeBytes != 0) {
+                q.pendingRanges.emplace_back(it->second.gpuVa, it->second.sizeBytes);
+                NoteInvQueuePush();
+            }
             PendingSeq().fetch_add(1, std::memory_order_release);
-        } else {
-            TableBufGen().fetch_add(1, std::memory_order_release);
         }
     } catch (...) {
+        AllGen().fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -454,12 +524,127 @@ void NotifyDescriptorMutated() noexcept {
 }
 
 void NotifyPsoReleased(uint64_t psoKey) noexcept {
-    if (psoKey == 0 || !TopoCacheEnabled()) return;
+    if (psoKey == 0 || !TopoCacheEnabled() ||
+        ActiveTopoEntries().load(std::memory_order_acquire) == 0u) {
+        return;
+    }
     try {
         std::lock_guard<std::mutex> lk(QueueMutex());
         Queue().pendingPsos.push_back(psoKey);
+        NoteInvQueuePush();
         PendingSeq().fetch_add(1, std::memory_order_release);
     } catch (...) {
+    }
+}
+
+uint64_t DebugTopoActiveEntries() noexcept {
+    return ActiveTopoEntries().load(std::memory_order_acquire);
+}
+uint64_t DebugTopoActiveDirectEntries() noexcept {
+    return ActiveTopoDirectEntries().load(std::memory_order_acquire);
+}
+uint64_t DebugTopoInvQueuePushes() noexcept {
+    return InvQueuePushes().load(std::memory_order_relaxed);
+}
+uint64_t DebugTopoDynamicSkips() noexcept {
+    return TopoDynamicSkips().load(std::memory_order_relaxed);
+}
+uint64_t DebugTopoClBypassSkips() noexcept {
+    return TopoClBypassSkips().load(std::memory_order_relaxed);
+}
+void ResetTopoDynamicStatsForTest() noexcept {
+    TopoDynamicSkips().store(0, std::memory_order_relaxed);
+    TopoClBypassSkips().store(0, std::memory_order_relaxed);
+    InvQueuePushes().store(0, std::memory_order_relaxed);
+}
+void NoteTopoDynamicSkip() noexcept { TopoDynamicSkips().fetch_add(1, std::memory_order_relaxed); }
+void NoteTopoClBypassSkip() noexcept { TopoClBypassSkips().fetch_add(1, std::memory_order_relaxed); }
+void TopoActiveEntryAdd(bool direct) noexcept {
+    ActiveTopoEntries().fetch_add(1, std::memory_order_release);
+    if (direct) ActiveTopoDirectEntries().fetch_add(1, std::memory_order_release);
+}
+void TopoActiveEntrySub(bool direct) noexcept {
+    auto satSub = [](std::atomic<uint64_t>& a) noexcept {
+        uint64_t cur = a.load(std::memory_order_acquire);
+        while (cur != 0) {
+            if (a.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+                break;
+            }
+        }
+    };
+    satSub(ActiveTopoEntries());
+    if (direct) satSub(ActiveTopoDirectEntries());
+}
+
+void RegisterMsDxbcForTopo(uint64_t msHash64, const uint8_t* data, size_t len) noexcept {
+    if (msHash64 == 0 || !data || len == 0) return;
+    try {
+        std::lock_guard<std::mutex> lk(MsPoolMutex());
+        auto& pool = MsDxbcPool();
+        if (pool.find(msHash64) == pool.end()) {
+            pool.emplace(msHash64, std::vector<uint8_t>(data, data + len));
+        }
+    } catch (...) {
+    }
+}
+
+bool TopoAnalysisIsCached(uint64_t msHash64) noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(MsPoolMutex());
+        return TopoAnalysisCache().find(msHash64) != TopoAnalysisCache().end();
+    } catch (...) {
+        return false;
+    }
+}
+
+void AnalyzeMsTopoForHash(uint64_t msHash64, std::optional<mh::dxil::StaticTopologyInfo>& outInfo,
+                          bool& outPerformed) noexcept {
+    outInfo.reset();
+    outPerformed = false;
+    std::vector<uint8_t> bytes;
+    try {
+        std::lock_guard<std::mutex> lk(MsPoolMutex());
+        auto it = MsDxbcPool().find(msHash64);
+        if (it == MsDxbcPool().end()) return;
+        bytes = it->second;
+    } catch (...) {
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lk(MsPoolMutex());
+        auto& cache = TopoAnalysisCache();
+        auto cit = cache.find(msHash64);
+        if (cit != cache.end()) {
+            outInfo = cit->second;
+            return;
+        }
+        TopoAnalysisCalls().fetch_add(1, std::memory_order_relaxed);
+        outPerformed = true;
+        std::optional<mh::dxil::StaticTopologyInfo> info;
+        try {
+            info = mh::dxil::AnalyzeStaticTopologyEligibilityFromDxbc(bytes);
+        } catch (...) {
+            info.reset();
+        }
+        cache.emplace(msHash64, info);
+        outInfo = info;
+    } catch (...) {
+    }
+}
+
+uint64_t DebugTopoAnalysisCalls() noexcept {
+    return TopoAnalysisCalls().load(std::memory_order_acquire);
+}
+void ResetTopoAnalysisStatsForTest() noexcept {
+    TopoAnalysisCalls().store(0, std::memory_order_release);
+}
+size_t DebugTopoMsPoolLen() noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(MsPoolMutex());
+        return MsDxbcPool().size();
+    } catch (...) {
+        return 0;
     }
 }
 

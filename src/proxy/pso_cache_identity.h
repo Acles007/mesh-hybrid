@@ -1,6 +1,7 @@
 // src/proxy/pso_cache_identity.h — Hito 5B: identidad (adapter_luid +
 // driver_version) para validar cache/pso_cache.bin. Header-only; lo consumen
-// mesh_warmer.exe y el proxy d3d12.dll. Ambos targets enlazan dxgi.
+// mesh_warmer.exe y el proxy d3d12.dll. dxgi.dll se carga dinamicamente
+// (LoadLibraryExW SYSTEM32 + GetProcAddress) para no importar dxgi.lib.
 //
 // adapter_luid: LUID del adaptador empaquetado como
 //   (uint64)(uint32)LowPart | ((uint64)(uint32)HighPart << 32).
@@ -48,6 +49,33 @@
 namespace mh::pso_cache {
 
 namespace detail {
+
+using PFN_CreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
+using PFN_CreateDXGIFactory2 = HRESULT(WINAPI*)(UINT, REFIID, void**);
+
+struct DxgiFactoryApi {
+    PFN_CreateDXGIFactory1 createFactory1 = nullptr;
+    PFN_CreateDXGIFactory2 createFactory2 = nullptr;
+};
+
+// Carga diferida de dxgi.dll desde System32 (sin import estatico). El modulo se
+// mantiene cargado mientras viva el proceso para que los punteros de funcion
+// sigan siendo validos. Si dxgi.dll no esta disponible, ambas entradas quedan
+// nulas y QueryPsoCacheIdentity degrada a UMD version desconocida (0).
+inline const DxgiFactoryApi& DxgiFactory() noexcept {
+    static const DxgiFactoryApi api = []() noexcept -> DxgiFactoryApi {
+        DxgiFactoryApi out{};
+        HMODULE mod = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!mod) mod = LoadLibraryW(L"dxgi.dll");
+        if (!mod) return out;
+        out.createFactory1 = reinterpret_cast<PFN_CreateDXGIFactory1>(
+            reinterpret_cast<void*>(GetProcAddress(mod, "CreateDXGIFactory1")));
+        out.createFactory2 = reinterpret_cast<PFN_CreateDXGIFactory2>(
+            reinterpret_cast<void*>(GetProcAddress(mod, "CreateDXGIFactory2")));
+        return out;
+    }();
+    return api;
+}
 
 // IID_ID3D11Device = {db6f6ddb-ac77-4e88-8253-819df9bbf140}
 inline const GUID kIidD3D11Device = {0xdb6f6ddb,
@@ -157,10 +185,17 @@ inline bool QueryPsoCacheIdentity(ID3D12Device* dev, uint64_t& adapter_luid, uin
         using Microsoft::WRL::ComPtr;
         uint64_t umd_version = 0;
         ComPtr<IDXGIFactory4> factory;
-        HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
+        const detail::DxgiFactoryApi& dxgi = detail::DxgiFactory();
+        HRESULT hr = E_FAIL;
+        if (dxgi.createFactory2) {
+            hr = dxgi.createFactory2(0, IID_PPV_ARGS(&factory));
+        }
         if (FAILED(hr) || !factory) {
             factory.Reset();
-            hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+            hr = E_FAIL;
+            if (dxgi.createFactory1) {
+                hr = dxgi.createFactory1(IID_PPV_ARGS(&factory));
+            }
         }
         if (FAILED(hr) || !factory) {
             // Sin factory no se puede consultar la version UMD; no es fatal.

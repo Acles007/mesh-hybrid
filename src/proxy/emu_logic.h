@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace mh::emu {
@@ -172,8 +173,8 @@ struct FastCheckInput {
     uint16_t fastIndexSize = 4;
     bool fastIndexR16 = false;
     bool fastCompacted = false;
-    uint32_t fastDrawArgsOffset = 256u << 20;
-    uint32_t fastTrashOffset = (256u << 20) + (64u * 1024u);
+    uint32_t fastDrawArgsOffset = 48u << 20;
+    uint32_t fastTrashOffset = (48u << 20) + (64u * 1024u);
     // Hito 6 (Objetivo 2): flags crudos de VariantMeta.fast y politica NaN.
     // fastFlags == 0 en fixtures legacy significa "no informado" (se usan los
     // booleanos fastCompacted/fastIndexR16/fastAvailable/fastIndexOnly).
@@ -248,8 +249,8 @@ struct FallbackCheckInput {
     // (ademas INDEX_ONLY=0x2, INDEX_R16=0x80, COMPACTED=0x100, solo FAST).
     // Default 0x5 (AVAILABLE|NAN_SANITIZED) para no romper fixtures legacy.
     uint32_t fallbackFlags = 0x5u;
-    uint32_t fallbackDrawArgsOffset = 256u << 20;
-    uint32_t fallbackTrashOffset = (256u << 20) + (64u * 1024u);
+    uint32_t fallbackDrawArgsOffset = 48u << 20;
+    uint32_t fallbackTrashOffset = (48u << 20) + (64u * 1024u);
 };
 
 FastReject ValidateFallbackVariant(const FallbackCheckInput& in) noexcept;
@@ -535,30 +536,114 @@ struct ScratchSlotAlloc {
     uint64_t idxHi = 0;
     uint64_t vtxLo = 0;
     uint64_t vtxHi = 0;
-    // Draw-args region actually written by compacted variants
-    // [base + kScratchDrawArgsOffset, + min(usedIdx, kScratchDrawArgsRegionBytes)).
+    // Draw-args region written by this item relative to its base.
     uint64_t extraLo = 0;
     uint64_t extraHi = 0;
+    // Write-only degenerate sandbox footprint [base+K_TRASH_OFFSET, +len).
+    uint64_t trashLo = 0;
+    uint64_t trashHi = 0;
 };
 
 bool TryAllocScratchSlot(const ScratchSlotAlloc* existing, size_t existingCount, uint32_t maxSlots,
                          uint64_t slotStride, uint64_t totalScratchBytes, uint64_t scratchLayoutTotal,
                          uint64_t usedIdxBytes, uint64_t idxRegion, uint64_t usedVtxBytes,
-                         bool indexOnly, ScratchSlotAlloc& out) noexcept;
+                         bool indexOnly, bool compacted, uint64_t vertexBytes,
+                         ScratchSlotAlloc& out) noexcept;
+inline bool TryAllocScratchSlot(const ScratchSlotAlloc* existing, size_t existingCount, uint32_t maxSlots,
+                                uint64_t slotStride, uint64_t totalScratchBytes, uint64_t scratchLayoutTotal,
+                                uint64_t usedIdxBytes, uint64_t idxRegion, uint64_t usedVtxBytes,
+                                bool indexOnly, ScratchSlotAlloc& out) noexcept {
+    return TryAllocScratchSlot(existing, existingCount, maxSlots, slotStride, totalScratchBytes,
+                               scratchLayoutTotal, usedIdxBytes, idxRegion, usedVtxBytes, indexOnly, false,
+                               16ull, out);
+}
 
 // ---------------------------------------------------------------------------
 // Hotfix v0.10.9 (Bloque 2, paridad Rust v0.10.9 logic.rs): scratch por CL con
 // owners por generacion, reciclado por fence y allocator por intervalos.
 // ---------------------------------------------------------------------------
-inline constexpr uint64_t kScratchCapBytes = 256ull << 20;
-inline constexpr uint64_t kScratchDrawArgsOffset = 256ull << 20;
+// v0.10.12+: layout compacto de 48 MiB (paridad mh::dxil y Rust v0.10.16).
+inline constexpr uint64_t kScratchCapBytes = 48ull << 20;
+inline constexpr uint64_t kScratchDrawArgsOffset = 48ull << 20;
 inline constexpr uint64_t kScratchDrawArgsRegionBytes = 64ull * 1024ull;
-inline constexpr uint64_t kScratchItemMaxRel =
-    kScratchDrawArgsOffset + kScratchDrawArgsRegionBytes + (1ull << 20);
-inline constexpr uint64_t kScratchFastSlotStride = 2ull << 20;
-inline constexpr uint32_t kScratchFastSlots = 32u;
+inline constexpr uint64_t kScratchIndirectCountOffset =
+    kScratchDrawArgsOffset + kScratchDrawArgsRegionBytes - 16ull;
+inline constexpr uint64_t kScratchTrashOffset = kScratchDrawArgsOffset + kScratchDrawArgsRegionBytes;
+inline constexpr uint64_t kScratchTrashRegionBytes = 1ull << 20;
+inline constexpr uint64_t kScratchEmuVsParamsOffset = kScratchDrawArgsOffset + 3264ull * 20ull;
+inline constexpr uint64_t kScratchEmuVsParamsBytes = 32ull;
+inline constexpr uint64_t kScratchItemMaxRel = kScratchTrashOffset + kScratchTrashRegionBytes;
+inline constexpr uint64_t kScratchTrashWriteBytes = 16ull;
+// Compact FAST slot stride: K_DRAW_ARGS_REGION_BYTES + 256 guard = 65792 B.
+inline constexpr uint64_t kScratchFastSlotStride = kScratchDrawArgsRegionBytes + 256ull;
+inline constexpr uint32_t kScratchFastSlots = 765u;  // floor(48 MiB / 65792)
+inline constexpr uint32_t kScratchFastMaxSlots = kScratchFastSlots;
+inline constexpr uint32_t kScratchFastBitmapWords = 12u;
 inline constexpr uint64_t kScratchFastZoneBytes = kScratchFastSlotStride * kScratchFastSlots;
+inline constexpr uint32_t kScratchFusionBatchCap = 32u;
 inline constexpr uint32_t kScratchNoSlot = 0xFFFFFFFFu;
+
+inline constexpr uint64_t ScratchTrashWriteLen(uint64_t vertexBytes) noexcept {
+    const uint64_t need = vertexBytes > kScratchTrashWriteBytes ? vertexBytes : kScratchTrashWriteBytes;
+    const uint64_t add = need > (~0ull - 15ull) ? ~0ull : (need + 15ull);
+    return add & ~15ull;
+}
+bool ScratchSlotConflictsWith(const ScratchSlotAlloc& a, const ScratchSlotAlloc& b) noexcept;
+
+struct ScratchSlotRun {
+    uint32_t start = 0;
+    uint32_t len = 0;
+};
+inline bool operator==(const ScratchSlotRun& a, const ScratchSlotRun& b) noexcept {
+    return a.start == b.start && a.len == b.len;
+}
+struct ScratchAllocDiag {
+    uint64_t neededBytes = 0;
+    uint32_t freeSlots = 0;
+    uint32_t maxRun = 0;
+};
+uint32_t ScratchSlotRunLen(uint64_t usedIdxBytes) noexcept;
+bool ScratchFastBitmapFindRun(const uint64_t* words, size_t wordsLen, uint32_t slotCount,
+                              uint32_t startHint, uint32_t need, uint32_t& outStart) noexcept;
+void ScratchFastBitmapMark(uint64_t* words, size_t wordsLen, uint32_t start, uint32_t len) noexcept;
+void ScratchFastBitmapClear(uint64_t* words, size_t wordsLen, uint32_t start, uint32_t len) noexcept;
+bool ScratchFastBitmapIsSet(const uint64_t* words, size_t wordsLen, uint32_t slot) noexcept;
+void ScratchFastBitmapFreeStats(const uint64_t* words, size_t wordsLen, uint32_t slotCount,
+                                uint32_t& outFreeSlots, uint32_t& outMaxRun) noexcept;
+bool ScratchFastBitmapRangeIsFree(const uint64_t* words, size_t wordsLen, uint32_t slotCount,
+                                  uint32_t start, uint32_t len) noexcept;
+int ScratchFastReuseRunIndex(const ScratchSlotRun* runs, size_t runCount, size_t cursor, uint32_t need,
+                             uint32_t slotCount, const uint64_t* words, size_t wordsLen) noexcept;
+bool ScratchFastGrowRunLen(const uint64_t* words, size_t wordsLen, uint32_t slotCount, uint32_t start,
+                           uint32_t len, uint32_t need, uint32_t& outLen) noexcept;
+
+// Pool scratch compacto (MESH_HYBRID_SCRATCH_MB): 96/128 MiB por VRAM, 72..512.
+inline constexpr uint32_t kScratchPoolMbDefaultLowVram = 96u;
+inline constexpr uint32_t kScratchPoolMbDefaultHighVram = 128u;
+inline constexpr uint32_t kScratchPoolMbMin = 72u;
+inline constexpr uint32_t kScratchPoolMbMax = 512u;
+inline constexpr uint64_t kScratchVramHighThresholdBytes = 6ull << 30;
+uint32_t DefaultScratchPoolMb(bool hasDedicatedVram, uint64_t dedicatedVramBytes) noexcept;
+uint32_t ScratchPoolMbFromEnv(const char* value, bool present, bool hasDedicatedVram,
+                              uint64_t dedicatedVramBytes) noexcept;
+void SetScratchPoolMbOverrideForTest(int valueMb) noexcept;  // <0 limpia
+uint32_t EffectiveScratchPoolMb(bool hasDedicatedVram, uint64_t dedicatedVramBytes) noexcept;
+uint64_t ScratchPoolTotalBytes(uint32_t poolMb) noexcept;
+std::vector<uint32_t> ScratchPoolCandidatesMb(uint32_t requestedMb);
+uint64_t ScratchPoolBaseMax(uint64_t totalScratchBytes) noexcept;
+uint32_t ScratchPoolFastSlotCount(uint64_t totalScratchBytes) noexcept;
+
+// Pacing de sumisiones en vuelo (MESH_HYBRID_MAX_INFLIGHT).
+inline constexpr uint32_t kDefaultMaxInflightSubmissions = 12u;
+inline constexpr uint32_t kMaxMaxInflightSubmissions = 256u;
+uint32_t MaxInflightFromEnv(const char* value, bool present) noexcept;
+void SetMaxInflightOverrideForTest(int value) noexcept;  // <0 limpia
+uint32_t MaxInflightSubmissions() noexcept;
+std::optional<uint64_t> InflightWaitTarget(uint64_t fenceNext, uint64_t completed,
+                                           uint32_t maxInflight) noexcept;
+bool MinInflightUploadFence(const uint64_t* slotPending, size_t count, uint64_t completed,
+                            uint64_t& outFence) noexcept;
+bool UploadRingHasReserved(const uint64_t* slotPending, size_t count) noexcept;
 
 enum class ScratchOwnerKind : uint8_t {
     kFast = 0,
@@ -582,13 +667,44 @@ bool ScratchRangesConflictOtherCl(uint64_t aCl, const ScratchByteRange* aRanges,
 bool MakeScratchAlloc(uint32_t slot, uint64_t base, uint64_t totalScratchBytes, uint64_t usedIdxBytes,
                       uint64_t idxRegion, uint64_t usedVtxBytes, bool indexOnly,
                       ScratchSlotAlloc& out) noexcept;
+bool MakeScratchAlloc(uint32_t slot, uint64_t base, uint64_t totalScratchBytes, uint64_t usedIdxBytes,
+                      uint64_t idxRegion, uint64_t usedVtxBytes, bool indexOnly, bool compacted,
+                      uint64_t vertexBytes, ScratchSlotAlloc& out) noexcept;
+
+// Aritmetica Rust v0.10.12+ (allocs secuenciales O(1) y base dedicada).
+bool TryAllocScratchFastSeq(const ScratchSlotAlloc* existing, size_t existingCount, uint32_t slot,
+                            uint64_t windowBase, uint64_t windowSize, uint64_t totalScratchBytes,
+                            uint64_t usedIdxBytes, uint64_t idxRegion, uint64_t usedVtxBytes,
+                            bool indexOnly, bool compacted, uint64_t vertexBytes,
+                            ScratchSlotAlloc& out) noexcept;
+bool TryAllocScratchFallbackSeq(const ScratchSlotAlloc* existing, size_t existingCount, uint32_t slot,
+                                uint64_t startBase, uint64_t maxBase, uint64_t totalScratchBytes,
+                                uint64_t usedIdxBytes, uint64_t idxRegion, uint64_t usedVtxBytes,
+                                bool indexOnly, bool compacted, uint64_t vertexBytes,
+                                ScratchSlotAlloc& out) noexcept;
+bool FindFreeScratchBase(const ScratchByteRange* obstaclesLive, size_t obstacleLiveCount,
+                         const ScratchByteRange* obstaclesTrash, size_t obstacleTrashCount,
+                         const uint64_t* forbiddenExactBases, size_t forbiddenCount, uint64_t start,
+                         uint64_t maxBase, uint64_t totalScratchBytes, uint64_t usedIdxBytes,
+                         uint64_t idxRegion, uint64_t usedVtxBytes, bool indexOnly, bool compacted,
+                         uint64_t vertexBytes, uint64_t& outBase) noexcept;
 
 // Alloc dentro de una ventana del CL (FAST tight-packing / FALLBACK stride).
 bool TryAllocScratchWindowed(const ScratchSlotAlloc* existing, size_t existingCount,
                              const ScratchSlotAlloc* foreign, size_t foreignCount, uint32_t slot,
                              uint64_t windowBase, uint64_t windowSize, uint64_t slotStride,
                              uint64_t totalScratchBytes, uint64_t usedIdxBytes, uint64_t idxRegion,
-                             uint64_t usedVtxBytes, bool indexOnly, ScratchSlotAlloc& out) noexcept;
+                             uint64_t usedVtxBytes, bool indexOnly, bool compacted, uint64_t vertexBytes,
+                             ScratchSlotAlloc& out) noexcept;
+inline bool TryAllocScratchWindowed(const ScratchSlotAlloc* existing, size_t existingCount,
+                                    const ScratchSlotAlloc* foreign, size_t foreignCount, uint32_t slot,
+                                    uint64_t windowBase, uint64_t windowSize, uint64_t slotStride,
+                                    uint64_t totalScratchBytes, uint64_t usedIdxBytes, uint64_t idxRegion,
+                                    uint64_t usedVtxBytes, bool indexOnly, ScratchSlotAlloc& out) noexcept {
+    return TryAllocScratchWindowed(existing, existingCount, foreign, foreignCount, slot, windowBase,
+                                   windowSize, slotStride, totalScratchBytes, usedIdxBytes, idxRegion,
+                                   usedVtxBytes, indexOnly, false, 16ull, out);
+}
 
 // Valida un item en una base absoluta contra `existing` y `foreign`.
 bool TryAllocScratchAtBase(const ScratchSlotAlloc* existing, size_t existingCount,
@@ -596,8 +712,13 @@ bool TryAllocScratchAtBase(const ScratchSlotAlloc* existing, size_t existingCoun
                            uint64_t baseOffset, uint64_t totalScratchBytes, uint64_t usedIdxBytes,
                            uint64_t idxRegion, uint64_t usedVtxBytes, bool indexOnly,
                            ScratchSlotAlloc& out) noexcept;
+bool TryAllocScratchAtBase(const ScratchSlotAlloc* existing, size_t existingCount,
+                           const ScratchSlotAlloc* foreign, size_t foreignCount, uint32_t slot,
+                           uint64_t baseOffset, uint64_t totalScratchBytes, uint64_t usedIdxBytes,
+                           uint64_t idxRegion, uint64_t usedVtxBytes, bool indexOnly, bool compacted,
+                           uint64_t vertexBytes, ScratchSlotAlloc& out) noexcept;
 
-// Rangos fisicos reales [idx, vtx, draw-args] de un item en `base`.
+// Rangos fisicos reales [idx, vtx, draw-args] de un item en `base` (legacy).
 void ScratchItemRanges(uint64_t base, uint64_t usedIdx, uint64_t idxRegion, uint64_t usedVtx,
                        bool indexOnly, ScratchByteRange out[3]) noexcept;
 
@@ -610,6 +731,15 @@ bool ScratchOwnerShouldReleaseUnsubmitted(uint64_t ownerCl, uint64_t fence, uint
 
 // Tope de batch de fusion (ring_slots; degenerado 0 => 1).
 bool ScratchBatchFull(size_t pendingLen, uint32_t ringSlots) noexcept;
+
+// v0.10.12/13: binding plan por comando ExecuteIndirect DISPATCH_MESH.
+struct IndirectVariantBinding {
+    uint32_t off[6] = {0, 0, 0, 0, 0, 0};
+    uint64_t offVa = 0;
+    uint64_t gfxArgsVa = 0;
+};
+IndirectVariantBinding IndirectFastBinding(bool eiIsFast, uint64_t zeroVa, uint64_t markerVa,
+                                           uint64_t scratchItemVa, uint64_t meshVa) noexcept;
 
 // Busqueda O(M log M) de la primera base 256-aligned en [start, maxBase] sin
 // solape con `obstacles` (rangos absolutos half-open) ni `forbiddenExactBases`.

@@ -507,14 +507,18 @@ void TestPlanTopoMiss() {
     Check(PlanTopoMiss(130, 1, 1, 128, 0, 1024, false, true).has_value(),
           "plan: non-R16 no aplica limite de vertices");
     const uint32_t maxPrimsHuge = 20000000u;
-    Check(((static_cast<uint64_t>(maxPrimsHuge) + 255ull) / 256ull) > 65535ull,
-          "plan: fixture max_prims_huge excede dispatch");
     Check(!PlanTopoMiss(1, 1, 1, maxPrimsHuge, 64, 1024, false, true).has_value(),
-          "plan: num_blocks > 65535 rechazado");
-    const uint32_t maxPrimsEdge = 65535u * 256u;
+          "plan: max_prims_huge rechazado por scratch 48 MiB");
+    // Limite exacto de idx_bytes R16 = 48 MiB (maxPrimsTotal = 8_388_608).
+    const uint32_t maxPrimsEdge = 8388608u;
     const std::optional<TopoMissPlan> pe = PlanTopoMiss(1, 1, 1, maxPrimsEdge, 64, 1024, false, true);
-    Check(pe.has_value(), "plan: 65535 bloques permitido");
-    if (pe.has_value()) Check(pe->numBlocks == 65535, "plan: num_blocks borde=65535");
+    Check(pe.has_value(), "plan: idx_bytes 48 MiB exacto permitido");
+    if (pe.has_value()) {
+        Check(pe->idxBytesAligned == (48ull << 20), "plan: idx_bytes_aligned 48 MiB");
+        Check(pe->numBlocks == 32768u, "plan: num_blocks 32768");
+    }
+    Check(!PlanTopoMiss(1, 1, 1, maxPrimsEdge + 1u, 64, 1024, false, true).has_value(),
+          "plan: 1 prim sobre 48 MiB rechazado");
     Check(!PlanTopoMiss(1290, 1, 1, 1000000, 64, 65535, false, true).has_value(),
           "plan: overflow max_indices/scratch rechazado");
     Check(!PlanTopoMiss(1, 1, 1, 1500000000u, 64, 1, false, true).has_value(),

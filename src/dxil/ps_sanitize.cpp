@@ -4,6 +4,8 @@
 // 3.7 + pipeline opcional DXC COM. Todo error se reporta sin lanzar.
 #include "ps_sanitize.h"
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <map>
@@ -102,6 +104,7 @@ std::string Join(const std::vector<std::string>& v, const std::string& sep) {
 struct PsModule {
     std::vector<std::string> lines;
     std::map<long long, std::string> md;
+    long long next_md = 0;
 
     explicit PsModule(const std::string& text) {
         size_t pos = 0;
@@ -119,6 +122,7 @@ struct PsModule {
             std::string body;
             if (ParseMdDefLine(ln, id, body)) md[id] = body;
         }
+        next_md = md.empty() ? 0 : (md.rbegin()->first + 1);
     }
 
     static bool ParseMdDefLine(const std::string& line, long long& id, std::string& body) {
@@ -159,6 +163,13 @@ struct PsModule {
             }
         }
         throw PsError("metadata !" + std::to_string(i) + " not found");
+    }
+
+    long long add_md(const std::string& body) {
+        const long long i = next_md++;
+        md[i] = body;
+        lines.push_back("!" + std::to_string(i) + " = " + body);
+        return i;
     }
 
     std::string to_text() const {
@@ -315,37 +326,138 @@ std::optional<std::string> ElementName(const std::vector<std::string>& items) {
     return rest.substr(1, rest.size() - 2);
 }
 
-// Scan de uso de loadInput: false = no es llamada loadInput; si es llamada,
-// literal indica si el id es literal (id valido) o no (conservadoramente Used).
-bool FindLoadInput(const std::string& code, bool& literal, long long& id) {
-    const size_t pos = code.find("@dx.op.loadInput.");
-    if (pos == std::string::npos) return false;
-    const std::string after = code.substr(pos);
-    const size_t open = after.find('(');
-    if (open == std::string::npos) return false;
-    const std::string rest = after.substr(open + 1);
-    const size_t close = rest.find(')');
-    if (close == std::string::npos) return false;
-    const std::string args_raw = rest.substr(0, close);
-    std::vector<std::string> args;
+// v0.10.10: referencias literales a input-signature ids en loadInput/eval*.
+struct InputSigRef {
     size_t start = 0;
-    while (true) {
-        const size_t comma = args_raw.find(',', start);
-        if (comma == std::string::npos) {
-            args.push_back(Trim(args_raw.substr(start)));
-            break;
-        }
-        args.push_back(Trim(args_raw.substr(start, comma - start)));
-        start = comma + 1;
-    }
-    if (args.size() < 2) return false;
-    const std::string& id_arg = args[1];
-    if (!StartsWith(id_arg, "i32 ")) {
-        // Lista de parametros de una declaracion ("i32, i32, ...").
-        return false;
-    }
-    literal = ParseI64(id_arg.substr(4), id);
+    size_t end = 0;
+    long long id = 0;
+};
+
+bool IsIntegerLiteralText(const std::string& s) {
+    const std::string t = Trim(s);
+    if (t.empty()) return false;
+    size_t i = 0;
+    if (t[0] == '-' || t[0] == '+') i = 1;
+    if (i >= t.size()) return false;
+    for (; i < t.size(); ++i)
+        if (t[i] < '0' || t[i] > '9') return false;
     return true;
+}
+
+// Rangos (start, end) de argumentos top-level entre `open` y `close`.
+std::vector<std::pair<size_t, size_t>> SplitCallArgs(const std::string& code, size_t open,
+                                                     size_t close) {
+    std::vector<std::pair<size_t, size_t>> ranges;
+    int depth = 0;
+    size_t start = open + 1;
+    const size_t base = open + 1;
+    for (size_t i = base; i < close; ++i) {
+        const char ch = code[i];
+        if (ch == '(' || ch == '[' || ch == '{' || ch == '<') {
+            ++depth;
+        } else if (ch == ')' || ch == ']' || ch == '}' || ch == '>') {
+            --depth;
+        } else if (ch == ',' && depth == 0) {
+            ranges.push_back({start, i});
+            start = i + 1;
+        }
+    }
+    ranges.push_back({start, close});
+    return ranges;
+}
+
+constexpr const char* kInputSigOps[4] = {
+    "@dx.op.loadInput", "@dx.op.evalCentroid", "@dx.op.evalSampleIndex",
+    "@dx.op.evalSnapped"};
+
+bool MentionsInputSigOp(const std::string& code) {
+    for (const char* needle : kInputSigOps)
+        if (code.find(needle) != std::string::npos) return true;
+    return false;
+}
+
+// Escanea loadInput/evalCentroid/evalSampleIndex/evalSnapped (id = 2o arg).
+// Devuelve false si el id no se puede probar literal (fail-closed Used).
+bool ScanInputSigRefs(const std::string& code, std::vector<InputSigRef>& refs) {
+    for (const char* needle : kInputSigOps) {
+        const size_t needleLen = std::char_traits<char>::length(needle);
+        size_t pos = 0;
+        while (true) {
+            const size_t rel = code.find(needle, pos);
+            if (rel == std::string::npos) break;
+            const size_t at = rel;
+            const size_t openRel = code.find('(', at + needleLen);
+            if (openRel == std::string::npos) return false;
+            const size_t open = openRel;
+            int depth = 0;
+            std::optional<size_t> close;
+            for (size_t i = open; i < code.size(); ++i) {
+                const char ch = code[i];
+                if (ch == '(') {
+                    ++depth;
+                } else if (ch == ')') {
+                    --depth;
+                    if (depth == 0) {
+                        close = i;
+                        break;
+                    }
+                }
+            }
+            if (!close) return false;
+            const auto args = SplitCallArgs(code, open, *close);
+            if (args.size() < 2) return false;
+            const size_t aStart = args[1].first;
+            const size_t aEnd = args[1].second;
+            const std::string arg = code.substr(aStart, aEnd - aStart);
+            const std::string trimmed = Trim(arg);
+            const size_t leading = arg.size() - TrimLeft(arg).size();
+            const size_t trimmedStart = aStart + leading;
+            if (!StartsWith(trimmed, "i32")) return false;
+            const std::string rest = trimmed.substr(3);
+            if (rest.empty() || !std::isspace(static_cast<unsigned char>(rest[0]))) return false;
+            const std::string lit = TrimLeft(rest);
+            if (lit.empty() || !IsIntegerLiteralText(lit)) return false;
+            const size_t litOffset = trimmed.size() - lit.size();
+            const size_t tokStart = trimmedStart + litOffset;
+            const size_t tokEnd = tokStart + lit.size();
+            long long id = 0;
+            if (!ParseI64(lit, id)) return false;
+            refs.push_back({tokStart, tokEnd, id});
+            pos = *close + 1;
+        }
+    }
+    std::sort(refs.begin(), refs.end(),
+              [](const InputSigRef& a, const InputSigRef& b) { return a.start < b.start; });
+    return true;
+}
+
+// True si `body` contiene una referencia metadata `!id` que no es prefijo/sufijo
+// de un id `!<digits>` mas largo.
+bool MdRefOccurs(const std::string& body, long long id) {
+    const std::string pat = "!" + std::to_string(id);
+    size_t pos = 0;
+    while (true) {
+        const size_t rel = body.find(pat, pos);
+        if (rel == std::string::npos) break;
+        const size_t start = rel;
+        const size_t end = start + pat.size();
+        const bool beforeOk =
+            start == 0 || !std::isdigit(static_cast<unsigned char>(body[start - 1]));
+        const bool afterOk =
+            end >= body.size() || !std::isdigit(static_cast<unsigned char>(body[end]));
+        if (beforeOk && afterOk) return true;
+        pos = end;
+    }
+    return false;
+}
+
+// True si `node` es referenciado por otra metadata distinta de `list_ref`.
+bool ReferencedOutside(const PsModule& m, long long node, long long list_ref) {
+    for (const auto& [id, body] : m.md) {
+        if (id == node || id == list_ref) continue;
+        if (MdRefOccurs(body, node)) return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -422,9 +534,59 @@ PsBarycentricsLlResult SanitizePsBarycentricsLl(const std::string& ps_ll) noexce
             return res;
         }
 
-        // Scan de uso: loadInput de un id barycentrics, loadInput con id no
-        // literal, o attributeAtVertex (puede muestrear barycentrics).
-        for (const std::string& raw : m.lines) {
+        // v0.10.10: valida la lista y construye el mapeo old_id -> new_id
+        // reindexando 0..n-1 todos los elementos restantes antes de mutar.
+        if (!input_list_ref) throw PsError("input signature list reference missing");
+        auto list_items_opt = MdItems(m.md_at(*input_list_ref));
+        if (!list_items_opt) throw PsError("input signature list is not a metadata tuple");
+        struct ElemPlan {
+            long long old_ref = 0;
+            std::optional<std::string> new_body;
+        };
+        std::vector<ElemPlan> plan;
+        plan.reserve(list_items_opt->size());
+        std::set<long long> seen_ids;
+        std::map<long long, long long> old_to_new;
+        long long next_id = 0;
+        for (const std::string& item : *list_items_opt) {
+            auto old_ref = MdRef(item);
+            if (!old_ref)
+                throw PsError("signature element is not a metadata ref: " + item);
+            const std::string& body = m.md_at(*old_ref);
+            auto tuple_opt = MdItems(body);
+            if (!tuple_opt)
+                throw PsError("signature element !" + std::to_string(*old_ref) +
+                              " is not a tuple");
+            std::vector<std::string> tuple = *tuple_opt;
+            if (tuple.empty())
+                throw PsError("signature element !" + std::to_string(*old_ref) + " is empty");
+            const long long old_id = ParseIntReq(tuple[0]);
+            if (!seen_ids.insert(old_id).second)
+                throw PsError("duplicate input signature id " + std::to_string(old_id));
+            auto name = ElementName(tuple);
+            if (!name)
+                throw PsError("signature element !" + std::to_string(*old_ref) +
+                              " has no semantic name");
+            if (EqualsIgnoreCaseAscii(*name, "SV_Barycentrics")) continue;
+            const long long new_id = next_id++;
+            old_to_new[old_id] = new_id;
+            std::optional<std::string> new_body;
+            if (new_id != old_id) {
+                tuple[0] = "i32 " + std::to_string(new_id);
+                new_body = "!{" + Join(tuple, ", ") + "}";
+            }
+            plan.push_back({*old_ref, std::move(new_body)});
+        }
+
+        // Scan de uso: loadInput/eval* de un id barycentrics, id no
+        // literal/desconocido, o attributeAtVertex -> Used. Recoge ediciones.
+        struct LineEdits {
+            size_t line = 0;
+            std::vector<InputSigRef> edits;
+        };
+        std::vector<LineEdits> line_edits;
+        for (size_t li = 0; li < m.lines.size(); ++li) {
+            const std::string& raw = m.lines[li];
             const size_t semi = raw.find(';');
             const std::string code = (semi == std::string::npos) ? raw : raw.substr(0, semi);
             if (code.find("@dx.op.attributeAtVertex") != std::string::npos) {
@@ -432,33 +594,41 @@ PsBarycentricsLlResult SanitizePsBarycentricsLl(const std::string& ps_ll) noexce
                 res.ok = true;
                 return res;
             }
-            bool literal = false;
-            long long id = 0;
-            if (FindLoadInput(code, literal, id)) {
-                if (!literal || bary_ids.count(id)) {
+            if (!MentionsInputSigOp(code)) continue;
+            const std::string trimmed_code = TrimLeft(code);
+            if (StartsWith(trimmed_code, "declare ") || StartsWith(trimmed_code, "declare\t"))
+                continue;
+            std::vector<InputSigRef> refs;
+            if (!ScanInputSigRefs(code, refs)) {
+                res.status = PsBarycentricsStatus::Used;
+                res.ok = true;
+                return res;
+            }
+            if (refs.empty()) {
+                res.status = PsBarycentricsStatus::Used;
+                res.ok = true;
+                return res;
+            }
+            std::vector<InputSigRef> edits;
+            for (const InputSigRef& r : refs) {
+                if (bary_ids.count(r.id)) {
                     res.status = PsBarycentricsStatus::Used;
                     res.ok = true;
                     return res;
                 }
+                auto it = old_to_new.find(r.id);
+                if (it == old_to_new.end()) {
+                    res.status = PsBarycentricsStatus::Used;
+                    res.ok = true;
+                    return res;
+                }
+                if (it->second != r.id) {
+                    InputSigRef e = r;
+                    e.id = it->second;
+                    edits.push_back(e);
+                }
             }
-        }
-
-        // Valida la lista de entrada antes de modificar nada.
-        if (!input_list_ref) throw PsError("input signature list reference missing");
-        auto list_items_opt = MdItems(m.md_at(*input_list_ref));
-        if (!list_items_opt) throw PsError("input signature list is not a metadata tuple");
-        std::vector<std::string> kept;
-        kept.reserve(list_items_opt->size());
-        for (const std::string& item : *list_items_opt) {
-            bool is_bary = false;
-            if (auto r = MdRef(item)) {
-                const std::string& body = m.md_at(*r);
-                auto tuple_opt = MdItems(body);
-                if (!tuple_opt) throw PsError("signature element !" + std::to_string(*r) + " is not a tuple");
-                if (auto name = ElementName(*tuple_opt))
-                    is_bary = EqualsIgnoreCaseAscii(*name, "SV_Barycentrics");
-            }
-            if (!is_bary) kept.push_back(item);
+            if (!edits.empty()) line_edits.push_back({li, std::move(edits)});
         }
 
         // Localiza el campo i64 de flags en las propiedades del entry point.
@@ -484,7 +654,40 @@ PsBarycentricsLlResult SanitizePsBarycentricsLl(const std::string& ps_ll) noexce
         const long long new_flags = flags & ~kShaderFlagBarycentrics;
         props[*flags_idx] = "i64 " + std::to_string(new_flags);
 
-        const std::string new_list_body = "!{" + Join(kept, ", ") + "}";
+        // Validacion completa: muta lineas (edits de id de derecha a izquierda).
+        for (LineEdits& le : line_edits) {
+            std::sort(le.edits.begin(), le.edits.end(),
+                      [](const InputSigRef& a, const InputSigRef& b) {
+                          return a.start > b.start;
+                      });
+            std::string& line = m.lines[le.line];
+            for (const InputSigRef& e : le.edits) {
+                line.replace(e.start, e.end - e.start, std::to_string(e.id));
+            }
+        }
+        std::set<long long> shared;
+        for (const ElemPlan& e : plan) {
+            if (e.new_body && ReferencedOutside(m, e.old_ref, *input_list_ref))
+                shared.insert(e.old_ref);
+        }
+        std::vector<std::string> kept_refs;
+        kept_refs.reserve(plan.size());
+        for (const ElemPlan& e : plan) {
+            std::string final_ref;
+            if (e.new_body && shared.count(e.old_ref)) {
+                // Copia metadata compartida (p.ej. con la firma de salida) en
+                // lugar de mutar el nodo original en sitio.
+                const long long new_ref = m.add_md(*e.new_body);
+                final_ref = "!" + std::to_string(new_ref);
+            } else if (e.new_body) {
+                m.set_md(e.old_ref, *e.new_body);
+                final_ref = "!" + std::to_string(e.old_ref);
+            } else {
+                final_ref = "!" + std::to_string(e.old_ref);
+            }
+            kept_refs.push_back(final_ref);
+        }
+        const std::string new_list_body = "!{" + Join(kept_refs, ", ") + "}";
         const std::string new_props_body = "!{" + Join(props, ", ") + "}";
         m.set_md(*input_list_ref, new_list_body);
         m.set_md(*props_ref, new_props_body);

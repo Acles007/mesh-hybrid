@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -28,8 +29,9 @@ namespace emu {
 // Hotfix v0.10.9 (paridad Rust track.rs EMU_SCRATCH_READ): estado de lectura
 // del recurso scratch compartido por toda secuencia emulada (inicio y fin).
 inline constexpr D3D12_RESOURCE_STATES kEmuScratchRead =
-    D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE;
+    D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
+    D3D12_RESOURCE_STATE_COPY_SOURCE;
 
 // Hotfix v0.10.8 (paridad Rust topo_cache::TopologyCacheKey): identidad de un
 // chunk cacheado por `TopologyCache`. Se define aqui (dentro de mh::emu) para
@@ -61,6 +63,22 @@ struct RootArg {
     enum Kind : uint8_t { None = 0, Table, Consts, Cbv, Srv, Uav } kind = None;
     uint64_t value = 0;
     std::vector<UINT> consts;
+};
+
+// v0.10.10: delta-binding stores both tracked arg and effective shrunk CBV VA.
+struct BoundRootArg {
+    RootArg arg;
+    uint64_t va = 0;
+};
+
+// v0.10.10: per-CL cache of a 256-byte upload slot holding a shrunk CBV payload.
+struct ShrinkCbCacheEntry {
+    uint32_t gfxIdx = 0;
+    uint32_t numDwords = 0;
+    std::vector<uint32_t> vals;
+    uint32_t slot = 0;
+    uint64_t reservaId = 0;
+    uint64_t va = 0;
 };
 
 struct BindState {
@@ -99,12 +117,20 @@ struct ClState {
     // kEmuScratchRead, valida en cualquier orden de submission sobre la unica
     // cola (multiQueueDisabled). El recurso se crea ya en kEmuScratchRead.
     D3D12_RESOURCE_STATES emuScratchState = emu::kEmuScratchRead;
-    // Slot FAST/compacted 2 MiB propiedad de esta CL (kScratchNoSlot = ninguno).
+    // Slot FAST/compacted propiedad de esta CL (kScratchNoSlot = ninguno).
     uint32_t emuScratchFastSlot = emu::kScratchNoSlot;
+    uint64_t emuScratchFastOwnerGen = 0;
     // Bases FALLBACK propiedad de esta CL (indexadas por item del batch).
     std::vector<uint64_t> emuScratchFallbackBases;
+    // v0.10.13: runs FAST compactos (slot_start, slot_len) reutilizables.
+    std::vector<emu::ScratchSlotRun> emuScratchSlotRuns;
+    uint64_t emuScratchSlotRunsGen = 0;
+    size_t emuScratchSlotReuseCursor = 0;
+    bool emuPendingHasNonfastAlloc = false;
     // true cuando esta CL posee la reserva exclusiva AS (base 0).
     bool emuScratchAsOwned = false;
+    // v0.10.13: owner scratch (incluidos runs grandes/fallback) que debe sellarse.
+    bool emuScratchHasOwner = false;
     // Generacion de grabacion: se incrementa en OnCmdReset y emuUploadReset
     // (no en ClearState ni Close) para aislar owners de grabaciones previas
     // del mismo ClState.id (que puede seguir en vuelo en la GPU).
@@ -147,11 +173,12 @@ struct ClState {
     void* emuBoundGfxRs = nullptr;
     uint64_t emuBoundArgsVer = 0;
     uint64_t emuBoundScratchVA = 0;
-    // Hotfix v0.10.9 (Bloque 3, paridad Rust track.rs): delta-binding cache de
-    // root args emitidos a las root signatures emuladas (por RootArg, indice
-    // original). Se limpia en cambios de RS/restore/prepare/limpieza.
-    std::vector<RootArg> emuBoundGfxArgs;
-    std::vector<RootArg> emuBoundCmpArgs;
+    void* emuBoundGfxPso = nullptr;
+    void* emuBoundComputePso = nullptr;
+    // Hotfix v0.10.10: delta-binding cache con VA efectivo del CBV shrink.
+    std::vector<BoundRootArg> emuBoundGfxArgs;
+    std::vector<BoundRootArg> emuBoundCmpArgs;
+    std::vector<ShrinkCbCacheEntry> emuShrinkCbCache;
 
     // Cache compacta por CL de la seleccion de variante (estado/stateVer/psoGen)
     // sin asignaciones en heap por draw.
@@ -249,6 +276,34 @@ struct ClState {
     // (ID3D12GraphicsCommandList7::Barrier); TopologyCache se desactiva
     // fail-safe para no mezclar barreras legacy/enhanced en la misma CL.
     bool enhancedBarriersSeen = false;
+    // v0.10.14: bypass per-CL por misses consecutivos de TopologyCache.
+    uint32_t topoMissStreak = 0;
+    bool topoAutoBypass = false;
+
+    void noteTopoHit() noexcept {
+        topoMissStreak = 0;
+        topoAutoBypass = false;
+    }
+    void noteTopoAllMiss() noexcept {
+        if (topoAutoBypass) return;
+        if (topoMissStreak != 0xFFFFFFFFu) ++topoMissStreak;
+        if (topoMissStreak >= 4u) topoAutoBypass = true;
+    }
+    void emuInvalidateAllBindings() noexcept {
+        emuBoundTopoTri = false;
+        emuBoundOffValid = false;
+        emuBoundIbSize = 0;
+        emuBoundIbFmt = 0;
+        std::memset(emuBoundOff, 0, sizeof(emuBoundOff));
+        emuBoundGfxPso = nullptr;
+        emuBoundComputePso = nullptr;
+        emuBoundComputeRs = nullptr;
+        emuBoundGfxRs = nullptr;
+        emuBoundArgsVer = 0;
+        emuBoundScratchVA = 0;
+        emuBoundGfxArgs.clear();
+        emuBoundCmpArgs.clear();
+    }
 
     // Registra un uso de la instancia `id` (paridad Rust note_topo_used).
     // Devuelve true si fue el primer uso de `id` en esta grabacion.
@@ -303,6 +358,8 @@ struct ClState {
         clearPendingDispatches();
         emuDirtyReset();
         enhancedBarriersSeen = false;
+        topoMissStreak = 0;
+        topoAutoBypass = false;
         emuScratchState = emu::kEmuScratchRead;
         bump();
         // emuUploadSlots/emuDevice se conservan tras Close para que el hook de
@@ -314,8 +371,15 @@ struct ClState {
         emuUploadSlots.clear();
         emuScratchState = emu::kEmuScratchRead;
         emuScratchFastSlot = emu::kScratchNoSlot;
+        emuScratchFastOwnerGen = 0;
         emuScratchFallbackBases.clear();
+        emuScratchSlotRuns.clear();
+        emuScratchSlotRunsGen = 0;
+        emuScratchSlotReuseCursor = 0;
+        emuPendingHasNonfastAlloc = false;
         emuScratchAsOwned = false;
+        emuScratchHasOwner = false;
+        emuShrinkCbCache.clear();
         bumpScratchGen();
         emuNormStateAfter = D3D12_RESOURCE_STATE_COMMON;
         emuDrawRecStateAfter = D3D12_RESOURCE_STATE_COMMON;
@@ -327,6 +391,8 @@ struct ClState {
         clearTopoKeys();
         emuDirtyReset();
         enhancedBarriersSeen = false;
+        topoMissStreak = 0;
+        topoAutoBypass = false;
     }
 };
 
@@ -397,9 +463,11 @@ void OnCmdTopology(void* cl, D3D12_PRIMITIVE_TOPOLOGY topo);
 void OnCmdIndexBuffer(void* cl, const D3D12_INDEX_BUFFER_VIEW* view);
 void OnCmdVertexBuffers(void* cl, UINT startSlot, UINT num, const D3D12_VERTEX_BUFFER_VIEW* views);
 void OnCmdWrite(void* cl, ID3D12Resource* dst, int writeKind);
-void OnCmdDispatchMesh(void* cl, UINT x, UINT y, UINT z, bool emulated);
+void OnCmdDispatchMesh(void* cl, UINT x, UINT y, UINT z, bool emulated,
+                       const char* skipReason = nullptr);
 void OnCmdExecuteIndirect(void* cl, void* sig, UINT maxCount, ID3D12Resource* args, UINT64 argsOff,
-                          ID3D12Resource* count, UINT64 countOff);
+                          ID3D12Resource* count, UINT64 countOff, bool emulated = true,
+                          const char* skipReason = nullptr);
 
 }  // namespace track
 }  // namespace mh

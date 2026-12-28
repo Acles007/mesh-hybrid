@@ -1130,7 +1130,9 @@ ULONG STDMETHODCALLTYPE Hk_ResRelease(IUnknown* self) {
     const ULONG r = o(self);
     if (r == 0) {
         try {
-            mh::emu::UnregisterTrackedBuffer(reinterpret_cast<uintptr_t>(self));
+            if (mh::emu::TopoCacheEnabled()) {
+                mh::emu::UnregisterTrackedBuffer(reinterpret_cast<uintptr_t>(self));
+            }
         } catch (...) {
         }
     }
@@ -1706,6 +1708,7 @@ HRESULT STDMETHODCALLTYPE Hk_DevCreateCommandList1(ID3D12Device4* self, UINT nod
 // Hito 9 (Hito 6 Rust): registra buffers para el bus de invalidacion del
 // TopologyCache (VA + tamano + heap; permite detectar CBVs en UPLOAD).
 void TrackBufferForTopo(ID3D12Resource* res, const D3D12_RESOURCE_DESC* desc, D3D12_HEAP_TYPE heap) {
+    if (!mh::emu::TopoCacheEnabled()) return;
     if (!res || !desc) return;
     if (desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc->Width == 0) return;
     const D3D12_GPU_VIRTUAL_ADDRESS va = res->GetGPUVirtualAddress();
@@ -2149,6 +2152,7 @@ void STDMETHODCALLTYPE Hk_ClOMSetStencilRef(ID3D12GraphicsCommandList* self, UIN
 
 void STDMETHODCALLTYPE Hk_ClExecuteBundle(ID3D12GraphicsCommandList* self, ID3D12GraphicsCommandList* pCommandList) {
     MaybeFlushPending(self);
+    RestoreHostStateIfEmuActive(self, true, true);
     const bool bundleIsEmu = pCommandList != nullptr &&
                              mh::emu::IsEmuPso(static_cast<void*>(pCommandList));
     if (!mh::emu::ShouldForwardExecuteBundle(static_cast<void*>(pCommandList), bundleIsEmu)) {
@@ -2246,6 +2250,7 @@ void STDMETHODCALLTYPE Hk_ClBeginRenderPass(ID3D12GraphicsCommandList4* self, UI
                                             const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* pDepthStencil,
                                             D3D12_RENDER_PASS_FLAGS Flags) {
     MaybeFlushPending(static_cast<ID3D12GraphicsCommandList*>(self));
+    RestoreHostStateIfEmuActive(static_cast<ID3D12GraphicsCommandList*>(self), true, true);
     auto o = ORIG(t_clBeginRenderPass, self, decltype(&Hk_ClBeginRenderPass));
     if (!o) return;
     o(self, NumRenderTargets, pRenderTargets, pDepthStencil, Flags);
@@ -2333,15 +2338,18 @@ void ScanBarrierGroups(const D3D12_BARRIER_GROUP* groups, UINT numGroups) noexce
 void STDMETHODCALLTYPE Hk_ClBarrier(ID3D12GraphicsCommandList7* self, UINT NumBarrierGroups,
                                     const D3D12_BARRIER_GROUP* pBarrierGroups) {
     MaybeFlushPending(static_cast<ID3D12GraphicsCommandList*>(self));
+    const bool topoEnabled = mh::emu::TopoCacheEnabled();
     // Marcar la CL para que TopologyCache entre en fail-safe (no mezclar
     // Enhanced Barriers con ResourceBarrier legacy en la misma CL).
-    mh::track::OnClEnhancedBarrier(self);
+    if (topoEnabled) mh::track::OnClEnhancedBarrier(self);
     if (mh::track::AnyEmuActive())
         mh::emu::FlushEmuStateIfActive(static_cast<ID3D12GraphicsCommandList*>(self),
                                        GetClOpsCached(static_cast<ID3D12GraphicsCommandList*>(self)));
-    try {
-        ScanBarrierGroups(pBarrierGroups, NumBarrierGroups);
-    } catch (...) {
+    if (topoEnabled) {
+        try {
+            ScanBarrierGroups(pBarrierGroups, NumBarrierGroups);
+        } catch (...) {
+        }
     }
     auto o = ORIG(t_clBarrier, self, decltype(&Hk_ClBarrier));
     if (!o) return;
@@ -2791,21 +2799,26 @@ void STDMETHODCALLTYPE Hk_ClExecuteIndirect(ID3D12GraphicsCommandList* self, ID3
         return;
     }
     if (mh::emu::IsMeshCommandSignature(pCommandSignature)) {
-        // Seguridad: nunca ejecutar un DISPATCH_MESH real en GPU sin mesh shaders.
-        // Hito 5B: se emula (compute via {DISPATCH} + draw via {DRAW_INDEXED});
-        // si no es posible, se salta el draw fail-safe sin llamar al original.
+        // Seguridad: nunca ejecutar un DISPATCH_MESH real en GPU sin mesh shaders,
+        // ni siquiera tras excepcion/panic. Si no se emula, se salta fail-safe.
         bool emulated = false;
+        const char* skipReason = "panic";
         try {
             ID3D12GraphicsCommandList6* self6 = nullptr;
             if (SUCCEEDED(static_cast<IUnknown*>(self)->QueryInterface(IID_PPV_ARGS(&self6))) && self6) {
                 const mh::emu::EmuClOps& ops = GetClOpsCached(self6);
-                emulated = mh::emu::HandleExecuteIndirectMesh(self6, pCommandSignature, MaxCommandCount,
-                                                              pArgumentBuffer, ArgumentBufferOffset, pCountBuffer,
-                                                              CountBufferOffset, ops);
+                emulated = mh::emu::HandleExecuteIndirectMeshReason(
+                    self6, pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset,
+                    pCountBuffer, CountBufferOffset, ops, &skipReason);
                 self6->Release();
+            } else {
+                skipReason = "default_failed";
             }
         } catch (...) {
+            emulated = false;
+            skipReason = "panic";
         }
+        if (emulated) skipReason = "none";
         try {
             if (emulated) {
                 static std::atomic<uint64_t> emulatedCount{0};
@@ -2817,14 +2830,16 @@ void STDMETHODCALLTYPE Hk_ClExecuteIndirect(ID3D12GraphicsCommandList* self, ID3
                 static std::atomic<uint64_t> skipped{0};
                 const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (n <= 8 || (n % 1024ull) == 0) {
-                    mh::DiagLog("warn", "ExecuteIndirect(DISPATCH_MESH) saltado (fail-safe), total=" +
+                    mh::DiagLog("warn", std::string("ExecuteIndirect(DISPATCH_MESH) saltado (") +
+                                            (skipReason ? skipReason : "?") + "), total=" +
                                             std::to_string(n));
                 }
             }
         } catch (...) {
         }
-        mh::track::OnCmdExecuteIndirect(self, pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset,
-                                        pCountBuffer, CountBufferOffset);
+        mh::track::OnCmdExecuteIndirect(self, pCommandSignature, MaxCommandCount, pArgumentBuffer,
+                                        ArgumentBufferOffset, pCountBuffer, CountBufferOffset, emulated,
+                                        skipReason);
         return;
     }
     if (mh::track::AnyEmuActive() || mh::track::AnyPendingDispatches())
@@ -2842,12 +2857,18 @@ void STDMETHODCALLTYPE Hk_ClDispatchMesh(ID3D12GraphicsCommandList6* self, UINT 
     // Nunca llamar al DispatchMesh original con MS real: se emula en compute+draw
     // o se salta el draw (fail-safe) si la emulacion no esta lista.
     bool emulated = false;
+    const char* skipReason = "panic";
     try {
         const mh::emu::EmuClOps& ops = GetClOpsCached(self);
-        emulated = mh::emu::HandleDispatchMesh(self, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ, ops);
+        emulated = mh::emu::HandleDispatchMeshReason(self, ThreadGroupCountX, ThreadGroupCountY,
+                                                     ThreadGroupCountZ, ops, &skipReason);
     } catch (...) {
+        emulated = false;
+        skipReason = "panic";
     }
-    mh::track::OnCmdDispatchMesh(self, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ, emulated);
+    if (emulated) skipReason = "none";
+    mh::track::OnCmdDispatchMesh(self, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ, emulated,
+                                 skipReason);
 }
 
 // ---------------------------------------------------------------------------
@@ -2978,10 +2999,36 @@ void HookQueue(void* obj, D3D12_COMMAND_LIST_TYPE type) {
     }
 }
 
+struct QExecTls {
+    mh::emu::PFN_QueueExecuteCommandLists real = nullptr;
+    bool called = false;
+};
+thread_local QExecTls g_qExecTls;
+
+void QExecTrampoline(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* l) {
+    g_qExecTls.called = true;
+    auto real = g_qExecTls.real;
+    if (real) {
+        try {
+            real(q, n, l);
+        } catch (...) {
+        }
+    }
+}
+
 void STDMETHODCALLTYPE Hk_QExecuteCommandLists(ID3D12CommandQueue* self, UINT NumCommandLists,
                                                ID3D12CommandList* const* ppCommandLists) {
     auto o = ORIG(t_qExecuteCommandLists, self, decltype(&Hk_QExecuteCommandLists));
     if (!o) return;
+    // v0.10.10: trampolin TLS anti-doble-submit si una excepcion ocurre despues
+    // de invocar el original (no reenviar dos veces las mismas listas).
+    const QExecTls prev{g_qExecTls.real, g_qExecTls.called};
+    g_qExecTls.real = o;
+    g_qExecTls.called = false;
+    struct Guard {
+        QExecTls prev;
+        ~Guard() { g_qExecTls = prev; }
+    } guard{prev};
     try {
         // Red de seguridad: re-enlaza hooks si D3D12Core cambio la vtable tras
         // Reset/Close/reutilizacion antes de enviar las CLs a la GPU.
@@ -2990,12 +3037,14 @@ void STDMETHODCALLTYPE Hk_QExecuteCommandLists(ID3D12CommandQueue* self, UINT Nu
                 if (ppCommandLists[i]) EnsureCommandListHooked(ppCommandLists[i]);
             }
         }
-        mh::emu::HandleExecuteCommandLists(self, NumCommandLists, ppCommandLists, o);
+        mh::emu::HandleExecuteCommandLists(self, NumCommandLists, ppCommandLists, &QExecTrampoline);
         return;
     } catch (...) {
-        try {
-            o(self, NumCommandLists, ppCommandLists);
-        } catch (...) {
+        if (!g_qExecTls.called) {
+            try {
+                o(self, NumCommandLists, ppCommandLists);
+            } catch (...) {
+            }
         }
     }
 }

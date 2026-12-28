@@ -6,13 +6,13 @@ build la hace CMake vía `dx12-proxy`/`verifier`** (`file(GLOB_RECURSE
 src/dxil/*.cpp)` + `dxc_sdk`, `MESH_HYBRID_WITH_DXC=1`); este directorio solo
 contiene una prueba manual fuera de `build/` y no modifica `CMakeLists.txt`.
 
-`selftest.cpp` ejercita la API pública: `ConvertMeshShader` (FAST compacted R16
-ABI 11 + FALLBACK), SM real del MS (6.5 → `cs_6_5`/`vs_6_5`), desensamblado con debug
-`-Zi -Qembed_debug`, `LoadBundle`, rechazos `AMPLIFICATION`/topología, JSON de
-fallo con `"0x%08x"`, secuencia de cache poisoning (force_fallback →
-allow_fast → hit), B2 (hash mismatch), B9 (bundle corrupto), límites
-acotados, `lower16` (incluido PS `ps_6_3 -Zi` con `%.i16`), `NullVsBytecode` y
-`ConvertDumpDirectory`.
+`selftest.cpp` ejercita la API pública: `ConvertMeshShader` (FAST R16
+directo/compacted ABI 11 + FALLBACK), SM real del MS (6.5 → `cs_6_5`/`vs_6_5`),
+desensamblado con debug `-Zi -Qembed_debug`, `LoadBundle`, rechazos
+`AMPLIFICATION`/topología, JSON de fallo con `"0x%08x"`, secuencia de cache
+poisoning (force_fallback → allow_fast → hit), B2 (hash mismatch), B9 (bundle
+corrupto), límites acotados, `lower16` (incluido PS `ps_6_3 -Zi` con `%.i16`),
+`NullVsBytecode` y `ConvertDumpDirectory`.
 
 ## Compilación manual (fuera de `build/`)
 
@@ -40,20 +40,24 @@ python tools\dxil\smoke.py --selftest %TEMP%\selftest.exe
 ```
 
 `selftest.exe <dir>` espera `<dir>\ms.cso` y `<dir>\ps.cso`, y escribe
-bundles de prueba en `cache*/` y fallos en `failed/` del directorio actual.
-Modos adicionales:
+bundles de prueba en `cache*/v11_cg14/<layout16>[_np]/` y fallos en `failed/`
+del directorio actual. Modos adicionales:
 
 - `selftest.exe flags`: test puro sin GPU/DXC de Hito 5A Fase 2 + Hito 5B
-  ABI 11: validacion `NAN_FREE_FAST`, `INDEX_R16` (bit 7) y `COMPACTED`
-  (bit 8) en variantes FAST/FALLBACK (conflictos, bits `AVAILABLE|INDEX_ONLY`
-  exigidos, bit reservado `1<<9`), layout compacted (`kMaxFastGroups=3264` y
-  cota uint16 `max_groups <= 65536/max_verts` en R16: 1024 con `max_verts=64`,
-  256 con `max_verts=256`, `idx_region`, `kTrashOffset=256 MiB+64 KiB`,
-  `kIndirectCountOffset`) y compatibilidad de cache NanFree vs sanitizado
-  (`trust_asset_finite`, `force_fallback`). El selftest principal exige que la
-  variante FAST salga compacted R16 (`flags=0x187`, `index_size=2`,
-  `rawBufferStore.i16` de `trunc i32 (gv+v) to i16`, wave ops + `atomicBinOp`
-  canonico + `BaseVertexLocation=0` + region de argumentos indirectos en el CS).
+  ABI 11: validacion `NAN_FREE_FAST`, `INDEX_R16` (bit 7), `COMPACTED`
+  (bit 8) y `PACKED_ATTR` (bit 9, solo FALLBACK) en variantes FAST/FALLBACK
+  (conflictos, bits `AVAILABLE|INDEX_ONLY` exigidos, mascara conocida `0x3FF`,
+  bit reservado `1<<10`), layout compacto de 48 MiB (`kScratchCap=48 MiB`,
+  `kMaxFastGroups=3264`, cota uint16 `max_groups <= 65536/max_verts` en R16:
+  1024 con `max_verts=64`, 256 con `max_verts=256`, `idx_region`,
+  `kEmuVsParamsOffset=48 MiB+3264*20`, `kIndirectCountOffset=48 MiB+64 KiB-16`,
+  `kTrashOffset=48 MiB+64 KiB`) y compatibilidad de cache NanFree vs sanitizado
+  (`trust_asset_finite`, `force_fallback`). El selftest principal acepta FAST
+  R16 directo o compacted (`flags=0x87` directo por defecto; `flags=0x187` con
+  `MESH_HYBRID_FAST_R16_MODE=compacted`), `index_size=2`,
+  `rawBufferStore.i16` de `trunc i32 (gv+v) to i16` y `BaseVertexLocation=0`;
+  en compacted exige ademas wave ops, `atomicBinOp` canonico y region de
+  argumentos indirectos/contador en el CS.
 - `selftest.exe topo`: contrato de topologia sin DXC (registro vs metadata).
 - `selftest.exe trysingle <shader.cso>`: convierte un MS suelto (p.ej.
   `-enable-16bit-types` para probar `lower16` real).
@@ -82,5 +86,15 @@ Modos adicionales:
 
 ```bat
 python tools\dxil\audit_runtime_safety.py --dxc "%WindowsSdkDir%\bin\10.0.26100.0\x64\dxc.exe" ^
-    --ms <dir>\ms.cso --ps <dir>\ps.cso --bundle <dir>\cache\v11\<hash16>
+    --ms <dir>\ms.cso --ps <dir>\ps.cso --bundle <dir>\cache\v11_cg14\<hash16>
 ```
+
+## Cache de bundles (v0.10.16)
+
+`DXIL_CODEGEN_REV` es `v11_cg14` (el ABI binario 11 no cambia). Los bundles se
+escriben en `<cache_root>\v11_cg14\<layout_hash_hex16>` cuando el FALLBACK tiene
+`PACKED_ATTR` efectivo, o en `<cache_root>\v11_cg14\<layout_hash_hex16>_np`
+cuando no lo tiene. Los helpers `DxilCacheDir`, `BundleDirWithParity`,
+`LoadBundleWithParity` y `LoadBundle` aplican la misma regla fail-closed; los
+lectores aceptan el layout legacy `<layout16>` no-packed solo cuando la paridad
+solicitada lo permite.

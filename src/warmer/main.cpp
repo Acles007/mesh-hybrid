@@ -745,7 +745,7 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
     } else {
         const std::vector<std::wstring> cacheCands = BuildCacheRootCandidates(defaultExeDir, cwd);
         bool hasBundles = false;
-        cacheRoot = DiscoverCacheRoot(cacheCands, mh::registry::kConvertAbiCurrent, &hasBundles);
+        cacheRoot = DiscoverCacheRoot(cacheCands, &hasBundles);
         if (!hasBundles && !opts.quiet)
             std::fprintf(stderr, "mesh_warmer: warning: no_bundles (cache_root por defecto %s)\n",
                          WideToUtf8(cacheRoot).c_str());
@@ -923,7 +923,7 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
     }
 
     // Descubrimiento + validacion de bundles.
-    const std::vector<DiscoveredBundle> discovered = DiscoverBundles(cacheRoot, mh::registry::kConvertAbiCurrent);
+    const std::vector<DiscoveredBundle> discovered = DiscoverBundles(cacheRoot);
     std::vector<BundleSummary> summaries(discovered.size());
     std::vector<BundleArtifacts> artifacts(discovered.size());
     report.bundlesTotal = static_cast<uint32_t>(discovered.size());
@@ -953,7 +953,8 @@ int RunWarm(int argc, wchar_t** argv, const WarmerOptions& opts) {
             std::vector<uint8_t> fcs, fvs, bcs, bvs, ascs, t0vs;
             std::string lerr;
             const bool ok =
-                mh::dxil::LoadBundle(cacheRoot, d.layoutHash, m, &fcs, &fvs, &bcs, &bvs, &lerr, &ascs, &t0vs);
+                mh::dxil::LoadBundleFromDir(d.dirPath, d.layoutHash, d.packedAttr ? 1 : 0, m, &fcs, &fvs,
+                                            &bcs, &bvs, &lerr, &ascs, &t0vs);
             if (ok) {
                 valid = true;
                 s.valid = true;

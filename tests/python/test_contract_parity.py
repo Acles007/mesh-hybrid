@@ -1261,6 +1261,24 @@ class TestContractParity(unittest.TestCase):
         # Debe pasar sin lanzar; cualquier desajuste sería ContractParityError.
         verify_contract_parity(self.header_text, rs)
 
+    def test_dxil_codegen_rev_and_compact_scratch_parity_v01016(self) -> None:
+        """La revision de cache `v11_cg14` y el layout compacto de 48 MiB son
+        independientes del ABI 11 (sin cambios en shared/mesh_registry.h)."""
+        import analyze_meshes as am  # noqa: WPS433
+
+        self.assertEqual(rs.KCONVERT_ABI_CURRENT, 11)
+        self.assertEqual(am.DXIL_CODEGEN_REV, "v11_cg14")
+        self.assertEqual(am.dxil_cache_dir_name(), "v11_cg14")
+        self.assertEqual(am.KSCRATCH_CAP, 48 << 20)
+        self.assertEqual(am.KDRAW_ARGS_OFFSET, 48 << 20)
+        self.assertEqual(am.KINDIRECT_COUNT_OFFSET, 0x0300FFF0)
+        self.assertEqual(am.KTRASH_OFFSET, 0x03010000)
+        self.assertEqual(am.KAS_HEADER_OFFSET, 0x03110000)
+        self.assertEqual(am.KAS_WORKLIST_OFFSET, 0x03110100)
+        self.assertEqual(am.KAS_PAYLOAD_POOL_OFFSET, 0x03510100)
+        self.assertEqual(am.KSCRATCH_TOTAL, 0x04510100)
+        self.assertEqual(am.KEMU_VS_PARAMS_OFFSET, 0x0300FF00)
+
     # ------------------------------------------------------------------
     # Demostraciones de detección de desajustes (sin tocar ficheros)
     # ------------------------------------------------------------------

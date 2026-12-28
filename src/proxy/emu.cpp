@@ -2,9 +2,11 @@
 
 #include <windows.h>
 #include <d3d12sdklayers.h>
+#include <dxgi.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -13,6 +15,7 @@
 #include <new>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -474,6 +477,7 @@ struct DeferredFallback {
     uint32_t idxRegion = 0;
     uint32_t vertexBytes = 0;
     uint32_t variantFlags = 0;
+    bool packedAttr = false;
     // Hito 6.1: persistencia de GfxFallback en pso_cache.bin v2.
     uint64_t gfxAuxHash = 0;
     bool podGfxStreamSafe = false;
@@ -550,12 +554,11 @@ struct EmuPso {
     std::shared_ptr<const std::vector<int32_t>> computeParamMap;
     std::shared_ptr<const std::vector<std::pair<uint32_t, uint32_t>>> gfxCbvShrink;
     std::string buildNote;
-    // Hito 9 (Hito 6 Rust): bytes MS DXBC para analisis perezoso static_topo
-    // en el primer DispatchMesh (cero parseo DXIL en CreatePipelineState).
-    std::vector<uint8_t> msDxbcForTopo;
-    bool hasMsDxbcForTopo = false;
+    // v0.10.14: dependencias topo resueltas perezosamente (el analisis DXIL se
+    // cachea globalmente por ms_hash64; no se copia MS bytecode por PSO).
     std::optional<TopoDeps> topoDeps;
-    mutable std::mutex topoMu;  // protege topoDeps/msDxbcForTopo entre CLs
+    bool topoAnalysisSuppressed = false;
+    mutable std::mutex topoMu;  // protege topoDeps entre CLs
     // Hito 10 (v0.10.2, paridad Rust extra_stand_pso): PSO real retenido por el
     // proxy cuando el handle visible del juego es un dummy compute PSO o el
     // fallback null_vs construido desde el stream original.
@@ -671,17 +674,25 @@ bool IsSupportedPsoRiid(REFIID riid) noexcept {
 // Hito 5B (ABI 11): layout de scratch ampliado; mismas constantes que
 // mh::dxil::kScratchCap/kDrawArgsOffset/kTrashOffset (contrato del conversor).
 // ---------------------------------------------------------------------------
-constexpr uint32_t kScratchCap = 256u << 20;
+constexpr uint32_t kScratchCap = 48u << 20;
 constexpr uint32_t kDrawArgsRegionBytes = 64u * 1024u;
 constexpr uint32_t kIndirectDrawArgStride = 20u;
 constexpr uint32_t kIndirectCountReserveBytes = 256u;
 constexpr uint32_t kMaxFastGroups =
     (kDrawArgsRegionBytes - kIndirectCountReserveBytes) / kIndirectDrawArgStride;  // 3264
 constexpr uint32_t kDrawArgsOffset = kScratchCap;
+constexpr uint32_t kEmuVsParamsOffset = kDrawArgsOffset + kMaxFastGroups * kIndirectDrawArgStride;
+constexpr uint32_t kEmuVsParamsBytes = 32u;
 constexpr uint32_t kIndirectCountOffset = kDrawArgsOffset + kDrawArgsRegionBytes - 16u;
 constexpr uint32_t kTrashOffset = kScratchCap + kDrawArgsRegionBytes;
 constexpr UINT64 kScratchTrash = 1ull << 20;
 constexpr UINT64 kScratchTotal = mh::dxil::kScratchTotal;
+constexpr uint64_t kScratchFallbackVtxCap = 4ull << 20;
+constexpr uint64_t kFenceWaitBudgetMs = 2000ull;
+constexpr uint64_t kFenceWaitPollUs = 100ull;
+constexpr uint64_t kPacingWaitBudgetMs = 5000ull;
+constexpr uint32_t kPacingWaitSliceMs = 500u;
+constexpr uint64_t kMaxTopoBatchChunks = 4096ull;
 // Hito 6 (Objetivo 1): ExecuteIndirect(DISPATCH_MESH) con hasta 4096 comandos
 // por llamada (limite practico > 64; el loop CPU y el pre-pass GPU se trocean
 // de forma segura), stride maximo soportado 512 B y buffer de registros
@@ -697,7 +708,19 @@ constexpr uint32_t kIndirectCountMaxGroups = 65535;
 // como argument/count buffer (INDIRECT_ARGUMENT) y CopyBufferRegion copia los
 // prefijos al record combinado (COPY_SOURCE).
 constexpr D3D12_RESOURCE_STATES kNormReadState =
-    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE;
+    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE |
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+// Buffer de argumentos leido por el CS/AS (SRV) y consumido por ExecuteIndirect
+// (+ COPY_SOURCE cuando hay prefijos). Nullopt si no aplica.
+inline std::optional<D3D12_RESOURCE_STATES> IndirectArgsReadState(bool countIsNull, bool hasPrefix,
+                                                                 D3D12_HEAP_TYPE argsHeap) noexcept {
+    if (!countIsNull || argsHeap == D3D12_HEAP_TYPE_UPLOAD) return std::nullopt;
+    D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (hasPrefix) st |= D3D12_RESOURCE_STATE_COPY_SOURCE;
+    return st;
+}
 
 struct InternalSigKey {
     const void* rootSig = nullptr;
@@ -726,7 +749,9 @@ struct InternalSigKeyHash {
 static_assert(kScratchCap == mh::dxil::kScratchCap, "kScratchCap debe coincidir con dxil");
 static_assert(kDrawArgsOffset == mh::dxil::kDrawArgsOffset, "kDrawArgsOffset debe coincidir con dxil");
 static_assert(kTrashOffset == mh::dxil::kTrashOffset, "kTrashOffset debe coincidir con dxil");
+static_assert(kEmuVsParamsOffset == mh::dxil::kEmuVsParamsOffset, "kEmuVsParamsOffset debe coincidir con dxil");
 static_assert(kIndirectCountOffset == mh::dxil::kIndirectCountOffset, "kIndirectCountOffset debe coincidir con dxil");
+static_assert(kScratchCap == (48u << 20), "kScratchCap 48 MiB");
 static_assert(kMaxFastGroups == mh::dxil::kMaxFastGroups, "kMaxFastGroups debe coincidir con dxil");
 static_assert(kScratchTotal == mh::dxil::kScratchTotal, "kScratchTotal debe coincidir con dxil");
 static_assert(kScratchCapBytes == mh::dxil::kScratchCap, "kScratchCapBytes debe coincidir con dxil");
@@ -955,6 +980,87 @@ struct GpuProfiler {
     }
 };
 
+struct SmallRangeList {
+    static constexpr size_t kInline = 4;
+    std::pair<uint64_t, uint64_t> inline_[kInline]{};
+    size_t inlineLen = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> spill;
+
+    bool Contains(const std::pair<uint64_t, uint64_t>& r) const noexcept {
+        for (size_t i = 0; i < inlineLen; ++i) {
+            if (inline_[i] == r) return true;
+        }
+        for (const auto& s : spill) {
+            if (s == r) return true;
+        }
+        return false;
+    }
+    void PushUnique(uint64_t lo, uint64_t hi) {
+        if (lo >= hi) return;
+        const std::pair<uint64_t, uint64_t> r{lo, hi};
+        if (Contains(r)) return;
+        if (inlineLen < kInline) {
+            inline_[inlineLen++] = r;
+        } else {
+            spill.push_back(r);
+        }
+    }
+    void ExtendExact(uint64_t lo, uint64_t oldHi, uint64_t newHi) {
+        if (newHi <= oldHi) return;
+        for (size_t i = 0; i < inlineLen; ++i) {
+            if (inline_[i].first == lo && inline_[i].second == oldHi) {
+                inline_[i].second = newHi;
+                return;
+            }
+        }
+        for (auto& s : spill) {
+            if (s.first == lo && s.second == oldHi) {
+                s.second = newHi;
+                return;
+            }
+        }
+        PushUnique(lo, newHi);
+    }
+    bool IsEmpty() const noexcept { return inlineLen == 0 && spill.empty(); }
+    template <typename Fn>
+    void ForEach(Fn&& fn) const {
+        for (size_t i = 0; i < inlineLen; ++i) fn(inline_[i].first, inline_[i].second);
+        for (const auto& s : spill) fn(s.first, s.second);
+    }
+    SmallRangeList() = default;
+    SmallRangeList(const SmallRangeList&) = default;
+    SmallRangeList& operator=(const SmallRangeList&) = default;
+    SmallRangeList(SmallRangeList&&) = default;
+    SmallRangeList& operator=(SmallRangeList&&) = default;
+};
+
+// Mutex adaptativo para recordMu: las secciones criticas de grabacion son
+// cortas (microsegundos) y varias command lists del mismo dispositivo las
+// comparten. Giramos un numero acotado de veces con try_lock para evitar el
+// coste de suspender/reanudar hilos; si persiste la contencion, se delega en
+// std::mutex (bloqueo del sistema).
+class AdaptiveMutex {
+public:
+    void lock() noexcept {
+        for (unsigned spins = 0; spins < 512u; ++spins) {
+            if (mu_.try_lock()) return;
+            YieldProcessor();
+        }
+        mu_.lock();
+    }
+    bool try_lock() noexcept {
+        for (unsigned spins = 0; spins < 512u; ++spins) {
+            if (mu_.try_lock()) return true;
+            YieldProcessor();
+        }
+        return mu_.try_lock();
+    }
+    void unlock() noexcept { mu_.unlock(); }
+
+private:
+    std::mutex mu_;
+};
+
 struct ScratchOwner {
     uint64_t ownerCl = 0;
     // Generacion de grabacion del ClState propietario (emuScratchGen).
@@ -963,7 +1069,10 @@ struct ScratchOwner {
     uint8_t kind = 0;
     uint64_t base = 0;
     uint64_t fence = 0;
-    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    uint32_t slotStart = 0;
+    uint32_t slotLen = 0;
+    SmallRangeList ranges;
+    SmallRangeList trash;
 };
 
 struct EmuDevice {
@@ -977,13 +1086,16 @@ struct EmuDevice {
     ComPtr<ID3D12Device> dev;  // AddRef propio, Release en destructor
     ComPtr<ID3D12Resource> scratch;
     D3D12_GPU_VIRTUAL_ADDRESS scratchVA = 0;
-    uint32_t scratchRingSlots = 1;
-    uint64_t scratchSlotStride = 2ull << 20;
+    uint32_t scratchRingSlots = kScratchFusionBatchCap;
+    uint64_t scratchSlotStride = kScratchFallbackVtxCap;
     uint64_t scratchTotalBytes = kScratchTotal;
-    // Hotfix v0.10.9 (Bloque 2): owners scratch por CL + zona FAST/FALLBACK.
-    // El estado de scratch es por ClState (emuScratchState); no hay estado
-    // global de recurso en el dispositivo.
+    // Hotfix v0.10.9+: owners scratch por CL + bitmap/compact slot runs.
     std::vector<ScratchOwner> scratchOwners;
+    uint32_t scratchSubmittedOwners = 0;
+    uint64_t scratchFastUsed[kScratchFastBitmapWords] = {};
+    uint32_t scratchFastScanHint = 0;
+    uint32_t scratchAsOwnerCount = 0;
+    uint32_t scratchLegacyFallbackOwnerCount = 0;
     uint64_t scratchBaseMax = 0;
     uint64_t scratchFallbackStart = 0;
     uint32_t scratchFastSlotCount = 0;
@@ -1011,6 +1123,8 @@ struct EmuDevice {
     // contador kIndirectCountOffset y servir de CBV cero en modo compact.
     ComPtr<ID3D12Resource> zeroBlob;
     D3D12_GPU_VIRTUAL_ADDRESS zeroVA = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS indirectMarkerVA = 0;
+    HANDLE pacingEvent = nullptr;
     // Hito 7 Fase 3: buffer de 256 B en default heap para copiar dispatchArgs
     // {x,y,z} desde scratch (UAV -> COPY_SOURCE) hacia INDIRECT_ARGUMENT sin
     // conflicto de estados simultaneos en el mismo recurso.
@@ -1043,7 +1157,7 @@ struct EmuDevice {
     // Hotfix v0.10.9 (Bloque 2): el estado fisico del scratch es POR CL
     // (ClState.emuScratchState) y cada CL graba su cadena completa
     // kEmuScratchRead -> UAV -> kEmuScratchRead; no existe estado global.
-    std::mutex recordMu;
+    AdaptiveMutex recordMu;
 
     // M1: ring de dims con slots pendientes de fence (0/libre o fence value).
     // Hito 4: slotReservaId guarda el token (ownerGen) de la ultima reserva
@@ -1067,8 +1181,16 @@ struct EmuDevice {
     // GPU perezoso. Protegidos por recordMu (mismo lock de grabacion).
     TopoCacheStore<TopoGpuEntry> topoCache{TopoCacheBudgetBytes()};
     TopoCompactor topoCompactor;
+    std::vector<uint64_t> topoTrackedVasScratch;
+    uint64_t topoPlanCalls = 0;
+    uint64_t topoCanAdmitCalls = 0;
+    std::atomic<uint64_t> topoFenceQueries{0};
 
     ~EmuDevice() {
+        if (pacingEvent) {
+            CloseHandle(pacingEvent);
+            pacingEvent = nullptr;
+        }
         for (UploadBlock& b : uploadBlocks) {
             if (b.resource && b.ptr) b.resource->Unmap(0, nullptr);
             b.ptr = nullptr;
@@ -1098,15 +1220,274 @@ uint64_t CompletedDeviceFence(const EmuDevice& d) noexcept {
     return (d.fence && d.fence.Get()) ? d.fence->GetCompletedValue() : 0ull;
 }
 
-void DrainScratchOwners(EmuDevice& d) {
-    if (d.scratchOwners.empty()) return;
-    const uint64_t completed = CompletedDeviceFence(d);
+std::atomic<uint64_t> g_scratchClampedCount{0};
+std::atomic<uint64_t> g_scratchAllocFailedCount{0};
+std::atomic<uint64_t> g_indirectSkipCount{0};
+std::atomic<uint64_t> g_maxObservedInflight{0};
+std::atomic<uint64_t> g_inflightWaitCount{0};
+std::atomic<uint64_t> g_pacingWarnCount{0};
+thread_local ScratchAllocDiag g_scratchAllocDiagTls{};
+thread_local bool g_scratchAllocDiagSet = false;
+
+bool TakeScratchAllocDiagImpl(ScratchAllocDiag& out) noexcept {
+    if (!g_scratchAllocDiagSet) return false;
+    out = g_scratchAllocDiagTls;
+    g_scratchAllocDiagSet = false;
+    return true;
+}
+
+void RecordScratchAllocDiag(const EmuDevice& d, uint64_t neededBytes) noexcept {
+    g_scratchAllocFailedCount.fetch_add(1, std::memory_order_relaxed);
+    ScratchAllocDiag diag{};
+    diag.neededBytes = neededBytes;
+    ScratchFastBitmapFreeStats(d.scratchFastUsed, kScratchFastBitmapWords, d.scratchFastSlotCount,
+                               diag.freeSlots, diag.maxRun);
+    g_scratchAllocDiagTls = diag;
+    g_scratchAllocDiagSet = true;
+}
+
+void NoteScratchClamped(const char* reason, uint64_t usedIdxBytes) noexcept {
+    g_scratchClampedCount.fetch_add(1, std::memory_order_relaxed);
+    if (mh::CaptureIsEnabled()) {
+        Diag("warn", std::string("emu: scratch_clamped reason=") + (reason ? reason : "?") +
+                         " used_idx_bytes=" + std::to_string(usedIdxBytes));
+    }
+}
+
+bool WaitDeviceFenceAtLeast(const EmuDevice& d, uint64_t target,
+                            std::chrono::steady_clock::time_point deadline) noexcept {
+    if (!d.fence || !d.fence.Get()) return false;
+    for (;;) {
+        const uint64_t completed = CompletedDeviceFence(d);
+        if (completed >= target) return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        const auto remainingUs =
+            std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+        uint64_t pollUs = kFenceWaitPollUs;
+        if (remainingUs > 0 && static_cast<uint64_t>(remainingUs) < pollUs) {
+            pollUs = static_cast<uint64_t>(remainingUs);
+        }
+        if (pollUs < 1ull) pollUs = 1ull;
+        std::this_thread::sleep_for(std::chrono::microseconds(pollUs));
+    }
+}
+
+void LogPacingWarn(const std::string& msg) noexcept {
+    const uint64_t n = g_pacingWarnCount.fetch_add(1, std::memory_order_relaxed);
+    if (mh::CaptureIsEnabled() && (n < 16ull || (n % 1024ull) == 0ull)) {
+        Diag("warn", msg);
+    }
+}
+
+HANDLE EnsurePacingEvent(EmuDevice& d) noexcept {
+    if (d.pacingEvent) return d.pacingEvent;
+    HANDLE h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!h) {
+        LogPacingWarn("emu: pacing CreateEventW fallo; se omite espera con evento");
+        return nullptr;
+    }
+    d.pacingEvent = h;
+    return h;
+}
+
+bool WaitPacingFence(ID3D12Fence* fence, HANDLE event, uint64_t target,
+                     std::chrono::steady_clock::time_point deadline) noexcept {
+    if (!fence) return false;
+    bool useEvent = event != nullptr;
+    for (;;) {
+        const uint64_t completed = fence->GetCompletedValue();
+        if (completed >= target) return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        const auto rem = deadline - now;
+        if (useEvent) {
+            ResetEvent(event);
+            const HRESULT hr = fence->SetEventOnCompletion(target, event);
+            if (FAILED(hr)) {
+                char hrb[24];
+                std::snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(static_cast<uint32_t>(hr)));
+                LogPacingWarn(std::string("emu: pacing SetEventOnCompletion fallo hr=") + hrb +
+                              "; se usa polling acotado");
+                useEvent = false;
+            } else {
+                const auto remMs =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(rem).count();
+                uint64_t slice = remMs > 0 ? static_cast<uint64_t>(remMs) : 1ull;
+                if (slice > kPacingWaitSliceMs) slice = kPacingWaitSliceMs;
+                if (slice < 1ull) slice = 1ull;
+                const DWORD wr = WaitForSingleObject(event, static_cast<DWORD>(slice));
+                if (wr == WAIT_OBJECT_0 || wr == WAIT_TIMEOUT) continue;
+                LogPacingWarn("emu: pacing WaitForSingleObject fallo result=" + std::to_string(wr) +
+                              "; se usa polling acotado");
+                useEvent = false;
+            }
+        }
+        const uint64_t remUs = static_cast<uint64_t>(
+            (std::max)(static_cast<int64_t>(0),
+                       std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count()));
+        uint64_t poll = kFenceWaitPollUs < remUs ? kFenceWaitPollUs : remUs;
+        if (poll < 1ull) poll = 1ull;
+        std::this_thread::sleep_for(std::chrono::microseconds(poll));
+    }
+}
+
+bool AllocConflictsOwner(const ScratchSlotAlloc& alloc, const ScratchOwner& o) noexcept {
+    const std::pair<uint64_t, uint64_t> live[3] = {
+        {alloc.idxLo, alloc.idxHi}, {alloc.vtxLo, alloc.vtxHi}, {alloc.extraLo, alloc.extraHi}};
+    bool conflict = false;
+    for (int i = 0; i < 3 && !conflict; ++i) {
+        const uint64_t alo = live[i].first;
+        const uint64_t ahi = live[i].second;
+        if (alo >= ahi) continue;
+        o.ranges.ForEach([&](uint64_t olo, uint64_t ohi) {
+            if (alo < ohi && olo < ahi) conflict = true;
+        });
+        if (!conflict) {
+            o.trash.ForEach([&](uint64_t tlo, uint64_t thi) {
+                if (alo < thi && tlo < ahi) conflict = true;
+            });
+        }
+    }
+    if (!conflict && alloc.trashLo < alloc.trashHi) {
+        o.ranges.ForEach([&](uint64_t olo, uint64_t ohi) {
+            if (alloc.trashLo < ohi && olo < alloc.trashHi) conflict = true;
+        });
+    }
+    return conflict;
+}
+
+template <typename Fn>
+size_t RemoveScratchOwnersWhere(EmuDevice& d, Fn&& shouldRemove) {
     auto& owners = d.scratchOwners;
-    owners.erase(std::remove_if(owners.begin(), owners.end(),
-                                [completed](const ScratchOwner& o) noexcept {
-                                    return ScratchOwnerShouldDrain(o.fence, completed);
-                                }),
-                 owners.end());
+    size_t write = 0;
+    size_t removed = 0;
+    for (size_t read = 0; read < owners.size(); ++read) {
+        if (shouldRemove(owners[read])) {
+            const ScratchOwner& o = owners[read];
+            if (o.slotLen > 0u) {
+                ScratchFastBitmapClear(d.scratchFastUsed, kScratchFastBitmapWords, o.slotStart, o.slotLen);
+            }
+            if (o.kind == static_cast<uint8_t>(ScratchOwnerKind::kAs)) {
+                if (d.scratchAsOwnerCount > 0u) --d.scratchAsOwnerCount;
+            } else if (o.slotLen == 0u && o.kind == static_cast<uint8_t>(ScratchOwnerKind::kFallback)) {
+                if (d.scratchLegacyFallbackOwnerCount > 0u) --d.scratchLegacyFallbackOwnerCount;
+            }
+            ++removed;
+        } else {
+            if (write != read) owners[write] = std::move(owners[read]);
+            ++write;
+        }
+    }
+    owners.resize(write);
+    return removed;
+}
+
+void PushScratchOwner(EmuDevice& d, ScratchOwner&& owner) {
+    if (owner.kind == static_cast<uint8_t>(ScratchOwnerKind::kAs)) {
+        ++d.scratchAsOwnerCount;
+    } else if (owner.slotLen == 0u && owner.kind == static_cast<uint8_t>(ScratchOwnerKind::kFallback)) {
+        ++d.scratchLegacyFallbackOwnerCount;
+    }
+    d.scratchOwners.push_back(std::move(owner));
+}
+
+void DrainScratchOwners(EmuDevice& d) {
+    if (d.scratchSubmittedOwners == 0u || d.scratchOwners.empty()) return;
+    const uint64_t completed = CompletedDeviceFence(d);
+    const size_t removed = RemoveScratchOwnersWhere(d, [completed](const ScratchOwner& o) noexcept {
+        return ScratchOwnerShouldDrain(o.fence, completed);
+    });
+    if (removed != 0u) {
+        uint32_t submitted = 0;
+        for (const ScratchOwner& o : d.scratchOwners) {
+            if (o.fence != 0ull) ++submitted;
+        }
+        d.scratchSubmittedOwners = submitted;
+    }
+}
+
+bool MinInflightScratchFence(const EmuDevice& d, uint64_t completed, uint64_t& outFence) noexcept {
+    bool found = false;
+    uint64_t best = 0;
+    for (const ScratchOwner& o : d.scratchOwners) {
+        if (o.fence == 0ull || o.fence <= completed) continue;
+        if (!found || o.fence < best) {
+            best = o.fence;
+            found = true;
+        }
+    }
+    if (found) outFence = best;
+    return found;
+}
+
+bool HasForeignFastConflictOwner(const EmuDevice& d, uint64_t ownerCl) noexcept {
+    for (const ScratchOwner& o : d.scratchOwners) {
+        if (o.ownerCl != ownerCl &&
+            (o.kind == static_cast<uint8_t>(ScratchOwnerKind::kAs) || o.slotLen > 0u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ScratchAllocConflictsForeignAs(const EmuDevice& d, uint64_t ownerCl,
+                                    const ScratchSlotAlloc& alloc) noexcept {
+    for (const ScratchOwner& o : d.scratchOwners) {
+        if (o.kind != static_cast<uint8_t>(ScratchOwnerKind::kAs) || o.ownerCl == ownerCl) continue;
+        if (AllocConflictsOwner(alloc, o)) return true;
+    }
+    return false;
+}
+
+bool ScratchAllocConflictsOwners(const EmuDevice& d, uint64_t skipOwnerCl,
+                                 const ScratchSlotAlloc& alloc) noexcept {
+    for (const ScratchOwner& o : d.scratchOwners) {
+        if (skipOwnerCl != ~0ull && o.ownerCl == skipOwnerCl) continue;
+        if (o.slotLen == 0u && o.kind == static_cast<uint8_t>(ScratchOwnerKind::kFallback)) continue;
+        if (AllocConflictsOwner(alloc, o)) return true;
+    }
+    return false;
+}
+
+bool ScratchAllocConflictsLegacyOrForeign(const EmuDevice& d, uint64_t ownerCl,
+                                          const ScratchSlotAlloc& alloc, size_t skipIdx) noexcept {
+    for (size_t idx = 0; idx < d.scratchOwners.size(); ++idx) {
+        if (idx == skipIdx) continue;
+        const ScratchOwner& o = d.scratchOwners[idx];
+        if (o.slotLen == 0u && o.kind == static_cast<uint8_t>(ScratchOwnerKind::kFallback)) continue;
+        if (o.ownerCl == ownerCl &&
+            (o.kind == static_cast<uint8_t>(ScratchOwnerKind::kAs) || o.slotLen > 0u)) {
+            continue;
+        }
+        if (AllocConflictsOwner(alloc, o)) return true;
+    }
+    return false;
+}
+
+bool ScratchExtensionConflictsOwners(const EmuDevice& d, uint64_t ownerCl, size_t skipIdx,
+                                     uint64_t oldEnd, uint64_t newEnd) noexcept {
+    if (oldEnd >= newEnd) return false;
+    for (size_t idx = 0; idx < d.scratchOwners.size(); ++idx) {
+        if (idx == skipIdx) continue;
+        const ScratchOwner& o = d.scratchOwners[idx];
+        if (o.slotLen == 0u && o.kind == static_cast<uint8_t>(ScratchOwnerKind::kFallback)) continue;
+        if (o.ownerCl == ownerCl &&
+            (o.kind == static_cast<uint8_t>(ScratchOwnerKind::kAs) || o.slotLen > 0u)) {
+            continue;
+        }
+        bool conflict = false;
+        o.ranges.ForEach([&](uint64_t olo, uint64_t ohi) {
+            if (oldEnd < ohi && olo < newEnd) conflict = true;
+        });
+        if (!conflict) {
+            o.trash.ForEach([&](uint64_t tlo, uint64_t thi) {
+                if (oldEnd < thi && tlo < newEnd) conflict = true;
+            });
+        }
+        if (conflict) return true;
+    }
+    return false;
 }
 
 bool ScratchOwnerPresent(const EmuDevice& d, uint64_t ownerCl, uint64_t gen, ScratchOwnerKind kind,
@@ -1115,34 +1496,6 @@ bool ScratchOwnerPresent(const EmuDevice& d, uint64_t ownerCl, uint64_t gen, Scr
         if (ScratchOwnerActive(o.ownerCl, o.gen, ownerCl, gen) && o.kind == static_cast<uint8_t>(kind) &&
             o.base == base) {
             return true;
-        }
-    }
-    return false;
-}
-
-bool ScratchRangesOverlapOther(const EmuDevice& d, uint64_t ownerCl, const ScratchByteRange* ranges,
-                               size_t rangeCount) noexcept {
-    for (const ScratchOwner& o : d.scratchOwners) {
-        if (o.ranges.empty()) continue;
-        ScratchByteRange other[8];
-        if (o.ranges.size() <= 8u) {
-            for (size_t i = 0; i < o.ranges.size(); ++i) {
-                other[i] = ScratchByteRange{o.ranges[i].first, o.ranges[i].second};
-            }
-            if (ScratchRangesConflictOtherCl(ownerCl, ranges, rangeCount, o.ownerCl, other,
-                                             o.ranges.size())) {
-                return true;
-            }
-            continue;
-        }
-        // Fallback para owners con muchos rangos (misma semantica).
-        if (o.ownerCl == ownerCl) continue;
-        for (size_t i = 0; i < rangeCount; ++i) {
-            const ScratchByteRange& a = ranges[i];
-            if (a.lo >= a.hi) continue;
-            for (const auto& br : o.ranges) {
-                if (ScratchRangesOverlap(a.lo, a.hi, br.first, br.second)) return true;
-            }
         }
     }
     return false;
@@ -1171,103 +1524,82 @@ void TraceScratchSlot(uint64_t cl, uint8_t kind, uint64_t base, uint64_t lo, uin
 }
 
 void TouchScratchOwner(EmuDevice& d, uint64_t ownerCl, uint64_t gen, ScratchOwnerKind kind,
-                       uint64_t base, const ScratchByteRange* ranges, size_t rangeCount) {
+                       uint64_t base, const ScratchSlotAlloc& alloc) {
     for (ScratchOwner& o : d.scratchOwners) {
         if (!ScratchOwnerActive(o.ownerCl, o.gen, ownerCl, gen) ||
             o.kind != static_cast<uint8_t>(kind) || o.base != base) {
             continue;
         }
-        for (size_t i = 0; i < rangeCount; ++i) {
-            const uint64_t lo = ranges[i].lo;
-            const uint64_t hi = ranges[i].hi;
-            if (lo == 0ull && hi == 0ull) continue;
-            bool present = false;
-            for (const auto& r : o.ranges) {
-                if (r.first == lo && r.second == hi) {
-                    present = true;
-                    break;
+        if (kind == ScratchOwnerKind::kFallback && o.slotLen == 0u) {
+            o.ranges = SmallRangeList{};
+            const uint64_t live[3][2] = {{alloc.idxLo, alloc.idxHi},
+                                         {alloc.vtxLo, alloc.vtxHi},
+                                         {alloc.extraLo, alloc.extraHi}};
+            for (int i = 0; i < 3; ++i) {
+                if (live[i][0] < live[i][1]) {
+                    o.ranges.PushUnique(live[i][0], live[i][1]);
+                    if (TraceSlotsEnabled()) TraceScratchSlot(ownerCl, o.kind, base, live[i][0], live[i][1]);
                 }
             }
-            if (present) continue;
-            o.ranges.emplace_back(lo, hi);
-            if (TraceSlotsEnabled()) TraceScratchSlot(ownerCl, o.kind, o.base, lo, hi);
+            o.trash = SmallRangeList{};
+            if (alloc.trashLo < alloc.trashHi) o.trash.PushUnique(alloc.trashLo, alloc.trashHi);
+            return;
+        }
+        const uint64_t live[3][2] = {{alloc.idxLo, alloc.idxHi},
+                                     {alloc.vtxLo, alloc.vtxHi},
+                                     {alloc.extraLo, alloc.extraHi}};
+        for (int i = 0; i < 3; ++i) {
+            if (live[i][0] < live[i][1] && !o.ranges.Contains({live[i][0], live[i][1]})) {
+                o.ranges.PushUnique(live[i][0], live[i][1]);
+                if (TraceSlotsEnabled()) TraceScratchSlot(ownerCl, o.kind, base, live[i][0], live[i][1]);
+            }
+        }
+        if (alloc.trashLo < alloc.trashHi && !o.trash.Contains({alloc.trashLo, alloc.trashHi})) {
+            o.trash.PushUnique(alloc.trashLo, alloc.trashHi);
         }
         return;
     }
 }
 
-bool EnsureClFastSlot(EmuDevice& d, track::ClState& s, uint32_t& outSlot) {
-    DrainScratchOwners(d);
-    const uint64_t gen = s.emuScratchGen;
-    if (s.emuScratchFastSlot != kScratchNoSlot) {
-        const uint64_t base = static_cast<uint64_t>(s.emuScratchFastSlot) * kScratchFastSlotStride;
-        if (ScratchOwnerPresent(d, s.id, gen, ScratchOwnerKind::kFast, base)) {
-            outSlot = s.emuScratchFastSlot;
-            return true;
-        }
-        s.emuScratchFastSlot = kScratchNoSlot;
-    }
-    for (uint32_t slot = 0; slot < d.scratchFastSlotCount; ++slot) {
-        const uint64_t base = static_cast<uint64_t>(slot) * kScratchFastSlotStride;
-        ScratchByteRange candidate[3];
-        ScratchItemRanges(base, kScratchFastSlotStride, 0ull, 0ull, true, candidate);
-        bool foreignBaseCollision = false;
-        for (const ScratchOwner& o : d.scratchOwners) {
-            if (o.ownerCl != s.id && o.base == base) {
-                foreignBaseCollision = true;
-                break;
-            }
-        }
-        if (!foreignBaseCollision &&
-            !ScratchRangesOverlapOther(d, s.id, candidate, 3u)) {
-            ScratchOwner o;
-            o.ownerCl = s.id;
-            o.gen = gen;
-            o.kind = static_cast<uint8_t>(ScratchOwnerKind::kFast);
-            o.base = base;
-            o.fence = 0ull;
-            d.scratchOwners.push_back(std::move(o));
-            s.emuScratchFastSlot = slot;
-            outSlot = slot;
-            return true;
-        }
-    }
-    return false;
-}
-
 bool AllocFallbackBase(EmuDevice& d, uint64_t ownerCl, uint64_t gen, const ScratchSlotAlloc* existing,
                        size_t existingCount, uint64_t usedIdx, uint64_t idxRegion, uint64_t usedVtx,
-                       uint64_t& outBase) {
+                       bool indexOnly, bool compacted, uint64_t vertexBytes, uint64_t& outBase) {
     const uint64_t start = d.scratchFallbackStart;
     const uint64_t maxBase = d.scratchBaseMax;
     if (start > maxBase) return false;
-    std::vector<ScratchByteRange> obstacles;
-    obstacles.reserve(d.scratchOwners.size() * 2u + existingCount * 3u);
+    std::vector<ScratchByteRange> obstaclesLive;
+    std::vector<ScratchByteRange> obstaclesTrash;
     std::vector<uint64_t> forbidden;
-    forbidden.reserve(d.scratchOwners.size());
     for (const ScratchOwner& o : d.scratchOwners) {
-        if (o.ownerCl == ownerCl) continue;
+        if (o.kind != static_cast<uint8_t>(ScratchOwnerKind::kAs) || o.ownerCl == ownerCl) continue;
         forbidden.push_back(o.base);
-        for (const auto& r : o.ranges) {
-            if (r.first < r.second) obstacles.push_back(ScratchByteRange{r.first, r.second});
-        }
+        o.ranges.ForEach([&](uint64_t lo, uint64_t hi) {
+            if (lo < hi) obstaclesLive.push_back(ScratchByteRange{lo, hi});
+        });
+        o.trash.ForEach([&](uint64_t lo, uint64_t hi) {
+            if (lo < hi) obstaclesTrash.push_back(ScratchByteRange{lo, hi});
+        });
     }
     for (size_t i = 0; i < existingCount; ++i) {
         const ScratchSlotAlloc& a = existing[i];
-        if (a.idxLo < a.idxHi) obstacles.push_back(ScratchByteRange{a.idxLo, a.idxHi});
-        if (a.vtxLo < a.vtxHi) obstacles.push_back(ScratchByteRange{a.vtxLo, a.vtxHi});
-        if (a.extraLo < a.extraHi) obstacles.push_back(ScratchByteRange{a.extraLo, a.extraHi});
+        forbidden.push_back(a.baseOffset);
+        if (a.idxLo < a.idxHi) obstaclesLive.push_back(ScratchByteRange{a.idxLo, a.idxHi});
+        if (a.vtxLo < a.vtxHi) obstaclesLive.push_back(ScratchByteRange{a.vtxLo, a.vtxHi});
+        if (a.extraLo < a.extraHi) obstaclesLive.push_back(ScratchByteRange{a.extraLo, a.extraHi});
+        if (a.trashLo < a.trashHi) obstaclesTrash.push_back(ScratchByteRange{a.trashLo, a.trashHi});
     }
     uint64_t candidate = 0ull;
-    if (!FindFreeScratchBase(obstacles.empty() ? nullptr : obstacles.data(), obstacles.size(),
-                             forbidden.empty() ? nullptr : forbidden.data(), forbidden.size(), start,
-                             maxBase, d.scratchTotalBytes, usedIdx, idxRegion, usedVtx, false,
-                             candidate)) {
+    if (!FindFreeScratchBase(obstaclesLive.empty() ? nullptr : obstaclesLive.data(), obstaclesLive.size(),
+                             obstaclesTrash.empty() ? nullptr : obstaclesTrash.data(),
+                             obstaclesTrash.size(), forbidden.empty() ? nullptr : forbidden.data(),
+                             forbidden.size(), start, maxBase, d.scratchTotalBytes, usedIdx, idxRegion,
+                             usedVtx, indexOnly, compacted, vertexBytes, candidate)) {
         return false;
     }
     ScratchSlotAlloc validation{};
     if (!TryAllocScratchAtBase(existing, existingCount, nullptr, 0u, 0u, candidate, d.scratchTotalBytes,
-                               usedIdx, idxRegion, usedVtx, false, validation)) {
+                               usedIdx, idxRegion, usedVtx, indexOnly, compacted, vertexBytes,
+                               validation)) {
         return false;
     }
     ScratchOwner o;
@@ -1276,124 +1608,419 @@ bool AllocFallbackBase(EmuDevice& d, uint64_t ownerCl, uint64_t gen, const Scrat
     o.kind = static_cast<uint8_t>(ScratchOwnerKind::kFallback);
     o.base = candidate;
     o.fence = 0ull;
-    d.scratchOwners.push_back(std::move(o));
+    PushScratchOwner(d, std::move(o));
     outBase = candidate;
     return true;
 }
 
 bool EnsureClAsOwner(EmuDevice& d, track::ClState& s) {
-    DrainScratchOwners(d);
-    const uint64_t gen = s.emuScratchGen;
-    for (const ScratchOwner& o : d.scratchOwners) {
-        if (o.kind == static_cast<uint8_t>(ScratchOwnerKind::kAs) &&
-            ScratchOwnerActive(o.ownerCl, o.gen, s.id, gen)) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kFenceWaitBudgetMs);
+    for (;;) {
+        DrainScratchOwners(d);
+        const uint64_t gen = s.emuScratchGen;
+        for (const ScratchOwner& o : d.scratchOwners) {
+            if (o.kind == static_cast<uint8_t>(ScratchOwnerKind::kAs) &&
+                ScratchOwnerActive(o.ownerCl, o.gen, s.id, gen)) {
+                s.emuScratchAsOwned = true;
+                s.emuScratchHasOwner = true;
+                return true;
+            }
+        }
+        bool blocked = false;
+        bool hasUnsubmittedBlocker = false;
+        bool hasSubmittedBlocker = false;
+        uint64_t minFv = 0;
+        for (const ScratchOwner& o : d.scratchOwners) {
+            if (o.ownerCl == s.id) continue;
+            blocked = true;
+            if (o.fence == 0ull) {
+                hasUnsubmittedBlocker = true;
+            } else {
+                if (!hasSubmittedBlocker || o.fence < minFv) minFv = o.fence;
+                hasSubmittedBlocker = true;
+            }
+        }
+        if (!blocked) {
+            ScratchOwner o;
+            o.ownerCl = s.id;
+            o.gen = gen;
+            o.kind = static_cast<uint8_t>(ScratchOwnerKind::kAs);
+            o.base = 0ull;
+            o.fence = 0ull;
+            o.ranges.PushUnique(0ull, static_cast<uint64_t>(kScratchTotal));
+            PushScratchOwner(d, std::move(o));
             s.emuScratchAsOwned = true;
+            s.emuScratchHasOwner = true;
+            if (TraceSlotsEnabled()) {
+                TraceScratchSlot(s.id, static_cast<uint8_t>(ScratchOwnerKind::kAs), 0ull, 0ull,
+                                 static_cast<uint64_t>(kScratchTotal));
+            }
             return true;
         }
-    }
-    // Exclusividad entre CLs distintas: cualquier owner AS (antiguo o de la
-    // generacion actual) o cualquier owner scratch de otra CL bloquea.
-    for (const ScratchOwner& o : d.scratchOwners) {
-        if (o.kind == static_cast<uint8_t>(ScratchOwnerKind::kAs) && o.ownerCl != s.id) return false;
-    }
-    for (const ScratchOwner& o : d.scratchOwners) {
-        if (o.ownerCl != s.id) return false;
-    }
-    ScratchOwner o;
-    o.ownerCl = s.id;
-    o.gen = gen;
-    o.kind = static_cast<uint8_t>(ScratchOwnerKind::kAs);
-    o.base = 0ull;
-    o.fence = 0ull;
-    o.ranges.emplace_back(0ull, static_cast<uint64_t>(kScratchTotal));
-    d.scratchOwners.push_back(std::move(o));
-    s.emuScratchAsOwned = true;
-    if (TraceSlotsEnabled()) {
-        TraceScratchSlot(s.id, o.kind, 0ull, 0ull, static_cast<uint64_t>(kScratchTotal));
-    }
-    return true;
-}
-
-bool AllocClScratchItem(EmuDevice& d, track::ClState& s, bool isFast, uint64_t usedIdxBytes,
-                        uint64_t idxRegion, uint64_t usedVtxBytes, ScratchSlotAlloc& out) {
-    out = ScratchSlotAlloc{};
-    if (usedIdxBytes == 0ull) return false;
-    if (ScratchBatchFull(s.pendingAllocs.size(), d.scratchRingSlots)) return false;
-    DrainScratchOwners(d);
-    if (isFast) {
-        uint32_t slot = kScratchNoSlot;
-        if (!EnsureClFastSlot(d, s, slot)) return false;
-        const uint64_t winBase = static_cast<uint64_t>(slot) * kScratchFastSlotStride;
-        if (!TryAllocScratchWindowed(s.pendingAllocs.data(), s.pendingAllocs.size(), nullptr, 0u, slot,
-                                     winBase, kScratchFastSlotStride, kScratchFastSlotStride,
-                                     d.scratchTotalBytes, usedIdxBytes, idxRegion, usedVtxBytes, true,
-                                     out)) {
+        if (hasUnsubmittedBlocker) return false;
+        if (!hasSubmittedBlocker) return false;
+        const uint64_t completed = CompletedDeviceFence(d);
+        if (minFv <= completed) continue;
+        if (std::chrono::steady_clock::now() >= deadline || !WaitDeviceFenceAtLeast(d, minFv, deadline)) {
             return false;
         }
-        ScratchByteRange ranges[3];
-        ScratchItemRanges(out.baseOffset, usedIdxBytes, idxRegion, usedVtxBytes, true, ranges);
-        if (ScratchRangesOverlapOther(d, s.id, ranges, 3u)) return false;
-        TouchScratchOwner(d, s.id, s.emuScratchGen, ScratchOwnerKind::kFast, winBase, ranges, 3u);
-        return true;
     }
+}
+
+enum class ScratchAllocError : uint8_t { kOk = 0, kBatchFull, kOccupied, kInfeasible };
+
+bool FallbackBaseFeasible(const EmuDevice& d, uint64_t usedIdx, uint64_t idxRegion, uint64_t usedVtx,
+                          bool indexOnly, bool compacted, uint64_t vertexBytes) noexcept {
+    uint64_t base = 0;
+    return FindFreeScratchBase(nullptr, 0u, nullptr, 0u, nullptr, 0u, d.scratchFallbackStart,
+                               d.scratchBaseMax, d.scratchTotalBytes, usedIdx, idxRegion, usedVtx,
+                               indexOnly, compacted, vertexBytes, base);
+}
+
+ScratchAllocError AllocDedicatedIndexOnlyBase(EmuDevice& d, track::ClState& s, uint64_t usedIdxBytes,
+                                              uint64_t idxRegion, bool compacted, uint64_t vertexBytes,
+                                              ScratchSlotAlloc& out) {
+    out = ScratchSlotAlloc{};
+    const uint32_t slot = static_cast<uint32_t>(s.pendingAllocs.size());
+    uint64_t base = 0;
+    if (!AllocFallbackBase(d, s.id, s.emuScratchGen, s.pendingAllocs.data(), s.pendingAllocs.size(),
+                           usedIdxBytes, idxRegion, 0ull, true, compacted, vertexBytes, base)) {
+        return FallbackBaseFeasible(d, usedIdxBytes, idxRegion, 0ull, true, compacted, vertexBytes)
+                   ? ScratchAllocError::kOccupied
+                   : ScratchAllocError::kInfeasible;
+    }
+    if (!TryAllocScratchAtBase(s.pendingAllocs.data(), s.pendingAllocs.size(), nullptr, 0u, slot, base,
+                               d.scratchTotalBytes, usedIdxBytes, idxRegion, 0ull, true, compacted,
+                               vertexBytes, out)) {
+        return ScratchAllocError::kInfeasible;
+    }
+    TouchScratchOwner(d, s.id, s.emuScratchGen, ScratchOwnerKind::kFallback, base, out);
+    s.emuScratchHasOwner = true;
+    return ScratchAllocError::kOk;
+}
+
+bool ScratchRangeConflictsAllocs(const std::vector<ScratchSlotAlloc>& allocs, uint64_t lo,
+                                 uint64_t hi) noexcept {
+    if (lo >= hi) return false;
+    for (const ScratchSlotAlloc& a : allocs) {
+        const uint64_t live[3][2] = {{a.idxLo, a.idxHi}, {a.vtxLo, a.vtxHi}, {a.extraLo, a.extraHi}};
+        for (int i = 0; i < 3; ++i) {
+            if (live[i][0] < live[i][1] && lo < live[i][1] && live[i][0] < hi) return true;
+        }
+        if (a.trashLo < a.trashHi && lo < a.trashHi && a.trashLo < hi) return true;
+    }
+    return false;
+}
+
+ScratchAllocError AllocClScratchItemAttempt(EmuDevice& d, track::ClState& s, bool isFast,
+                                            uint64_t usedIdxBytes, uint64_t idxRegion,
+                                            uint64_t usedVtxBytes, bool compacted, uint64_t vertexBytes,
+                                            ScratchSlotAlloc& out) {
+    out = ScratchSlotAlloc{};
+    if (usedIdxBytes == 0ull || usedIdxBytes > kScratchCapBytes) return ScratchAllocError::kInfeasible;
+    if (ScratchBatchFull(s.pendingAllocs.size(), d.scratchRingSlots)) return ScratchAllocError::kBatchFull;
+    if (isFast) {
+        const uint32_t run = ScratchSlotRunLen(usedIdxBytes);
+        const uint32_t slotCount = d.scratchFastSlotCount;
+        if (run == 0u || static_cast<size_t>(slotCount) > kScratchFastBitmapWords * 64u) {
+            return ScratchAllocError::kInfeasible;
+        }
+        if (d.scratchAsOwnerCount > 0u) {
+            for (const ScratchOwner& o : d.scratchOwners) {
+                if (o.kind == static_cast<uint8_t>(ScratchOwnerKind::kAs) && o.ownerCl != s.id) {
+                    return ScratchAllocError::kOccupied;
+                }
+            }
+        }
+        if (run > slotCount) {
+            return AllocDedicatedIndexOnlyBase(d, s, usedIdxBytes, idxRegion, compacted, vertexBytes, out);
+        }
+        const bool hasForeignFast = HasForeignFastConflictOwner(d, s.id);
+        const uint64_t gen = s.emuScratchGen;
+        if (s.emuScratchSlotRunsGen != gen) {
+            s.emuScratchSlotRuns.clear();
+            s.emuScratchSlotRunsGen = gen;
+            s.emuScratchSlotReuseCursor = 0;
+        }
+        if (s.pendingAllocs.empty()) s.emuScratchSlotReuseCursor = 0;
+        const bool hasNonfastPending = s.emuPendingHasNonfastAlloc;
+        if (!hasNonfastPending && vertexBytes <= 16ull) {
+            const size_t cursor0 = s.emuScratchSlotReuseCursor;
+            size_t search = cursor0;
+            for (;;) {
+                const int idx = ScratchFastReuseRunIndex(
+                    s.emuScratchSlotRuns.data(), s.emuScratchSlotRuns.size(), search, run, slotCount,
+                    d.scratchFastUsed, kScratchFastBitmapWords);
+                if (idx < 0) break;
+                const ScratchSlotRun rr = s.emuScratchSlotRuns[static_cast<size_t>(idx)];
+                const uint64_t base = static_cast<uint64_t>(rr.start) * kScratchFastSlotStride;
+                ScratchSlotAlloc alloc{};
+                if (!TryAllocScratchAtBase(nullptr, 0u, nullptr, 0u, rr.start, base, d.scratchTotalBytes,
+                                           usedIdxBytes, idxRegion, 0ull, true, compacted, vertexBytes,
+                                           alloc)) {
+                    search = static_cast<size_t>(idx) + 1u;
+                    continue;
+                }
+                if (hasForeignFast && ScratchAllocConflictsOwners(d, s.id, alloc)) {
+                    search = static_cast<size_t>(idx) + 1u;
+                    continue;
+                }
+                s.emuScratchSlotReuseCursor = static_cast<size_t>(idx) + 1u;
+                s.emuScratchHasOwner = true;
+                s.emuScratchFastSlot = rr.start;
+                s.emuScratchFastOwnerGen = gen;
+                if (TraceSlotsEnabled()) {
+                    const uint8_t kind = rr.len == 1u
+                                             ? static_cast<uint8_t>(ScratchOwnerKind::kFast)
+                                             : static_cast<uint8_t>(ScratchOwnerKind::kFallback);
+                    const uint64_t runEnd = base + static_cast<uint64_t>(rr.len) * kScratchFastSlotStride;
+                    TraceScratchSlot(s.id, kind, base, base, runEnd);
+                }
+                out = alloc;
+                return ScratchAllocError::kOk;
+            }
+            bool hasGrow = false;
+            size_t growIdx = 0;
+            ScratchSlotAlloc growAlloc{};
+            uint32_t growNewLen = 0;
+            uint32_t growOldLen = 0;
+            for (size_t idx = cursor0; idx < s.emuScratchSlotRuns.size(); ++idx) {
+                const ScratchSlotRun rr = s.emuScratchSlotRuns[idx];
+                if (rr.len >= run) continue;
+                uint32_t newLen = 0;
+                if (!ScratchFastGrowRunLen(d.scratchFastUsed, kScratchFastBitmapWords, slotCount,
+                                           rr.start, rr.len, run, newLen)) {
+                    continue;
+                }
+                const uint64_t base = static_cast<uint64_t>(rr.start) * kScratchFastSlotStride;
+                ScratchSlotAlloc alloc{};
+                if (!TryAllocScratchAtBase(s.pendingAllocs.data(), s.pendingAllocs.size(), nullptr, 0u,
+                                           rr.start, base, d.scratchTotalBytes, usedIdxBytes, idxRegion,
+                                           0ull, true, compacted, vertexBytes, alloc)) {
+                    continue;
+                }
+                const uint64_t oldEnd = base + static_cast<uint64_t>(rr.len) * kScratchFastSlotStride;
+                const uint64_t newEnd = base + static_cast<uint64_t>(newLen) * kScratchFastSlotStride;
+                if (hasForeignFast &&
+                    ScratchAllocConflictsLegacyOrForeign(d, s.id, alloc, ~size_t{0})) {
+                    continue;
+                }
+                if (ScratchExtensionConflictsOwners(d, s.id, ~size_t{0}, oldEnd, newEnd)) continue;
+                if (ScratchRangeConflictsAllocs(s.pendingAllocs, oldEnd, newEnd)) continue;
+                const bool replace = !hasGrow || rr.len > growOldLen;
+                if (replace) {
+                    hasGrow = true;
+                    growIdx = idx;
+                    growAlloc = alloc;
+                    growNewLen = newLen;
+                    growOldLen = rr.len;
+                }
+            }
+            if (hasGrow) {
+                const ScratchSlotRun rr = s.emuScratchSlotRuns[growIdx];
+                for (size_t oi = 0; oi < d.scratchOwners.size(); ++oi) {
+                    ScratchOwner& o = d.scratchOwners[oi];
+                    if (ScratchOwnerActive(o.ownerCl, o.gen, s.id, gen) && o.slotStart == rr.start &&
+                        o.slotLen == rr.len) {
+                        const uint64_t base = static_cast<uint64_t>(rr.start) * kScratchFastSlotStride;
+                        const uint64_t oldEnd = base + static_cast<uint64_t>(rr.len) * kScratchFastSlotStride;
+                        const uint64_t newEnd =
+                            base + static_cast<uint64_t>(growNewLen) * kScratchFastSlotStride;
+                        ScratchFastBitmapMark(d.scratchFastUsed, kScratchFastBitmapWords,
+                                              rr.start + rr.len, growNewLen - rr.len);
+                        o.slotLen = growNewLen;
+                        o.ranges.ExtendExact(base, oldEnd, newEnd);
+                        s.emuScratchSlotRuns[growIdx] = ScratchSlotRun{rr.start, growNewLen};
+                        s.emuScratchSlotReuseCursor = growIdx + 1u;
+                        s.emuScratchHasOwner = true;
+                        s.emuScratchFastSlot = rr.start;
+                        s.emuScratchFastOwnerGen = gen;
+                        if (TraceSlotsEnabled()) TraceScratchSlot(s.id, o.kind, base, base, newEnd);
+                        out = growAlloc;
+                        return ScratchAllocError::kOk;
+                    }
+                }
+            }
+        }
+        uint32_t hint = d.scratchFastScanHint % slotCount;
+        const uint32_t origHint = hint;
+        bool wrapped = origHint == 0u;
+        for (;;) {
+            uint32_t start = 0;
+            const bool found = ScratchFastBitmapFindRun(d.scratchFastUsed, kScratchFastBitmapWords,
+                                                        slotCount, hint, run, start);
+            if (!found) {
+                if (!wrapped) {
+                    hint = 0u;
+                    wrapped = true;
+                    continue;
+                }
+                return ScratchAllocError::kOccupied;
+            }
+            const uint64_t base = static_cast<uint64_t>(start) * kScratchFastSlotStride;
+            const ScratchSlotAlloc* existing = s.pendingAllocs.empty() ? nullptr : s.pendingAllocs.data();
+            ScratchSlotAlloc alloc{};
+            if (!TryAllocScratchAtBase(existing, s.pendingAllocs.size(), nullptr, 0u, start, base,
+                                       d.scratchTotalBytes, usedIdxBytes, idxRegion, 0ull, true,
+                                       compacted, vertexBytes, alloc)) {
+                if (!s.pendingAllocs.empty() &&
+                    TryAllocScratchAtBase(nullptr, 0u, nullptr, 0u, start, base, d.scratchTotalBytes,
+                                          usedIdxBytes, idxRegion, 0ull, true, compacted, vertexBytes,
+                                          alloc)) {
+                    hint = start + 1u;
+                    if (hint >= slotCount) {
+                        if (!wrapped) {
+                            hint = 0u;
+                            wrapped = true;
+                            continue;
+                        }
+                        return ScratchAllocError::kOccupied;
+                    }
+                    continue;
+                }
+                return ScratchAllocError::kInfeasible;
+            }
+            if (hasForeignFast && ScratchAllocConflictsOwners(d, s.id, alloc)) {
+                hint = start + 1u;
+                if (hint >= slotCount) {
+                    if (!wrapped) {
+                        hint = 0u;
+                        wrapped = true;
+                        continue;
+                    }
+                    return ScratchAllocError::kOccupied;
+                }
+                continue;
+            }
+            ScratchFastBitmapMark(d.scratchFastUsed, kScratchFastBitmapWords, start, run);
+            d.scratchFastScanHint = (start + run >= slotCount) ? 0u : (start + run);
+            const uint8_t kind = run == 1u ? static_cast<uint8_t>(ScratchOwnerKind::kFast)
+                                           : static_cast<uint8_t>(ScratchOwnerKind::kFallback);
+            const uint64_t runEnd = base + static_cast<uint64_t>(run) * kScratchFastSlotStride;
+            ScratchOwner o;
+            o.ownerCl = s.id;
+            o.gen = gen;
+            o.kind = kind;
+            o.base = base;
+            o.fence = 0ull;
+            o.slotStart = start;
+            o.slotLen = run;
+            o.ranges.PushUnique(base, runEnd);
+            const uint64_t live[3][2] = {{alloc.idxLo, alloc.idxHi},
+                                         {alloc.vtxLo, alloc.vtxHi},
+                                         {alloc.extraLo, alloc.extraHi}};
+            for (int i = 0; i < 3; ++i) {
+                if (live[i][0] < live[i][1] && !(live[i][0] >= base && live[i][1] <= runEnd)) {
+                    o.ranges.PushUnique(live[i][0], live[i][1]);
+                }
+            }
+            o.trash.PushUnique(alloc.trashLo, alloc.trashHi);
+            PushScratchOwner(d, std::move(o));
+            s.emuScratchSlotRuns.push_back(ScratchSlotRun{start, run});
+            s.emuScratchSlotReuseCursor = s.emuScratchSlotRuns.size();
+            s.emuScratchHasOwner = true;
+            s.emuScratchFastSlot = start;
+            s.emuScratchFastOwnerGen = gen;
+            if (TraceSlotsEnabled()) TraceScratchSlot(s.id, kind, base, base, runEnd);
+            out = alloc;
+            return ScratchAllocError::kOk;
+        }
+    }
+
+    DrainScratchOwners(d);
     const uint64_t baseIdx = static_cast<uint64_t>(s.pendingAllocs.size());
     if (baseIdx < s.emuScratchFallbackBases.size()) {
         const uint64_t base = s.emuScratchFallbackBases[static_cast<size_t>(baseIdx)];
-        ScratchByteRange ranges[3];
-        ScratchItemRanges(base, usedIdxBytes, idxRegion, usedVtxBytes, false, ranges);
-        bool fits = true;
-        for (const ScratchByteRange& r : ranges) {
-            const bool empty = (r.lo == 0ull && r.hi == 0ull);
-            if (!empty && r.hi > d.scratchTotalBytes) {
-                fits = false;
-                break;
-            }
-        }
-        if (fits && !ScratchRangesOverlapOther(d, s.id, ranges, 3u)) {
-            ScratchSlotAlloc alloc{};
-            if (TryAllocScratchAtBase(s.pendingAllocs.data(), s.pendingAllocs.size(), nullptr, 0u,
-                                      static_cast<uint32_t>(baseIdx), base, d.scratchTotalBytes,
-                                      usedIdxBytes, idxRegion, usedVtxBytes, false, alloc)) {
-                TouchScratchOwner(d, s.id, s.emuScratchGen, ScratchOwnerKind::kFallback, base, ranges,
-                                  3u);
+        ScratchSlotAlloc alloc{};
+        if (TryAllocScratchAtBase(s.pendingAllocs.data(), s.pendingAllocs.size(), nullptr, 0u,
+                                  static_cast<uint32_t>(baseIdx), base, d.scratchTotalBytes,
+                                  usedIdxBytes, idxRegion, usedVtxBytes, false, compacted, vertexBytes,
+                                  alloc)) {
+            if (!ScratchAllocConflictsForeignAs(d, s.id, alloc)) {
+                TouchScratchOwner(d, s.id, s.emuScratchGen, ScratchOwnerKind::kFallback, base, alloc);
+                s.emuScratchHasOwner = true;
                 out = alloc;
-                return true;
+                return ScratchAllocError::kOk;
             }
         }
     }
     uint64_t newBase = 0ull;
     if (!AllocFallbackBase(d, s.id, s.emuScratchGen, s.pendingAllocs.data(), s.pendingAllocs.size(),
-                           usedIdxBytes, idxRegion, usedVtxBytes, newBase)) {
-        return false;
+                           usedIdxBytes, idxRegion, usedVtxBytes, false, compacted, vertexBytes,
+                           newBase)) {
+        return FallbackBaseFeasible(d, usedIdxBytes, idxRegion, usedVtxBytes, false, compacted,
+                                    vertexBytes)
+                   ? ScratchAllocError::kOccupied
+                   : ScratchAllocError::kInfeasible;
     }
     ScratchSlotAlloc alloc{};
     if (!TryAllocScratchAtBase(s.pendingAllocs.data(), s.pendingAllocs.size(), nullptr, 0u,
                                static_cast<uint32_t>(baseIdx), newBase, d.scratchTotalBytes,
-                               usedIdxBytes, idxRegion, usedVtxBytes, false, alloc)) {
-        return false;
+                               usedIdxBytes, idxRegion, usedVtxBytes, false, compacted, vertexBytes,
+                               alloc)) {
+        return ScratchAllocError::kInfeasible;
     }
-    ScratchByteRange ranges[3];
-    ScratchItemRanges(newBase, usedIdxBytes, idxRegion, usedVtxBytes, false, ranges);
-    TouchScratchOwner(d, s.id, s.emuScratchGen, ScratchOwnerKind::kFallback, newBase, ranges, 3u);
+    TouchScratchOwner(d, s.id, s.emuScratchGen, ScratchOwnerKind::kFallback, newBase, alloc);
+    s.emuScratchHasOwner = true;
     if (baseIdx < s.emuScratchFallbackBases.size()) {
         s.emuScratchFallbackBases[static_cast<size_t>(baseIdx)] = newBase;
     } else {
         s.emuScratchFallbackBases.push_back(newBase);
     }
     out = alloc;
-    return true;
+    return ScratchAllocError::kOk;
+}
+
+bool AllocClScratchItem(EmuDevice& d, track::ClState& s, bool isFast, uint64_t usedIdxBytes,
+                        uint64_t idxRegion, uint64_t usedVtxBytes, bool compacted, uint64_t vertexBytes,
+                        ScratchSlotAlloc& out) {
+    out = ScratchSlotAlloc{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kFenceWaitBudgetMs);
+    for (;;) {
+        const ScratchAllocError err = AllocClScratchItemAttempt(
+            d, s, isFast, usedIdxBytes, idxRegion, usedVtxBytes, compacted, vertexBytes, out);
+        if (err == ScratchAllocError::kOk) return true;
+        if (err == ScratchAllocError::kBatchFull) return false;
+        if (err == ScratchAllocError::kInfeasible) {
+            NoteScratchClamped("infeasible", usedIdxBytes);
+            RecordScratchAllocDiag(d, usedIdxBytes);
+            return false;
+        }
+        DrainScratchOwners(d);
+        const uint64_t completed = CompletedDeviceFence(d);
+        if (std::chrono::steady_clock::now() >= deadline) {
+            RecordScratchAllocDiag(d, usedIdxBytes);
+            return false;
+        }
+        uint64_t target = 0;
+        if (!MinInflightScratchFence(d, completed, target) || target <= completed) {
+            RecordScratchAllocDiag(d, usedIdxBytes);
+            return false;
+        }
+        if (!WaitDeviceFenceAtLeast(d, target, deadline)) {
+            RecordScratchAllocDiag(d, usedIdxBytes);
+            return false;
+        }
+    }
+}
+
+bool AllocClScratchItem(EmuDevice& d, track::ClState& s, bool isFast, uint64_t usedIdxBytes,
+                        uint64_t idxRegion, uint64_t usedVtxBytes, ScratchSlotAlloc& out) {
+    return AllocClScratchItem(d, s, isFast, usedIdxBytes, idxRegion, usedVtxBytes, false, 16ull, out);
 }
 
 void ReleaseScratchOwnersUnsubmitted(EmuDevice& d, uint64_t ownerCl) {
-    auto& owners = d.scratchOwners;
-    owners.erase(std::remove_if(owners.begin(), owners.end(),
-                                [ownerCl](const ScratchOwner& o) noexcept {
-                                    return ScratchOwnerShouldReleaseUnsubmitted(o.ownerCl, o.fence,
-                                                                                ownerCl);
-                                }),
-                 owners.end());
+    const size_t removed = RemoveScratchOwnersWhere(d, [ownerCl](const ScratchOwner& o) noexcept {
+        return ScratchOwnerShouldReleaseUnsubmitted(o.ownerCl, o.fence, ownerCl);
+    });
+    if (removed != 0u) {
+        uint32_t submitted = 0;
+        for (const ScratchOwner& o : d.scratchOwners) {
+            if (o.fence != 0ull) ++submitted;
+        }
+        d.scratchSubmittedOwners = submitted;
+    }
 }
-
 // Hotfix v0.10.8 (paridad Rust v0.10.8 engine.rs):
 //  - `slot_suffix` helpers de VA/puntero por slot global sobre multiples
 //    bloques de 4096 slots.
@@ -1460,9 +2087,9 @@ bool CreateUploadBlock(EmuDevice& d, const EmuClOps& ops, uint32_t blockIdx, std
     }
 }
 
-// Reserva hasta `want` slots del upload ring multi-bloque (bloques nuevos bajo
-// demanda hasta 32) y los anade a s.emuUploadSlots. Requiere uploadMu tomado.
-uint64_t ReserveUploadSlotsLocked(EmuDevice& d, track::ClState& s, uint64_t want, const EmuClOps& ops) {
+// Una pasada de reserva: escanea bloques existentes y crece hasta el tope.
+uint64_t ReserveUploadSlotsOnceLocked(EmuDevice& d, track::ClState& s, uint64_t want,
+                                      const EmuClOps& ops) {
     if (want == 0ull) return 0ull;
     const uint64_t completed = d.fence ? d.fence->GetCompletedValue() : 0ull;
     uint64_t accepted = ReserveUploadRingExisting(d.slotPending, d.slotReservaId, d.cursor, d.reservaIdNext,
@@ -1470,8 +2097,7 @@ uint64_t ReserveUploadSlotsLocked(EmuDevice& d, track::ClState& s, uint64_t want
     if (accepted >= want) return accepted;
     const UploadGrowthPlan plan = PlanUploadGrowth(d.uploadBlocks.size(), kUploadSlotsPerBlock,
                                                    kUploadMaxBlocks, accepted, want);
-    if (plan.newBlocks == 0) return accepted;
-    if (!ops.createBuffer) return accepted;
+    if (plan.newBlocks == 0 || !ops.createBuffer) return accepted;
     for (size_t i = 0; i < plan.newBlocks; ++i) {
         const uint32_t nextIdx = static_cast<uint32_t>(d.uploadBlocks.size());
         if (!CreateUploadBlock(d, ops, nextIdx, nullptr)) break;
@@ -1483,13 +2109,40 @@ uint64_t ReserveUploadSlotsLocked(EmuDevice& d, track::ClState& s, uint64_t want
             break;
         }
     }
-    if (accepted < want) {
-        const uint64_t more = ReserveUploadRingExisting(d.slotPending, d.slotReservaId, d.cursor,
-                                                        d.reservaIdNext, want - accepted, completed,
-                                                        s.emuUploadSlots);
-        accepted += more;
-    }
+    const uint64_t more = ReserveUploadRingExisting(d.slotPending, d.slotReservaId, d.cursor,
+                                                    d.reservaIdNext, want - accepted, completed,
+                                                    s.emuUploadSlots);
+    accepted += more;
     return accepted;
+}
+
+// Reserva hasta `want` slots del upload ring multi-bloque (bloques nuevos bajo
+// demanda hasta 32), con espera acotada sobre la fence del slot en vuelo mas
+// antiguo cuando solo slots submitted bloquean. Requiere uploadMu tomado.
+uint64_t ReserveUploadSlotsLocked(EmuDevice& d, track::ClState& s, uint64_t want, const EmuClOps& ops) {
+    if (want == 0ull) return 0ull;
+    uint64_t accepted = 0ull;
+    bool haveDeadline = false;
+    auto deadline = std::chrono::steady_clock::time_point{};
+    for (;;) {
+        const uint64_t remaining = want - accepted;
+        const uint64_t more = ReserveUploadSlotsOnceLocked(d, s, remaining, ops);
+        accepted += more;
+        if (accepted >= want) return accepted;
+        const uint64_t totalSlots =
+            static_cast<uint64_t>(d.uploadBlocks.size()) * static_cast<uint64_t>(kUploadSlotsPerBlock);
+        if (accepted == 0ull && want > totalSlots) return accepted;
+        const uint64_t completed = d.fence ? d.fence->GetCompletedValue() : 0ull;
+        uint64_t minFv = 0;
+        if (!MinInflightUploadFence(d.slotPending.data(), d.slotPending.size(), completed, minFv)) {
+            return accepted;
+        }
+        if (!haveDeadline) {
+            deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kFenceWaitBudgetMs);
+            haveDeadline = true;
+        }
+        if (!WaitDeviceFenceAtLeast(d, minFv, deadline)) return accepted;
+    }
 }
 
 // Libera reservas del upload ring anadidas desde `from` en s.emuUploadSlots.
@@ -1517,29 +2170,101 @@ std::optional<std::vector<std::pair<uint32_t, uint64_t>>> UploadShrinkCbPlan(
     const std::vector<ShrinkConstPayload> payloads = PlanShrinkConstPayloads(bs, effMap, shrink);
     if (payloads.empty()) return std::vector<std::pair<uint32_t, uint64_t>>{};
     std::lock_guard<std::mutex> ul(d.uploadMu);
+    // Drop cache entries whose slot was released/submitted/recycled.
+    s.emuShrinkCbCache.erase(
+        std::remove_if(s.emuShrinkCbCache.begin(), s.emuShrinkCbCache.end(),
+                       [&d](const track::ShrinkCbCacheEntry& e) {
+                           const size_t idx = e.slot;
+                           return idx >= d.slotPending.size() ||
+                                  d.slotPending[idx] != kUploadSlotReserved ||
+                                  idx >= d.slotReservaId.size() ||
+                                  d.slotReservaId[idx] != e.reservaId;
+                       }),
+        s.emuShrinkCbCache.end());
+    auto matches = [](const track::ShrinkCbCacheEntry& e, uint32_t gfxIdx, uint32_t numDwords,
+                      const std::vector<UINT>* vals) {
+        if (e.gfxIdx != gfxIdx || e.numDwords != numDwords) return false;
+        const size_t n = (numDwords < 64u ? static_cast<size_t>(numDwords) : 64u);
+        if (e.vals.size() != n) return false;
+        for (size_t j = 0; j < n; ++j) {
+            const uint32_t v = (vals && j < vals->size()) ? (*vals)[j] : 0u;
+            if (e.vals[j] != v) return false;
+        }
+        return true;
+    };
+    std::vector<std::pair<uint32_t, uint64_t>> vas;
+    vas.reserve(payloads.size());
+    std::vector<size_t> missIndices;
+    for (size_t pi = 0; pi < payloads.size(); ++pi) {
+        const ShrinkConstPayload& p = payloads[pi];
+        const std::vector<UINT>* vals = nullptr;
+        if (p.origIdx < bs.args.size() && bs.args[p.origIdx].kind == track::RootArg::Consts) {
+            vals = &bs.args[p.origIdx].consts;
+        }
+        bool found = false;
+        for (const auto& e : s.emuShrinkCbCache) {
+            if (matches(e, p.gfxIdx, p.numDwords, vals)) {
+                vas.emplace_back(p.gfxIdx, e.va);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            vas.emplace_back(p.gfxIdx, 0ull);
+            missIndices.push_back(pi);
+        }
+    }
+    if (missIndices.empty()) return vas;
     const size_t before = s.emuUploadSlots.size();
-    const uint64_t accepted = ReserveUploadSlotsLocked(d, s, static_cast<uint64_t>(payloads.size()), ops);
-    if (accepted < static_cast<uint64_t>(payloads.size())) {
+    const uint64_t want = static_cast<uint64_t>(missIndices.size());
+    const uint64_t accepted = ReserveUploadSlotsLocked(d, s, want, ops);
+    if (accepted < want) {
         ReleaseUploadSlotsFromLocked(d, s, before);
         return std::nullopt;
     }
-    std::vector<std::pair<uint32_t, uint64_t>> vas;
-    vas.reserve(payloads.size());
-    for (size_t k = 0; k < payloads.size(); ++k) {
-        const ShrinkConstPayload& p = payloads[k];
-        const uint32_t slot = s.emuUploadSlots[before + k].slot;
+    struct NewEntry {
+        track::ShrinkCbCacheEntry e;
+        size_t payloadIdx = 0;
+    };
+    std::vector<NewEntry> newEntries;
+    newEntries.reserve(missIndices.size());
+    for (size_t k = 0; k < missIndices.size(); ++k) {
+        const size_t pi = missIndices[k];
+        const ShrinkConstPayload& p = payloads[pi];
+        const UploadSlotRef& reserved = s.emuUploadSlots[before + k];
+        const uint32_t slot = reserved.slot;
         const uint64_t slotVa = UploadSlotVa(d, slot);
         UINT* ptr = UploadSlotPtr(d, slot);
         if (slotVa == 0ull || !ptr) {
             ReleaseUploadSlotsFromLocked(d, s, before);
             return std::nullopt;
         }
-        const track::RootArg* arg = p.origIdx < bs.args.size() ? &bs.args[p.origIdx] : nullptr;
-        const bool isConsts = arg && arg->kind == track::RootArg::Consts;
-        FillShrinkConstSlot(reinterpret_cast<uint32_t*>(ptr),
-                            isConsts && !arg->consts.empty() ? arg->consts.data() : nullptr,
-                            isConsts ? arg->consts.size() : 0u, p.numDwords);
-        vas.emplace_back(p.gfxIdx, slotVa);
+        const std::vector<UINT>* vals = nullptr;
+        if (p.origIdx < bs.args.size() && bs.args[p.origIdx].kind == track::RootArg::Consts) {
+            vals = &bs.args[p.origIdx].consts;
+        }
+        const size_t n = (p.numDwords < 64u ? static_cast<size_t>(p.numDwords) : 64u);
+        std::vector<uint32_t> padded(n, 0u);
+        for (size_t j = 0; j < n; ++j) {
+            padded[j] = (vals && j < vals->size()) ? (*vals)[j] : 0u;
+        }
+        std::memcpy(reinterpret_cast<uint32_t*>(ptr), padded.data(), n * sizeof(uint32_t));
+        vas[pi].second = slotVa;
+        track::ShrinkCbCacheEntry ne;
+        ne.gfxIdx = p.gfxIdx;
+        ne.numDwords = p.numDwords;
+        ne.vals = std::move(padded);
+        ne.slot = slot;
+        ne.reservaId = reserved.reservaId;
+        ne.va = slotVa;
+        newEntries.push_back(NewEntry{std::move(ne), pi});
+    }
+    for (auto& ne : newEntries) {
+        s.emuShrinkCbCache.erase(
+            std::remove_if(s.emuShrinkCbCache.begin(), s.emuShrinkCbCache.end(),
+                           [&](const track::ShrinkCbCacheEntry& e) { return e.gfxIdx == ne.e.gfxIdx; }),
+            s.emuShrinkCbCache.end());
+        s.emuShrinkCbCache.push_back(std::move(ne.e));
     }
     return vas;
 }
@@ -1557,8 +2282,11 @@ inline bool EmuDeviceTopoFenceReady(const EmuDevice& d) noexcept {
 
 inline void RefreshTopoRetire(EmuDevice& d) {
     d.topoCache.SyncGlobalInvalidations();
-    const uint64_t completed = d.topoFence ? d.topoFence->GetCompletedValue() : 0ull;
-    (void)d.topoCache.DrainReleased(completed);
+    if (d.topoCache.PendingReleaseLen() != 0u) {
+        d.topoFenceQueries.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t completed = d.topoFence ? d.topoFence->GetCompletedValue() : 0ull;
+        (void)d.topoCache.DrainReleased(completed);
+    }
 }
 
 
@@ -1615,9 +2343,12 @@ struct DevState {
 DevState& DevS() { return *LeakedState<DevState>(); }
 
 constexpr D3D12_RESOURCE_STATES kScratchRead = kEmuScratchRead;
-static_assert(kScratchRead == (D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-                               D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE),
-              "kScratchRead debe ser INDEX_BUFFER|NON_PIXEL_SHADER_RESOURCE|INDIRECT_ARGUMENT|COPY_SOURCE");
+static_assert(kScratchRead == (D3D12_RESOURCE_STATE_INDEX_BUFFER |
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                               D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
+                               D3D12_RESOURCE_STATE_COPY_SOURCE),
+              "kScratchRead debe ser INDEX_BUFFER|PIXEL|NON_PIXEL|INDIRECT_ARGUMENT|COPY_SOURCE");
 
 struct LogThrottle {
     std::atomic<uint32_t> n{0};
@@ -1735,7 +2466,11 @@ std::string Hex32(uint32_t v) {
 // Hito 6 (Objetivo 2): MESH_HYBRID_AUTO_FAST activo por defecto ("0" lo
 // desactiva; vacio/ausente/1 => ON). Se cachea una vez y se registra
 // auto_fast=1/0.
+std::atomic<int> g_autoFastOverride{-1};
+
 bool AutoFastEnabled() noexcept {
+    const int ov = g_autoFastOverride.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
     static std::atomic<int> cached{-1};
     const int cur = cached.load(std::memory_order_acquire);
     if (cur >= 0) return cur != 0;
@@ -1783,7 +2518,7 @@ void BindRootArgsImpl(ID3D12GraphicsCommandList* cl, const EmuClOps& ops, const 
                       const std::vector<int32_t>* map = nullptr,
                       const std::vector<std::pair<uint32_t, uint32_t>>* shrink = nullptr,
                       const std::vector<std::pair<UINT, uint64_t>>* shrinkVas = nullptr,
-                      std::vector<track::RootArg>* last = nullptr) {
+                      std::vector<track::BoundRootArg>* last = nullptr) {
     for (size_t i = 0; i < b.args.size(); ++i) {
         UINT idx = static_cast<UINT>(i);
         if (map) {
@@ -1791,37 +2526,6 @@ void BindRootArgsImpl(ID3D12GraphicsCommandList* cl, const EmuClOps& ops, const 
             idx = static_cast<UINT>((*map)[i]);
         }
         const track::RootArg& a = b.args[i];
-        // Hotfix v0.10.9 (Bloque 3, paridad Rust bind_root_args_impl):
-        // delta-binding por RootArg; se salta el reenvio si el argumento no
-        // cambio desde el ultimo bind (cache por indice original; se limpia al
-        // cambiar root signature/restaurar/limpiar).
-        if (last && i < last->size() && RootArgsEqual((*last)[i], a)) continue;
-        if (last) {
-            if (last->size() <= i) last->resize(i + 1);
-            (*last)[i] = a;
-        }
-        if (a.kind == track::RootArg::None) continue;
-        if (TraceRootsEnabled()) {
-            const char* kind = "none";
-            switch (a.kind) {
-            case track::RootArg::Table: kind = "table"; break;
-            case track::RootArg::Consts: kind = "consts"; break;
-            case track::RootArg::Cbv: kind = "cbv"; break;
-            case track::RootArg::Srv: kind = "srv"; break;
-            case track::RootArg::Uav: kind = "uav"; break;
-            default: break;
-            }
-            char detail[160];
-            const int n = std::snprintf(detail, sizeof detail, "cl=0x%llx graphics=%d root_param=%u kind=%s",
-                                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cl)),
-                                        graphics ? 1 : 0, static_cast<unsigned>(idx), kind);
-            if (n > 0 && n < static_cast<int>(sizeof detail)) {
-                TraceRootsEvent("bind_root_arg", std::string(detail, static_cast<size_t>(n)));
-            }
-        }
-        // Hotfix v0.10.9: root params GFX convertidos a CBV (gfx_cbv_shrink).
-        // Consts -> CBV VA del slot dedicado; Cbv -> VA directo; nunca en el
-        // camino host (shrink==nullptr).
         bool shrunk = false;
         if (graphics && shrink && !shrink->empty()) {
             for (const auto& pr : *shrink) {
@@ -1831,73 +2535,109 @@ void BindRootArgsImpl(ID3D12GraphicsCommandList* cl, const EmuClOps& ops, const 
                 }
             }
         }
+        uint64_t shrinkVa = 0ull;
+        bool hasShrinkVa = false;
         if (shrunk) {
             if (a.kind == track::RootArg::Consts) {
-                if (shrinkVas && ops.setGraphicsRootConstantBufferView) {
+                if (shrinkVas) {
                     for (const auto& vp : *shrinkVas) {
                         if (vp.first == idx) {
-                            ops.setGraphicsRootConstantBufferView(cl, idx, vp.second);
+                            shrinkVa = vp.second;
+                            hasShrinkVa = true;
                             break;
                         }
                     }
                 }
             } else if (a.kind == track::RootArg::Cbv) {
-                if (ops.setGraphicsRootConstantBufferView)
-                    ops.setGraphicsRootConstantBufferView(cl, idx, a.value);
+                shrinkVa = a.value;
+                hasShrinkVa = true;
             }
-            continue;
         }
-        switch (a.kind) {
-        case track::RootArg::Table:
-            if (graphics) {
-                if (ops.setGraphicsRootDescriptorTable)
-                    ops.setGraphicsRootDescriptorTable(cl, idx, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
-            } else {
-                if (ops.setComputeRootDescriptorTable)
-                    ops.setComputeRootDescriptorTable(cl, idx, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
-            }
-            break;
-        case track::RootArg::Consts:
-            if (!a.consts.empty() && a.consts.size() <= 64) {
-                if (graphics) {
-                    if (ops.setGraphicsRoot32BitConstants)
-                        ops.setGraphicsRoot32BitConstants(cl, idx, static_cast<UINT>(a.consts.size()),
-                                                          a.consts.data(), 0);
-                } else {
-                    if (ops.setComputeRoot32BitConstants)
-                        ops.setComputeRoot32BitConstants(cl, idx, static_cast<UINT>(a.consts.size()),
-                                                         a.consts.data(), 0);
+        const uint64_t effectiveVa = shrinkVa;
+        const bool skip =
+            last && i < last->size() && RootArgsEqual((*last)[i].arg, a) && (*last)[i].va == effectiveVa;
+        if (!skip) {
+            if (TraceRootsEnabled() && a.kind != track::RootArg::None) {
+                const char* kind = "none";
+                switch (a.kind) {
+                case track::RootArg::Table: kind = "table"; break;
+                case track::RootArg::Consts: kind = "consts"; break;
+                case track::RootArg::Cbv: kind = "cbv"; break;
+                case track::RootArg::Srv: kind = "srv"; break;
+                case track::RootArg::Uav: kind = "uav"; break;
+                default: break;
+                }
+                char detail[160];
+                const int n = std::snprintf(detail, sizeof detail,
+                                            "cl=0x%llx graphics=%d root_param=%u kind=%s",
+                                            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cl)),
+                                            graphics ? 1 : 0, static_cast<unsigned>(idx), kind);
+                if (n > 0 && n < static_cast<int>(sizeof detail)) {
+                    TraceRootsEvent("bind_root_arg", std::string(detail, static_cast<size_t>(n)));
                 }
             }
-            break;
-        case track::RootArg::Cbv:
-            if (graphics) {
-                if (ops.setGraphicsRootConstantBufferView)
-                    ops.setGraphicsRootConstantBufferView(cl, idx, a.value);
+            if (shrunk) {
+                if (hasShrinkVa && ops.setGraphicsRootConstantBufferView) {
+                    ops.setGraphicsRootConstantBufferView(cl, idx, shrinkVa);
+                }
             } else {
-                if (ops.setComputeRootConstantBufferView)
-                    ops.setComputeRootConstantBufferView(cl, idx, a.value);
+                switch (a.kind) {
+                case track::RootArg::Table:
+                    if (graphics) {
+                        if (ops.setGraphicsRootDescriptorTable)
+                            ops.setGraphicsRootDescriptorTable(cl, idx, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
+                    } else {
+                        if (ops.setComputeRootDescriptorTable)
+                            ops.setComputeRootDescriptorTable(cl, idx, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
+                    }
+                    break;
+                case track::RootArg::Consts:
+                    if (!a.consts.empty() && a.consts.size() <= 64) {
+                        if (graphics) {
+                            if (ops.setGraphicsRoot32BitConstants)
+                                ops.setGraphicsRoot32BitConstants(cl, idx, static_cast<UINT>(a.consts.size()),
+                                                                  a.consts.data(), 0);
+                        } else {
+                            if (ops.setComputeRoot32BitConstants)
+                                ops.setComputeRoot32BitConstants(cl, idx, static_cast<UINT>(a.consts.size()),
+                                                                 a.consts.data(), 0);
+                        }
+                    }
+                    break;
+                case track::RootArg::Cbv:
+                    if (graphics) {
+                        if (ops.setGraphicsRootConstantBufferView)
+                            ops.setGraphicsRootConstantBufferView(cl, idx, a.value);
+                    } else {
+                        if (ops.setComputeRootConstantBufferView)
+                            ops.setComputeRootConstantBufferView(cl, idx, a.value);
+                    }
+                    break;
+                case track::RootArg::Srv:
+                    if (graphics) {
+                        if (ops.setGraphicsRootShaderResourceView)
+                            ops.setGraphicsRootShaderResourceView(cl, idx, a.value);
+                    } else {
+                        if (ops.setComputeRootShaderResourceView)
+                            ops.setComputeRootShaderResourceView(cl, idx, a.value);
+                    }
+                    break;
+                case track::RootArg::Uav:
+                    if (graphics) {
+                        if (ops.setGraphicsRootUnorderedAccessView)
+                            ops.setGraphicsRootUnorderedAccessView(cl, idx, a.value);
+                    } else {
+                        if (ops.setComputeRootUnorderedAccessView)
+                            ops.setComputeRootUnorderedAccessView(cl, idx, a.value);
+                    }
+                    break;
+                default: break;
+                }
             }
-            break;
-        case track::RootArg::Srv:
-            if (graphics) {
-                if (ops.setGraphicsRootShaderResourceView)
-                    ops.setGraphicsRootShaderResourceView(cl, idx, a.value);
-            } else {
-                if (ops.setComputeRootShaderResourceView)
-                    ops.setComputeRootShaderResourceView(cl, idx, a.value);
-            }
-            break;
-        case track::RootArg::Uav:
-            if (graphics) {
-                if (ops.setGraphicsRootUnorderedAccessView)
-                    ops.setGraphicsRootUnorderedAccessView(cl, idx, a.value);
-            } else {
-                if (ops.setComputeRootUnorderedAccessView)
-                    ops.setComputeRootUnorderedAccessView(cl, idx, a.value);
-            }
-            break;
-        default: break;
+        }
+        if (last) {
+            if (last->size() <= i) last->resize(i + 1);
+            (*last)[i] = track::BoundRootArg{a, effectiveVa};
         }
     }
 }
@@ -2004,6 +2744,40 @@ D3D12_PIPELINE_STATE_STREAM_DESC MakeStreamDesc(std::vector<char>& buf, size_t s
 
 }  // namespace
 
+bool TakeScratchAllocDiag(ScratchAllocDiag& out) noexcept { return TakeScratchAllocDiagImpl(out); }
+uint64_t DebugScratchClamped() noexcept {
+    return g_scratchClampedCount.load(std::memory_order_relaxed);
+}
+uint64_t DebugScratchAllocFailed() noexcept {
+    return g_scratchAllocFailedCount.load(std::memory_order_relaxed);
+}
+void DebugResetScratchStats() noexcept {
+    g_scratchClampedCount.store(0, std::memory_order_relaxed);
+    g_scratchAllocFailedCount.store(0, std::memory_order_relaxed);
+    g_scratchAllocDiagSet = false;
+}
+void SetAutoFastOverrideForTest(int value) noexcept {
+    if (value < 0) {
+        g_autoFastOverride.store(-1, std::memory_order_release);
+    } else {
+        g_autoFastOverride.store(value != 0 ? 1 : 0, std::memory_order_release);
+    }
+}
+uint64_t DebugMaxObservedInflight() noexcept {
+    return g_maxObservedInflight.load(std::memory_order_relaxed);
+}
+uint64_t DebugInflightWaitCount() noexcept {
+    return g_inflightWaitCount.load(std::memory_order_relaxed);
+}
+void DebugResetInflightStats() noexcept {
+    g_maxObservedInflight.store(0, std::memory_order_relaxed);
+    g_inflightWaitCount.store(0, std::memory_order_relaxed);
+    g_pacingWarnCount.store(0, std::memory_order_relaxed);
+}
+uint64_t DebugIndirectSkipCount() noexcept {
+    return g_indirectSkipCount.load(std::memory_order_relaxed);
+}
+
 // Hotfix v0.10.9 (Bloque 1): helpers publicos/testeables de gfx_cbv_shrink.
 std::vector<ShrinkConstPayload> PlanShrinkConstPayloads(
     const track::BindState& bs, const std::vector<int32_t>& map,
@@ -2043,7 +2817,7 @@ void BindRootArgsImplTrackedForTest(ID3D12GraphicsCommandList* cl, const EmuClOp
                                     bool graphics, const std::vector<int32_t>* map,
                                     const std::vector<std::pair<uint32_t, uint32_t>>* shrink,
                                     const std::vector<std::pair<UINT, uint64_t>>* shrinkVas,
-                                    std::vector<track::RootArg>* last) noexcept {
+                                    std::vector<track::BoundRootArg>* last) noexcept {
     BindRootArgsImpl(cl, ops, b, graphics, map, shrink, shrinkVas, last);
 }
 void* RegisterDummyEmuPsoForTest(void* key, uint64_t layoutHash) noexcept {
@@ -2937,15 +3711,13 @@ void WriteGfxStateSidecarIfMissing(const std::wstring& bundleDir, const std::vec
 bool CachedBundleExists(const std::wstring& cacheRoot, uint64_t layoutHash) noexcept {
     if (cacheRoot.empty() || layoutHash == 0) return false;
     try {
-        std::wstring p = cacheRoot;
-        if (p.back() != L'\\' && p.back() != L'/') p.push_back(L'\\');
-        char hex[24];
-        std::snprintf(hex, sizeof hex, "v%u\\%016llx", static_cast<unsigned>(registry::kConvertAbiCurrent),
-                      static_cast<unsigned long long>(layoutHash));
-        for (const char* c = hex; *c; ++c) p.push_back(static_cast<wchar_t>(*c));
-        p += L"\\meta.bin";
-        const DWORD attr = GetFileAttributesW(p.c_str());
-        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        for (const bool packed : {true, false}) {
+            std::wstring p = mh::dxil::BundleDirWithParity(cacheRoot, layoutHash, packed);
+            if (!p.empty()) p += L"\\meta.bin";
+            const DWORD attr = GetFileAttributesW(p.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) return true;
+        }
+        return false;
     } catch (...) {
         return false;
     }
@@ -3314,11 +4086,28 @@ static bool EnsureFallbackVariant(EmuPso& e, const EmuDeviceOps& ops) noexcept {
     const std::string layoutStr = df->layoutHashHex.empty() ? Hex64(df->layoutHash) : df->layoutHashHex;
     try {
         if (df->lazyLoadFromDisk && (df->csBytes.empty() || df->vsBytes.empty()) && !df->cacheRoot.empty()) {
-            const std::string lhex = Hex64(df->layoutHash);
-            const std::wstring bdir = df->cacheRoot + L"\\v" + std::to_wstring(registry::kConvertAbiCurrent) +
-                                      L"\\" + std::wstring(lhex.begin(), lhex.end());
-            ReadBinaryFileOpt(bdir + L"\\fallback_cs.dxil", df->csBytes);
-            ReadBinaryFileOpt(bdir + L"\\fallback_vs.dxil", df->vsBytes);
+            mh::dxil::FallbackBundleExpectation exp{};
+            exp.layout_hash = df->layoutHash;
+            exp.packed_attr = df->packedAttr;
+            exp.bundle_crc = df->bundleCrc;
+            exp.max_verts = df->maxVerts;
+            exp.max_prims = df->maxPrims;
+            exp.vertex_bytes = df->vertexBytes;
+            exp.max_groups = df->maxGroups;
+            exp.idx_region = df->idxRegion;
+            std::vector<uint8_t> fcs;
+            std::vector<uint8_t> fvs;
+            std::string lerr;
+            if (!mh::dxil::LoadFallbackBundleForParity(df->cacheRoot, exp, &fcs, &fvs, &lerr) ||
+                fcs.empty() || fvs.empty()) {
+                Diag("warn", "emu: fallback diferido bundle no validado layout=" + layoutStr +
+                                 (lerr.empty() ? std::string() : " err=" + lerr) +
+                                 " (fail-closed)");
+                e.deferredFallback.reset();
+                return false;
+            }
+            df->csBytes = std::move(fcs);
+            df->vsBytes = std::move(fvs);
         }
         HRESULT hrCs = E_FAIL;
         ComPtr<ID3D12PipelineState> cs;
@@ -4717,8 +5506,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                               (emu->fast.compacted ? mh::dxil::kVariantFlagCompacted : 0u) |
                                               (emu->fast.indexR16 ? mh::dxil::kVariantFlagIndexR16 : 0u);
                             if (TopoCacheEnabled()) {
-                                emu->msDxbcForTopo.assign(msPtr, msPtr + msLen);
-                                emu->hasMsDxbcForTopo = true;
+                                RegisterMsDxbcForTopo(mi->ms_hash64, msPtr, msLen);
                             }
                             if (tier0Pso) {
                                 emu->tier0.available = true;
@@ -4744,6 +5532,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                                 df->maxGroups = mi->fb_max_groups;
                                 df->idxRegion = mi->fb_idx_region;
                                 df->vertexBytes = mi->fb_vertex_bytes;
+                                df->packedAttr = mi->HasFlag(mh::meta_index::entry_flags::kFallbackPackedAttr);
                                 df->gfxAuxHash = gfxAuxHashZ;
                                 df->podGfxStreamSafe = true;
                                 df->lazyLoadFromDisk = true;
@@ -4917,8 +5706,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
         emu->hasAs = hasAs;
         emu->isLine = isLine;
         if (TopoCacheEnabled() && !hasAs && !isLine) {
-            emu->msDxbcForTopo.assign(msPtr, msPtr + msLen);
-            emu->hasMsDxbcForTopo = true;
+            RegisterMsDxbcForTopo(msHash64, msPtr, msLen);
         }
         if (entry) {
             emu->entryIndexSize = entry->geometry.index_size;
@@ -5427,6 +6215,7 @@ HRESULT HandleCreateMeshPipelineState(ID3D12Device2* dev, const StreamView& sv,
                 df->idxRegion = conv.meta.fallback.idx_region;
                 df->vertexBytes = conv.meta.fallback.vertex_bytes;
                 df->variantFlags = conv.meta.fallback.flags;
+                df->packedAttr = (conv.meta.fallback.flags & mh::dxil::kVariantFlagPackedAttr) != 0u;
                 df->gfxAuxHash = gfxAuxHash;
                 df->podGfxStreamSafe = podGfxStreamSafe;
                 df->origRsFlags = origRsFlags;
@@ -5732,6 +6521,35 @@ struct ScratchInfoQueueGuard {
     ScratchInfoQueueGuard& operator=(const ScratchInfoQueueGuard&) = delete;
 };
 
+struct DedicatedVramInfo {
+    bool known = false;
+    uint64_t bytes = 0;
+};
+
+DedicatedVramInfo QueryDedicatedVram(ID3D12Device* dev) noexcept {
+    DedicatedVramInfo out{};
+    if (!dev) return out;
+    try {
+        IDXGIDevice* dxgiDev = nullptr;
+        if (FAILED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))) ||
+            !dxgiDev) {
+            return out;
+        }
+        IDXGIAdapter* adapter = nullptr;
+        const HRESULT ahr = dxgiDev->GetAdapter(&adapter);
+        dxgiDev->Release();
+        if (FAILED(ahr) || !adapter) return out;
+        DXGI_ADAPTER_DESC desc{};
+        const HRESULT dhr = adapter->GetDesc(&desc);
+        adapter->Release();
+        if (FAILED(dhr)) return out;
+        out.known = true;
+        out.bytes = static_cast<uint64_t>(desc.DedicatedVideoMemory);
+    } catch (...) {
+    }
+    return out;
+}
+
 static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const EmuClOps& ops) {
     if (!dev) return nullptr;
     std::shared_ptr<EmuDevice> d;
@@ -5754,28 +6572,30 @@ static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const 
     if (!ops.createBuffer || !ops.createCommandSignature) return nullptr;
     HRESULT hr = E_FAIL;
     ID3D12Resource* rawScratch = nullptr;
-    uint32_t scratchSlots = 1u;
-    constexpr uint64_t kSlotStride = 2ull << 20;  // 2 MiB (> DRAW_ARGS + TRASH = 1.0625 MiB)
-    uint64_t scratchTotal = kScratchTotal;
+    const DedicatedVramInfo vram = QueryDedicatedVram(dev);
+    const uint32_t poolMb = EffectiveScratchPoolMb(vram.known, vram.bytes);
+    uint64_t scratchTotal = 0ull;
+    std::vector<uint32_t> candidates = ScratchPoolCandidatesMb(poolMb);
+    if (candidates.empty()) candidates.push_back(kScratchPoolMbMin);
     {
         ScratchInfoQueueGuard iqGuard(dev);
-        for (const uint32_t candSlots : {32u, 16u, 8u, 1u}) {
-            const uint64_t sz = kScratchTotal + static_cast<uint64_t>(candSlots - 1u) * kSlotStride;
+        for (const uint32_t candMb : candidates) {
+            const uint64_t sz = ScratchPoolTotalBytes(candMb);
+            if (sz < kScratchTotal) continue;
             ID3D12Resource* cand = nullptr;
             hr = ops.createBuffer(dev, D3D12_HEAP_TYPE_DEFAULT, sz,
                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kScratchRead, &cand);
             if (SUCCEEDED(hr) && cand) {
                 rawScratch = cand;
-                scratchSlots = candSlots;
                 scratchTotal = sz;
                 break;
             }
             if (cand) cand->Release();
+            hr = E_OUTOFMEMORY;
         }
     }
     d->scratch.Attach(rawScratch);
-    d->scratchRingSlots = scratchSlots;
-    d->scratchSlotStride = kSlotStride;
+    d->scratchRingSlots = kScratchFusionBatchCap;
     d->scratchTotalBytes = scratchTotal;
     if (FAILED(hr) || !d->scratch) {
         d->scratch.Reset();
@@ -5785,20 +6605,16 @@ static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const 
     }
     d->scratch->SetName(L"mesh_hybrid scratch");
     d->scratchVA = d->scratch->GetGPUVirtualAddress();
-    // Hotfix v0.10.9 (Bloque 2): zonas de scratch por CL:
-    //   FAST [0, fast_zone) en slots de 2 MiB;
-    //   FALLBACK [fast_zone, base_max) en bases 256-aligned.
     {
-        const uint64_t baseMax = scratchTotal > kScratchItemMaxRel ? scratchTotal - kScratchItemMaxRel : 0ull;
-        const uint64_t fastZoneRaw = baseMax & ~(kScratchFastSlotStride - 1ull);
-        const uint64_t fastZone =
-            kScratchFastZoneBytes < fastZoneRaw ? kScratchFastZoneBytes : fastZoneRaw;
-        const uint32_t fastBySize = static_cast<uint32_t>(fastZone / kScratchFastSlotStride);
-        const uint32_t fastSlots = fastBySize < kScratchFastSlots ? fastBySize : kScratchFastSlots;
-        d->scratchBaseMax = baseMax;
-        d->scratchFallbackStart = fastZone;
-        d->scratchFastSlotCount = fastSlots;
+        d->scratchBaseMax = ScratchPoolBaseMax(scratchTotal);
+        d->scratchFallbackStart = 0ull;
+        d->scratchFastSlotCount = ScratchPoolFastSlotCount(scratchTotal);
         d->scratchOwners.clear();
+        d->scratchFastScanHint = 0;
+        d->scratchAsOwnerCount = 0;
+        d->scratchLegacyFallbackOwnerCount = 0;
+        d->scratchSubmittedOwners = 0;
+        for (uint64_t& w : d->scratchFastUsed) w = 0ull;
     }
     // Hotfix v0.10.8 (Bloque 2): upload ring multi-bloque. El primer bloque
     // (4096 slots x 256 B) se crea aqui; los siguientes bajo demanda hasta 32.
@@ -5879,12 +6695,12 @@ static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const 
                      std::string(), std::string(), 0, false, 0, false, "draw_sig_create_failed", false);
         return nullptr;
     }
-    // M1/v0.10.2: buffer de ceros (256 B upload) para CopyBufferRegion de 4 B
-    // al contador indirecto compacted y CBV cero en modo compact. Si falla,
-    // init fail-safe del dispositivo.
+    // M1/v0.10.12: buffer de ceros (512 B upload) para CopyBufferRegion de 4 B
+    // al contador indirecto compacted y CBV cero en modo compact; a +256 lleva
+    // el marcador [0,0,0,1,0,0] para el offset CBV FAST en ExecuteIndirect.
     {
         ID3D12Resource* rawZero = nullptr;
-        hr = ops.createBuffer(dev, D3D12_HEAP_TYPE_UPLOAD, 256ull, D3D12_RESOURCE_FLAG_NONE,
+        hr = ops.createBuffer(dev, D3D12_HEAP_TYPE_UPLOAD, 512ull, D3D12_RESOURCE_FLAG_NONE,
                               D3D12_RESOURCE_STATE_GENERIC_READ, &rawZero);
         d->zeroBlob.Attach(rawZero);
         bool zeroOk = false;
@@ -5894,10 +6710,18 @@ static std::shared_ptr<EmuDevice> GetOrCreateEmuDevice(ID3D12Device* dev, const 
             void* zmap = nullptr;
             hr = d->zeroBlob->Map(0, &noneRange, &zmap);
             if (SUCCEEDED(hr) && zmap) {
-                std::memset(zmap, 0, 256);
-                D3D12_RANGE wroteRange{0, 256};
+                std::memset(zmap, 0, 512);
+                uint32_t* words = static_cast<uint32_t*>(zmap);
+                words[64 + 0] = 0u;
+                words[64 + 1] = 0u;
+                words[64 + 2] = 0u;
+                words[64 + 3] = 1u;
+                words[64 + 4] = 0u;
+                words[64 + 5] = 0u;
+                D3D12_RANGE wroteRange{0, 512};
                 d->zeroBlob->Unmap(0, &wroteRange);
                 d->zeroVA = d->zeroBlob->GetGPUVirtualAddress();
+                d->indirectMarkerVA = d->zeroVA != 0 ? d->zeroVA + 256ull : 0ull;
                 zeroOk = true;
             }
         }
@@ -5961,7 +6785,7 @@ void OnDeviceDestroyed(ID3D12Device* dev) noexcept {
         }
         auto d = FindEmuDevice(static_cast<void*>(dev));
         if (d) {
-            std::lock_guard<std::mutex> rl(d->recordMu);
+            std::lock_guard<AdaptiveMutex> rl(d->recordMu);
             d->topoCache.ClearPendingRelease();
         }
     } catch (...) {
@@ -5994,6 +6818,8 @@ void FlushPendingDispatchesLocked(ID3D12GraphicsCommandList* cl, track::ClState&
     batch.swap(s.pendingDispatches);
     s.pendingAllocs.clear();
     s.pendingLastStateVer = 0;
+    s.emuScratchSlotReuseCursor = 0;
+    s.emuPendingHasNonfastAlloc = false;
     track::SetHasPendingDispatches(s, false);
 
     bool anyOffCbv = false;
@@ -6276,7 +7102,7 @@ void FlushPendingDispatches(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) 
             dp = keep.get();
             s->emuDeviceCached = dp;
         }
-        std::lock_guard<std::mutex> rl(dp->recordMu);
+        std::lock_guard<AdaptiveMutex> rl(dp->recordMu);
         FlushPendingDispatchesLocked(cl, *s, *dp, ops);
     } catch (...) {
     }
@@ -6298,7 +7124,7 @@ void FlushEmuStateIfActive(ID3D12GraphicsCommandList* cl, const EmuClOps& ops) n
                 }
             }
             if (dp) {
-                std::lock_guard<std::mutex> rl(dp->recordMu);
+                std::lock_guard<AdaptiveMutex> rl(dp->recordMu);
                 FlushPendingDispatchesLocked(cl, *s, *dp, ops);
             } else {
                 s->clearPendingDispatches();
@@ -6372,9 +7198,7 @@ void RestoreHostComputeStateIfDirty(ID3D12GraphicsCommandList* cl, const EmuClOp
             ops.setComputeRootSignature(cl, nullptr);
         }
         s->compute_state_dirty = false;
-        s->emuBoundComputeRs = nullptr;
-        s->emuBoundOffValid = false;
-        s->emuBoundCmpArgs.clear();
+        s->emuInvalidateAllBindings();
         if (!s->graphics_state_dirty && !s->compute_state_dirty && s->pendingDispatches.empty()) {
             track::SetEmuActive(*s, false);
         }
@@ -6418,10 +7242,7 @@ void RestoreHostGraphicsStateIfDirty(ID3D12GraphicsCommandList* cl, const EmuClO
             ops.iasetIndexBuffer(cl, nullptr);
         ops.iasetPrimitiveTopology(cl, static_cast<D3D12_PRIMITIVE_TOPOLOGY>(s->topo));
         s->graphics_state_dirty = false;
-        s->emuBoundGfxRs = nullptr;
-        s->emuBoundArgsVer = 0;
-        s->emuBoundOffValid = false;
-        s->emuBoundGfxArgs.clear();
+        s->emuInvalidateAllBindings();
         if (!s->graphics_state_dirty && !s->compute_state_dirty && s->pendingDispatches.empty()) {
             track::SetEmuActive(*s, false);
         }
@@ -6450,9 +7271,7 @@ void PrepareNewComputeRootSignature(ID3D12GraphicsCommandList* cl, const EmuClOp
             ops.setPipelineState(cl, static_cast<ID3D12PipelineState*>(s->pso));
         }
         s->compute_state_dirty = false;
-        s->emuBoundComputeRs = nullptr;
-        s->emuBoundOffValid = false;
-        s->emuBoundCmpArgs.clear();
+        s->emuInvalidateAllBindings();
         if (!s->graphics_state_dirty && !s->compute_state_dirty && s->pendingDispatches.empty()) {
             track::SetEmuActive(*s, false);
         }
@@ -6489,10 +7308,7 @@ void PrepareNewGraphicsRootSignature(ID3D12GraphicsCommandList* cl, const EmuClO
             ops.iasetIndexBuffer(cl, nullptr);
         ops.iasetPrimitiveTopology(cl, static_cast<D3D12_PRIMITIVE_TOPOLOGY>(s->topo));
         s->graphics_state_dirty = false;
-        s->emuBoundGfxRs = nullptr;
-        s->emuBoundArgsVer = 0;
-        s->emuBoundOffValid = false;
-        s->emuBoundGfxArgs.clear();
+        s->emuInvalidateAllBindings();
         if (!s->graphics_state_dirty && !s->compute_state_dirty && s->pendingDispatches.empty()) {
             track::SetEmuActive(*s, false);
         }
@@ -6510,7 +7326,8 @@ static void CleanupEmuClUnsubmitted(void* cl) noexcept {
         const bool hasTopoRb = !s->topoRbSlots.empty();
         const bool hasUpload = !s->emuUploadSlots.empty();
         const bool hasScratch = s->emuScratchFastSlot != kScratchNoSlot ||
-                                !s->emuScratchFallbackBases.empty() || s->emuScratchAsOwned;
+                                !s->emuScratchFallbackBases.empty() || s->emuScratchAsOwned ||
+                                s->emuScratchHasOwner;
         const bool hasTopoKeys = !s->topoCreated.empty() || !s->topoUsed.empty();
         if (hasTopoRb || hasUpload || hasScratch || hasTopoKeys) {
             auto d = FindEmuDevice(s->emuDevice);
@@ -6518,7 +7335,7 @@ static void CleanupEmuClUnsubmitted(void* cl) noexcept {
                 // R5 fail-safe: si alguna ranura de esta CL sigue reservada
                 // (UINT64_MAX) la CL nunca llego a ExecuteCommandLists y sus
                 // transiciones grabadas se descartan con el Reset.
-                std::lock_guard<std::mutex> rl(d->recordMu);
+                std::lock_guard<AdaptiveMutex> rl(d->recordMu);
                 if (ProfileGpuEnabled() && d->fence) {
                     const uint64_t completed = d->fence->GetCompletedValue();
                     const uint64_t freq = d->profiler.freq;
@@ -6614,7 +7431,8 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
                 const bool hasTopoRb = !s->topoRbSlots.empty();
                 const bool hasTopoKeys = !s->topoUsed.empty() || !s->topoCreated.empty();
                 const bool hasScratch = s->emuScratchFastSlot != kScratchNoSlot ||
-                                        !s->emuScratchFallbackBases.empty() || s->emuScratchAsOwned;
+                                        !s->emuScratchFallbackBases.empty() || s->emuScratchAsOwned ||
+                                        s->emuScratchHasOwner;
                 if (s->emuUploadSlots.empty() && !hasProf && !hasTopoRb && !hasTopoKeys && !hasScratch)
                     continue;
                 if (!d) d = FindEmuDevice(s->emuDevice);
@@ -6641,16 +7459,15 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
                 emuStates.push_back(s);
             }
         }
-        // Fail-safe de submission TopologyCache: cancela CADA uso pendiente de
-        // las entradas usadas, descarta slots de readback no enviados y drena
-        // lo que ya completo. Requiere recordMu tomado.
+        // v0.10.10: fail-safe de submission: sella usos/readback contra una
+        // fence inalcanzable (u64::MAX) en vez de destruir recursos que la GPU
+        // puede estar referenciando. Requiere recordMu tomado.
         auto failTopoSubmissionLocked = [&](EmuDevice& dev) {
-            for (const auto& uc : topoUses) {
-                dev.topoCache.CancelPendingUse(uc.first, uc.second);
-            }
+            dev.topoCache.SealSubmission(topoUses, ~0ull);
             for (const TopoRbHandle& h : topoHandles) {
-                (void)dev.topoCompactor.rbSlots.DiscardUnsubmitted(h.slot, h.token);
+                (void)dev.topoCompactor.rbSlots.MarkSubmitted(h.slot, h.token, ~0ull);
             }
+            dev.topoFenceQueries.fetch_add(1, std::memory_order_relaxed);
             const uint64_t completed = dev.topoFence ? dev.topoFence->GetCompletedValue() : 0ull;
             (void)dev.topoCache.DrainReleased(completed);
         };
@@ -6665,9 +7482,7 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
         // R2/R5: serializa el par ExecuteCommandLists original + Signal por
         // dispositivo/cola para que el fence monotonico corresponda al orden
         // real de ejecucion; si otra cola distinta ejecuta CLs emuladas se
-        // degrada a skip (sin compartir scratch/upload ring entre colas). La
-        // deteccion es por ejecucion real: overlays (p.ej. RTSS) pueden crear
-        // colas auxiliares en el mismo device que nunca ejecutan CLs emuladas.
+        // degrada a skip (sin compartir scratch/upload ring entre colas).
         std::unique_lock<std::mutex> submitLk(d->submitMu);
         bool disabled = d->multiQueueDisabled.load(std::memory_order_acquire);
         void* expected = nullptr;
@@ -6683,44 +7498,41 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
 
         uint64_t signalValue = 0;
         bool willSignal = false;
-        if (!disabled) {
-            std::lock_guard<std::mutex> ul(d->uploadMu);
-            signalValue = ++d->fenceNext;
-            for (const auto& ref : slots) {
-                (void)AssignUploadSlotExecution(ref.slot, ref.reservaId, signalValue, d->slotPending,
-                                                d->slotReservaId);
+        auto assignSubmissionFenceLocked = [&]() {
+            if (disabled) return;
+            {
+                std::lock_guard<std::mutex> ul(d->uploadMu);
+                d->fenceNext = d->fenceNext + 1ull;
+                if (d->fenceNext == 0ull) d->fenceNext = 1ull;
+                signalValue = d->fenceNext;
+                for (const auto& ref : slots) {
+                    (void)AssignUploadSlotExecution(ref.slot, ref.reservaId, signalValue, d->slotPending,
+                                                    d->slotReservaId);
+                }
             }
             willSignal = true;
-        } else {
-            // Multi-cola deshabilitado: no hay fence propio que asociar. Los
-            // slots siguen reservados (UINT64_MAX) y se liberan de forma segura
-            // en OnClReset por su token reservaId (no se pisa una reserva ajena).
-            // Los owners scratch sin sellar se liberan en cleanup no enviado.
-            if (g_multiQueueLog.Allow()) {
-                Diag("warn", "emu: multi-cola deshabilitado; slots reservados se liberaran en Reset via ownerGen");
-            }
-        }
-        if (!disabled) {
-            std::lock_guard<std::mutex> rl(d->recordMu);
-            if (signalValue != 0) {
+            if (signalValue != 0ull) {
                 d->submittedFence = signalValue;
-                // Hotfix v0.10.9 (Bloque 2, paridad Rust scratch_owner_should_seal):
-                // cada submission sella con su fence los owners de la generacion
-                // grabada de cada CL; owners de grabaciones antiguas del mismo CL
-                // (Reset/re-record) conservan su fence previo hasta drenarlo.
+                uint32_t sealed = 0;
                 for (const auto& cg : scratchCls) {
                     for (auto& o : d->scratchOwners) {
                         if (ScratchOwnerShouldSeal(o.ownerCl, o.gen, o.fence, cg.first, cg.second)) {
                             o.fence = signalValue;
+                            if (sealed != 0xFFFFFFFFu) ++sealed;
                         }
                     }
+                }
+                if (d->scratchSubmittedOwners > 0xFFFFFFFFu - sealed) {
+                    d->scratchSubmittedOwners = 0xFFFFFFFFu;
+                } else {
+                    d->scratchSubmittedOwners += sealed;
                 }
             }
             for (const auto& s : emuStates) {
                 if (s->emuTouchedNorm) d->committedNormState = s->emuNormStateAfter;
                 if (s->emuTouchedDrawRec) d->committedDrawRecState = s->emuDrawRecStateAfter;
             }
-            if (ProfileGpuEnabled() && !profSamples.empty() && signalValue != 0) {
+            if (ProfileGpuEnabled() && !profSamples.empty() && signalValue != 0ull) {
                 for (const auto& ps : profSamples) {
                     GpuProfiler::Pending p{};
                     p.slot = ps.slot;
@@ -6732,39 +7544,83 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
                     d->profiler.pending.push_back(p);
                 }
             }
+        };
+
+        // Pacing de sumisiones emuladas (MESH_HYBRID_MAX_INFLIGHT): coste 0 por
+        // debajo del tope; al alcanzarlo se espera de forma acotada sin retener
+        // recordMu durante la espera.
+        bool pacingWait = false;
+        uint64_t pacingTarget = 0;
+        ID3D12Fence* pacingFence = nullptr;
+        HANDLE pacingEvent = nullptr;
+        if (!disabled) {
+            std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+            if (d->fence && d->fence.Get()) {
+                const uint64_t completed = d->fence->GetCompletedValue();
+                const uint64_t fenceNext = d->fenceNext;
+                const uint64_t inflight = fenceNext > completed ? fenceNext - completed : 0ull;
+                uint64_t prevMax = g_maxObservedInflight.load(std::memory_order_relaxed);
+                while (inflight > prevMax &&
+                       !g_maxObservedInflight.compare_exchange_weak(prevMax, inflight,
+                                                                    std::memory_order_relaxed)) {
+                }
+                const uint32_t cap = MaxInflightSubmissions();
+                const auto target = InflightWaitTarget(fenceNext, completed, cap);
+                if (target.has_value()) {
+                    g_inflightWaitCount.fetch_add(1, std::memory_order_relaxed);
+                    pacingWait = true;
+                    pacingTarget = *target;
+                    pacingFence = d->fence.Get();
+                    pacingEvent = EnsurePacingEvent(*d);
+                }
+            }
+            if (!pacingWait) assignSubmissionFenceLocked();
         }
+        if (pacingWait) {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(kPacingWaitBudgetMs);
+            if (!WaitPacingFence(pacingFence, pacingEvent, pacingTarget, deadline)) {
+                LogPacingWarn("emu: pacing MESH_HYBRID_MAX_INFLIGHT wait agotado/fallo target=" +
+                              std::to_string(pacingTarget) + "; se continua fail-safe");
+            }
+            std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+            assignSubmissionFenceLocked();
+        }
+        ID3D12Fence* uploadFence = d->fence ? d->fence.Get() : nullptr;
+
         origCalled = true;
         if (orig) orig(queue, numLists, lists);
-        if (willSignal && d->fence && signalValue) {
-            const HRESULT hr = queue->Signal(d->fence.Get(), signalValue);
+        if (willSignal && uploadFence && signalValue != 0ull) {
+            const HRESULT hr = queue ? queue->Signal(uploadFence, signalValue) : E_FAIL;
             if (FAILED(hr) && g_multiQueueLog.Allow()) {
                 char hrb[24];
                 snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(hr));
                 Diag("warn", std::string("emu: Signal de fence de upload fallo hr=") + hrb);
             }
         }
-        // Hotfix v0.10.8 (paridad Rust v0.10.8 Bloque 1): sellar usos del
-        // TopologyCache con la fence dedicada SIEMPRE que una submission use
-        // entradas (hits/misses), no solo readbacks. Fail-safe si el Signal
-        // falla, no hay fence dedicada o multi-cola esta deshabilitado.
         if (needTopo) {
-            const bool failSafe = disabled || !willSignal || !d->fence || signalValue == 0;
+            const bool failSafe = disabled || !willSignal || !uploadFence || signalValue == 0ull;
             if (failSafe) {
-                std::lock_guard<std::mutex> rl(d->recordMu);
+                std::lock_guard<AdaptiveMutex> rl(d->recordMu);
                 failTopoSubmissionLocked(*d);
-            } else if (d->topoFence) {
-                // Fence propia del TopologyCache (monotonica, nunca 0; bajo submitMu).
-                uint64_t topoVal = d->topoFenceNext + 1ull;
-                if (topoVal == 0ull) topoVal = (++d->topoFenceNext) + 1ull;
-                d->topoFenceNext = topoVal;
-                const HRESULT thr = queue ? queue->Signal(d->topoFence.Get(), topoVal) : E_FAIL;
+            } else if (d->topoFence && d->topoFence.Get()) {
+                ID3D12Fence* tf = d->topoFence.Get();
+                uint64_t topoVal = 0;
+                {
+                    std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+                    ++d->topoFenceNext;
+                    if (d->topoFenceNext == 0ull) ++d->topoFenceNext;
+                    topoVal = d->topoFenceNext;
+                }
+                const HRESULT thr = queue ? queue->Signal(tf, topoVal) : E_FAIL;
                 if (SUCCEEDED(thr)) {
-                    std::lock_guard<std::mutex> rl(d->recordMu);
+                    std::lock_guard<AdaptiveMutex> rl(d->recordMu);
                     d->topoCache.SealSubmission(topoUses, topoVal);
                     for (const TopoRbHandle& h : topoHandles) {
                         (void)d->topoCompactor.rbSlots.MarkSubmitted(h.slot, h.token, topoVal);
                     }
-                    const uint64_t completed = d->topoFence->GetCompletedValue();
+                    d->topoFenceQueries.fetch_add(1, std::memory_order_relaxed);
+                    const uint64_t completed = tf->GetCompletedValue();
                     (void)d->topoCache.DrainReleased(completed);
                 } else {
                     if (g_topoSignalFailLog.Allow()) {
@@ -6772,11 +7628,11 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
                         snprintf(hrb, sizeof hrb, "0x%08x", static_cast<unsigned>(thr));
                         Diag("warn", std::string("emu: Signal de fence de TopologyCache fallo hr=") + hrb);
                     }
-                    std::lock_guard<std::mutex> rl(d->recordMu);
+                    std::lock_guard<AdaptiveMutex> rl(d->recordMu);
                     failTopoSubmissionLocked(*d);
                 }
             } else {
-                std::lock_guard<std::mutex> rl(d->recordMu);
+                std::lock_guard<AdaptiveMutex> rl(d->recordMu);
                 failTopoSubmissionLocked(*d);
             }
             for (auto& st : emuStates) {
@@ -6784,18 +7640,17 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
                 st->topoRbSlots.clear();
             }
         }
-        if (willSignal && d->fence && signalValue && ProfileGpuEnabled()) {
-            // Opt-in: esperar esta submission (timeout 2 s) para cosechar
-            // timestamps antes de que salgan los benchmarks cortos.
+        submitLk.unlock();
+        if (willSignal && uploadFence && signalValue != 0ull && ProfileGpuEnabled()) {
             const ULONGLONG deadline = GetTickCount64() + 2000ull;
             uint64_t done = 0;
             for (;;) {
-                done = d->fence ? d->fence->GetCompletedValue() : 0ull;
+                done = uploadFence->GetCompletedValue();
                 if (done >= signalValue || GetTickCount64() >= deadline) break;
                 SwitchToThread();
             }
-            std::lock_guard<std::mutex> rl(d->recordMu);
-            done = d->fence ? d->fence->GetCompletedValue() : 0ull;
+            std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+            done = uploadFence->GetCompletedValue();
             uint64_t freq = d->profiler.freq;
             if (freq == 0 && queue) {
                 HRESULT hrf = queue->GetTimestampFrequency(&freq);
@@ -6812,7 +7667,6 @@ void HandleExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12C
         }
     }
 }
-
 // Hito 5B: seleccion de variante (patron de root args + IB/VB, clave O(1),
 // evidencia de index_size/UVI) compartida por DispatchMesh y ExecuteIndirect.
 struct VariantSelection {
@@ -7056,31 +7910,40 @@ bool EnsureTopoCompactor(EmuDevice& d, const EmuClOps& ops) {
 #endif
 }
 
-bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z, const EmuClOps& ops) noexcept {
+bool HandleDispatchMeshReason(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z, const EmuClOps& ops,
+                              const char** outReason) noexcept {
     // Hotfix v0.10.9 (Bloque 3): cache de EmuPso por CL con generacion global,
     // sin busqueda/lock en el mapa de PSOs por draw; seleccion de variante
     // cacheada en ClState (sin heap alloc por draw).
+    auto fail = [outReason](const char* why) noexcept -> bool {
+        if (outReason) *outReason = why;
+        return false;
+    };
+    if (outReason) *outReason = "none";
     try {
-        if (!self) return false;
+        if (!self) return fail("null_self");
         std::shared_ptr<track::ClState> s = track::GetClState(self);
         if (!s) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipNoPsoLog.Allow()) Diag("warn", "emu: DispatchMesh sin ClState; draw saltado");
-            return false;
+            return fail("cl_missing");
+        }
+        if (x == 0u || y == 0u || z == 0u) {
+            return fail("zero_dispatch_dims");
         }
         const uint64_t psoGenNow = g_emuPsoGen.load(std::memory_order_acquire);
         EmuPso* e = GetCachedEmuPsoForCl(*s);
         if (!e) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipNoPsoLog.Allow()) Diag("warn", "emu: DispatchMesh sobre PSO no emulado; draw saltado");
-            return false;
+            return fail("pso_not_registered");
         }
         if (e->rejected || (!e->fast.available && !e->fallback.available)) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipNotReadyLog.Allow())
                 Diag("warn", "emu: DispatchMesh emulacion no lista (" +
                                  (e->buildNote.empty() ? std::string("no_variant") : e->buildNote) + "); draw saltado");
-            return false;
+            return fail(e->rejected ? "pso_rejected_or_rs_mismatch" : "variant_none");
         }
         if (!ops.resourceBarrier || !ops.setPipelineState || !ops.setComputeRootSignature ||
             !ops.setGraphicsRootSignature || !ops.setComputeRootDescriptorTable ||
@@ -7092,24 +7955,28 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
             !ops.dispatch || !ops.drawIndexedInstanced || !ops.executeIndirect || !ops.copyBufferRegion) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipNotReadyLog.Allow()) Diag("warn", "emu: EmuClOps incompleto; draw saltado");
-            return false;
+            return fail("ops_incomplete");
         }
         if (s->gfx.rs != e->gameRs) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipRsMismatchLog.Allow())
                 Diag("warn", "emu: DispatchMesh root signature activa distinta a la del PSO; draw saltado");
-            return false;
+            return fail("pso_rejected_or_rs_mismatch");
         }
         if (e->emuUav < 0 || e->emuSrv < 0 || e->emuArgsGfx < 0 || e->emuArgsCompute < 0 || e->emuOffGfx < 0 ||
             e->emuOffCompute < 0 || !e->computeRs || !e->gfxRs) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipNoVariantLog.Allow()) Diag("warn", "emu: indices/root signatures emu invalidos; draw saltado");
-            return false;
+            return fail("pso_indices_invalid");
         }
         if (e->offIsCbv && (!ops.setComputeRootConstantBufferView || !ops.setGraphicsRootConstantBufferView)) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipNoVariantLog.Allow()) Diag("warn", "emu: off_is_cbv sin setters CBV; draw saltado");
-            return false;
+            return fail("cbv_setters_missing");
+        }
+        if (e->gfxCbvShrink && !e->gfxCbvShrink->empty() && !ops.setGraphicsRootConstantBufferView) {
+            g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
+            return fail("cbv_setters_missing");
         }
 
         EmuDevice* dp = static_cast<EmuDevice*>(s->emuDeviceCached);
@@ -7119,7 +7986,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                 if (rawDev) rawDev->Release();
                 g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
                 if (g_skipDeviceLog.Allow()) Diag("warn", "emu: GetDevice fallo en DispatchMesh");
-                return false;
+                return fail("device_missing");
             }
             // ops.createBuffer es el original (no hookeado); la referencia de dev se
             // conserva en EmuDevice. Si no se puede inicializar, saltar draw.
@@ -7134,7 +8001,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
             if (!d) {
                 g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
                 if (g_skipDeviceLog.Allow()) Diag("warn", "emu: recursos emu no disponibles; draw saltado");
-                return false;
+                return fail("device_missing");
             }
             dp = d.get();
             s->emuDeviceCached = dp;
@@ -7142,11 +8009,11 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
 
         // R5: serializa la grabacion emulada por dispositivo y degrada a skip si
         // se detecto mas de una cola directa/ExecuteCommandLists distinta.
-        std::unique_lock<std::mutex> recordLock(dp->recordMu);
+        std::unique_lock<AdaptiveMutex> recordLock(dp->recordMu);
         if (dp->multiQueueDisabled.load(std::memory_order_acquire)) {
             WarnMultiQueueOnce(*dp);
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return fail("multi_queue_disabled");
         }
 
         VariantSelection sel;
@@ -7322,7 +8189,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     ops.drawInstanced(cl, static_cast<UINT>(drawVerts64),
                                                       static_cast<UINT>(groups64), 0u, 0u);
                         }
-                        if (!emitOk) return false;
+                        if (!emitOk) return fail("tier0_emit_failed");
                         if (g_dispatchVariantLog.Allow()) {
                             Diag("info", "emu: DispatchMesh emulado variant=TIER0 has_as=0 is_line=0 tier0=1");
                         }
@@ -7340,113 +8207,166 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
         // hacia un buffer DEFAULT persistente.
         // -------------------------------------------------------------------
         const bool topoFenceReady = EmuDeviceTopoFenceReady(*dp);
-        const bool topoTier0SkippedEnhanced =
-            choice == VariantChoice::kFast && e->fast.available && !e->hasAs && !e->isLine &&
-            !e->fast.compacted && e->fast.indexR16 && e->fast.maxGroups > 0u && e->fast.maxPrims > 0u &&
-            TopoCacheEnabled() && s->enhancedBarriersSeen;
-        if (topoTier0SkippedEnhanced && g_topoEnhancedBarrierLog.Allow()) {
+        const bool topoVariantEligible =
+            TopoCacheEnabled() && choice == VariantChoice::kFast && e->fast.available && !e->hasAs &&
+            !e->isLine && !e->fast.compacted && e->fast.indexR16 && e->fast.maxGroups > 0u &&
+            e->fast.maxPrims > 0u;
+        if (topoVariantEligible && s->enhancedBarriersSeen && g_topoEnhancedBarrierLog.Allow()) {
             Diag("warn", "emu: TopologyCache omitido (enhanced_barriers); fallback a FAST dinamico");
         }
-        const bool topoSkippedNoFence =
-            choice == VariantChoice::kFast && e->fast.available && !e->hasAs && !e->isLine &&
-            !e->fast.compacted && e->fast.indexR16 && e->fast.maxGroups > 0u && e->fast.maxPrims > 0u &&
-            TopoCacheEnabled() && !topoFenceReady && !s->enhancedBarriersSeen;
-        if (topoSkippedNoFence && g_topoNoFenceLog.Allow()) {
+        if (topoVariantEligible && !s->enhancedBarriersSeen && !topoFenceReady && g_topoNoFenceLog.Allow()) {
             Diag("warn", "emu: TopologyCache omitido (sin fence dedicada topoFence); fallback a FAST dinamico");
         }
-        if (choice == VariantChoice::kFast && e->fast.available && !e->hasAs && !e->isLine &&
-            !e->fast.compacted && e->fast.indexR16 && e->fast.maxGroups > 0u && e->fast.maxPrims > 0u &&
-            TopoCacheRouteAllowed(TopoCacheEnabled(), s->enhancedBarriersSeen, topoFenceReady)) {
-            TopoDeps deps{};
+        const bool directTopoRoute = topoVariantEligible && !s->enhancedBarriersSeen && topoFenceReady;
+        if (directTopoRoute && s->topoAutoBypass) {
+            const uint64_t psoKey = e->meshGroupId != 0u ? e->meshGroupId : e->layoutHash;
+            if (dp->topoCache.TopoDynamicShouldSkip(psoKey)) NoteTopoDynamicSkip();
+            else NoteTopoClBypassSkip();
+        }
+        if (directTopoRoute && !s->topoAutoBypass) {
+            bool lowHitBlocked = false;
+            bool depsResolved = false;
             {
                 std::lock_guard<std::mutex> tlk(e->topoMu);
                 if (!e->topoDeps.has_value()) {
-                    TopoDeps computed{};
-                    if (e->hasMsDxbcForTopo && !e->msDxbcForTopo.empty()) {
-                        try {
-                            const mh::dxil::StaticTopologyInfo info =
-                                mh::dxil::AnalyzeStaticTopologyEligibilityFromDxbc(e->msDxbcForTopo);
-                            if (e->rsInfo) computed = ResolveTopoDeps(info, e->rsInfo->params);
-                        } catch (...) {
-                            computed = TopoDeps{};
+                    const bool allowAnalysis =
+                        e->topoAnalysisSuppressed
+                            ? dp->topoCache.LowHitProbeDispatch()
+                            : (TopoAnalysisIsCached(e->msHash64)
+                                   ? true
+                                   : dp->topoCache.LowHitNewAnalysisAllowed(false));
+                    if (allowAnalysis) {
+                        std::optional<mh::dxil::StaticTopologyInfo> info;
+                        bool performed = false;
+                        AnalyzeMsTopoForHash(e->msHash64, info, performed);
+                        if (performed) dp->topoCache.NoteLowHitNewAnalysis();
+                        TopoDeps computed{};
+                        if (info.has_value() && e->rsInfo) {
+                            computed = ResolveTopoDeps(*info, e->rsInfo->params);
                         }
+                        e->topoDeps = computed;
+                        e->topoAnalysisSuppressed = false;
+                    } else {
+                        e->topoAnalysisSuppressed = true;
+                        lowHitBlocked = true;
                     }
-                    e->topoDeps = computed;
-                    e->hasMsDxbcForTopo = false;
-                    std::vector<uint8_t>().swap(e->msDxbcForTopo);
                 }
-                deps = *e->topoDeps;
+                if (!lowHitBlocked && e->topoDeps.has_value()) {
+                    depsResolved = e->topoDeps->eligible;
+                }
             }
-            if (deps.eligible) {
-                const std::optional<TopoDepsKey> keyRes = BuildTopoDepsKey(deps, s->gfx, &IsUploadHeapVa);
-                if (keyRes.has_value()) {
+            if (!lowHitBlocked && depsResolved) {
+                const TopoDeps& deps = *e->topoDeps;
+                const uint64_t psoKey = e->meshGroupId != 0u ? e->meshGroupId : e->layoutHash;
+                bool dynSkip = false;
+                std::optional<uint64_t> depsHashOpt;
+                if (dp->topoCache.TopoDynamicShouldSkip(psoKey)) {
+                    NoteTopoDynamicSkip();
+                    dynSkip = true;
+                } else {
+                    depsHashOpt = BuildTopoDepsKeyInto(deps, s->gfx, &IsUploadHeapVa,
+                                                       dp->topoTrackedVasScratch);
+                }
+                if (!dynSkip && depsHashOpt.has_value()) {
+                    const uint64_t depsHash = *depsHashOpt;
+                    const std::vector<uint64_t> trackedVasBatch = dp->topoTrackedVasScratch;
                     ID3D12PipelineState* vCs = e->fast.cs.Get();
                     ID3D12PipelineState* vGfx = e->fast.gfx.Get();
                     if (!vCs || !vGfx) {
                         g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
-                        return false;
+                        return fail("variant_unavailable_complete");
                     }
-                    const uint64_t psoKey = e->meshGroupId != 0 ? e->meshGroupId : e->layoutHash;
                     uint32_t cxT = 0, cyT = 0, czT = 0;
                     ComputeChunkDims(x, y, z, e->fast.maxGroups, cxT, cyT, czT);
                     if (cxT > 0 && cyT > 0 && czT > 0) {
-                        // Hotfix v0.10.8 (paridad Rust refresh_topo_retire):
-                        // sincroniza invalidaciones globales y drena entradas
-                        // retiradas cuyo fence por entrada ya completo.
                         RefreshTopoRetire(*dp);
                         ID3D12GraphicsCommandList* cl = static_cast<ID3D12GraphicsCommandList*>(self);
                         ID3D12CommandSignature* drawSigPtr = dp->drawIndexedSig.Get();
-                        const uint64_t depsHash = keyRes->hash;
                         const bool needCompact = !deps.noDegenerates;
-                        // Puerta estricta de admision (Cierre O4, paridad Rust):
-                        // estima el coste de TODOS los chunks (alloc_bytes + 256)
-                        // antes de crear recursos GPU; los pendientes nunca son
-                        // reclamables y solo evacuan activas completadas fuera de
-                        // touchedKeys. Si no cabe, fallback a FAST dinamico.
-                        uint64_t requiredBytes = 0ull;
-                        bool hasPotentialMiss = false;
-                        bool budgetPlanOk = true;
-                        std::vector<TopologyCacheKey> touchedKeys;
-                        touchedKeys.reserve(64);
-                        {
-                            bool stop = false;
-                            for (UINT oz = 0; oz < z && !stop; oz += czT) {
-                                for (UINT oy = 0; oy < y && !stop; oy += cyT) {
-                                    for (UINT ox = 0; ox < x; ox += cxT) {
-                                        const UINT nx = (std::min)(cxT, x - ox);
-                                        const UINT ny = (std::min)(cyT, y - oy);
-                                        const UINT nz = (std::min)(czT, z - oz);
-                                        const std::optional<TopoMissPlan> bplanOpt = PlanTopoMiss(
-                                            nx, ny, nz, e->fast.maxPrims, deps.maxVerts,
-                                            e->fast.maxGroups, e->fast.indexR16, needCompact);
-                                        if (!bplanOpt.has_value()) {
-                                            budgetPlanOk = false;
-                                            stop = true;
-                                            break;
-                                        }
-                                        const TopologyCacheKey bkey{psoKey, ox, oy, oz, nx, ny, nz, depsHash};
-                                        if (dp->topoCache.ContainsActive(bkey)) {
-                                            touchedKeys.push_back(bkey);
-                                            if (!dp->topoCache.ActiveIsTableIndependent(bkey)) {
-                                                hasPotentialMiss = true;
-                                            }
-                                        } else {
-                                            hasPotentialMiss = true;
-                                        }
-                                        const uint64_t chunkCost =
-                                            bplanOpt->allocBytes > ~0ull - 256ull
-                                                ? ~0ull
-                                                : bplanOpt->allocBytes + 256ull;
-                                        requiredBytes = requiredBytes > ~0ull - chunkCost
-                                                            ? ~0ull
-                                                            : requiredBytes + chunkCost;
+                        // Fase 1: all-hit estable (activa y table-independent).
+                        bool allStableHits = true;
+                        for (UINT bz = 0; bz < z && allStableHits; bz += czT) {
+                            for (UINT by = 0; by < y && allStableHits; by += cyT) {
+                                for (UINT bx = 0; bx < x; bx += cxT) {
+                                    const UINT bnx = (std::min)(cxT, x - bx);
+                                    const UINT bny = (std::min)(cyT, y - by);
+                                    const UINT bnz = (std::min)(czT, z - bz);
+                                    const TopologyCacheKey bkey{psoKey, bx, by, bz, bnx, bny, bnz, depsHash};
+                                    if (!dp->topoCache.ActiveIsTableIndependent(bkey)) {
+                                        allStableHits = false;
+                                        break;
                                     }
                                 }
                             }
                         }
-                        const bool budgetOk =
-                            budgetPlanOk && (!hasPotentialMiss ||
-                                             dp->topoCache.CanAdmitBatch(touchedKeys, requiredBytes));
+                        std::vector<std::optional<TopoMissPlan>> prePlans;
+                        bool preAnyActive = false;
+                        bool budgetPlanOk = true;
+                        uint64_t requiredBytes = 0ull;
+                        bool budgetOk = true;
+                        if (!allStableHits) {
+                            const uint64_t fx = (static_cast<uint64_t>(x) + cxT - 1u) / cxT;
+                            const uint64_t fy = (static_cast<uint64_t>(y) + cyT - 1u) / cyT;
+                            const uint64_t fz = (static_cast<uint64_t>(z) + czT - 1u) / czT;
+                            const uint64_t totalChunks =
+                                fx > UINT64_MAX / (fy ? fy : 1u)
+                                    ? UINT64_MAX
+                                    : (fy > UINT64_MAX / (fz ? fz : 1u) ? UINT64_MAX : fx * fy * fz);
+                            if (totalChunks > kMaxTopoBatchChunks) {
+                                budgetPlanOk = false;
+                                budgetOk = false;
+                            } else {
+                                prePlans.resize(static_cast<size_t>(totalChunks));
+                                std::vector<TopologyCacheKey> touched;
+                                touched.reserve(64);
+                                size_t chunkI = 0;
+                                bool planFailed = false;
+                                for (UINT bz = 0; bz < z && !planFailed; bz += czT) {
+                                    for (UINT by = 0; by < y && !planFailed; by += cyT) {
+                                        for (UINT bx = 0; bx < x; bx += cxT) {
+                                            const UINT bnx = (std::min)(cxT, x - bx);
+                                            const UINT bny = (std::min)(cyT, y - by);
+                                            const UINT bnz = (std::min)(czT, z - bz);
+                                            const TopologyCacheKey bkey{psoKey, bx, by, bz, bnx, bny, bnz, depsHash};
+                                            const std::optional<bool> hasTable =
+                                                dp->topoCache.ActiveHasTableDep(bkey);
+                                            if (hasTable.has_value()) {
+                                                preAnyActive = true;
+                                                touched.push_back(bkey);
+                                                if (!*hasTable) {
+                                                    ++chunkI;
+                                                    continue;
+                                                }
+                                            }
+                                            ++dp->topoPlanCalls;
+                                            const std::optional<TopoMissPlan> bplanOpt = PlanTopoMiss(
+                                                bnx, bny, bnz, e->fast.maxPrims, deps.maxVerts,
+                                                e->fast.maxGroups, e->fast.indexR16, needCompact);
+                                            if (!bplanOpt.has_value()) {
+                                                budgetPlanOk = false;
+                                                planFailed = true;
+                                                break;
+                                            }
+                                            if (chunkI < prePlans.size()) prePlans[chunkI] = bplanOpt;
+                                            const uint64_t chunkCost =
+                                                bplanOpt->allocBytes > ~0ull - 256ull
+                                                    ? ~0ull
+                                                    : bplanOpt->allocBytes + 256ull;
+                                            requiredBytes = requiredBytes > ~0ull - chunkCost
+                                                                ? ~0ull
+                                                                : requiredBytes + chunkCost;
+                                            ++chunkI;
+                                        }
+                                    }
+                                }
+                                if (budgetPlanOk) {
+                                    ++dp->topoCanAdmitCalls;
+                                    budgetOk = dp->topoCache.CanAdmitBatch(touched, requiredBytes);
+                                } else {
+                                    budgetOk = false;
+                                }
+                            }
+                        }
                         if (!budgetPlanOk) {
                             if (g_topoPlanSkipLog.Allow()) {
                                 Diag("warn",
@@ -7469,6 +8389,8 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                         }
                         bool handledAll = true;
                         bool emittedAny = false;
+                        bool anyHit = false;
+                        size_t topoChunkI = 0;
                         if (budgetOk) {
                         for (UINT oz = 0; oz < z && handledAll; oz += czT) {
                             for (UINT oy = 0; oy < y && handledAll; oy += cyT) {
@@ -7476,9 +8398,16 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     const UINT nx = (std::min)(cxT, x - ox);
                                     const UINT ny = (std::min)(cyT, y - oy);
                                     const UINT nz = (std::min)(czT, z - oz);
-                                    const std::optional<TopoMissPlan> planOpt = PlanTopoMiss(
-                                        nx, ny, nz, e->fast.maxPrims, deps.maxVerts, e->fast.maxGroups,
-                                        e->fast.indexR16, needCompact);
+                                    const size_t chunkIndex = topoChunkI++;
+                                    std::optional<TopoMissPlan> planOpt;
+                                    if (chunkIndex < prePlans.size() && prePlans[chunkIndex].has_value()) {
+                                        planOpt = prePlans[chunkIndex];
+                                    } else {
+                                        ++dp->topoPlanCalls;
+                                        planOpt = PlanTopoMiss(
+                                            nx, ny, nz, e->fast.maxPrims, deps.maxVerts,
+                                            e->fast.maxGroups, e->fast.indexR16, needCompact);
+                                    }
                                     if (!planOpt.has_value()) {
                                         if (g_topoPlanSkipLog.Allow()) {
                                             Diag("warn",
@@ -7603,6 +8532,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         if (sanitized.second) LogTopoResolvedClamped(resolved.value_or(0u), maxIdxU32);
                                         ops.drawIndexedInstanced(cl, drawCnt, 1, 0, 0, 0);
                                         emittedAny = true;
+                                        anyHit = true;
                                         s->noteTopoUsed(key, hitEntryId);
                                         dp->topoCache.MarkUsed(hitEntryId);
                                         // ExecuteCommandLists debe localizar el
@@ -7741,6 +8671,8 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                         ScratchSlotAlloc scratchAlloc{};
                                         if (!AllocClScratchItem(*dp, *s, true, usedIdxMiss,
                                                                 static_cast<uint64_t>(e->fast.idxRegion), 0ull,
+                                                                e->fast.compacted,
+                                                                static_cast<uint64_t>(e->fast.vertexBytes),
                                                                 scratchAlloc)) {
                                             handledAll = false;
                                             break;
@@ -7917,10 +8849,12 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                     newEntry.offVa = offVa;
                                     newEntry.resolvedIndexCount = resolvedCnt;
                                     newEntry.pendingRb = pendingRb;
-                                    const auto inserted = dp->topoCache.InsertOrDefer(
+                                    const bool staleTableInvalidated =
+                                        dp->topoCache.LastLookupInvalidatedTable();
+                                    const auto inserted = dp->topoCache.InsertOrDeferFresh(
                                         key, std::move(newEntry),
-                                        std::vector<uint64_t>(keyRes->trackedVas), deps.hasTableDep,
-                                        allocBytes + 256ull, CurrentInvSnapshot());
+                                        std::vector<uint64_t>(trackedVasBatch), deps.hasTableDep,
+                                        allocBytes + 256ull);
                                     // Insert activo arranca con pending_uses=0 y se
                                     // marca una vez aqui; un diferido (hold_retired)
                                     // ya lleva 1 uso sin sellar bajo su propio id.
@@ -7937,7 +8871,10 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                                             if (cap) {
                                                 const uint64_t seq =
                                                     g_topoCacheSeq.fetch_add(1, std::memory_order_relaxed) + 1;
-                                                msg += " seq=" + std::to_string(seq);
+                                                msg += " seq=" + std::to_string(seq) +
+                                                       " has_table_dep=" + (deps.hasTableDep ? "true" : "false") +
+                                                       " stale_invalidation=" +
+                                                       (staleTableInvalidated ? "true" : "false");
                                             }
                                             Diag("info", msg);
                                         }
@@ -7946,17 +8883,30 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                             }
                         }
                         }  // if (budgetOk)
+                        const TopoDynamicSig dynamicSig{depsHash, x, y, z, cxT, cyT, czT};
                         if (budgetOk) {
-                        if (handledAll) return true;
-                        if (emittedAny) {
-                            // Fallo tardio tras emitir >=1 chunk: NO caer a la ruta
-                            // generica (evita un segundo draw parcial).
-                            if (g_topoPartialLog.Allow()) {
-                                Diag("warn", "emu: DispatchMesh Tier-0 Indexed fallo parcial tras emitir chunks; "
-                                             "sin fallback (evita doble draw)");
+                            if (anyHit || allStableHits) {
+                                dp->topoCache.TopoDynamicRecordHit(psoKey);
+                                s->noteTopoHit();
+                            } else if (emittedAny) {
+                                dp->topoCache.TopoDynamicRecordAllMiss(psoKey, dynamicSig);
+                                s->noteTopoAllMiss();
                             }
-                            return true;
-                        }
+                            if (handledAll) {
+                                if (outReason) *outReason = "none";
+                                return true;
+                            }
+                            if (emittedAny) {
+                                if (g_topoPartialLog.Allow()) {
+                                    Diag("warn", "emu: DispatchMesh Tier-0 Indexed fallo parcial tras emitir chunks; "
+                                                 "sin fallback (evita doble draw)");
+                                }
+                                if (outReason) *outReason = "none";
+                                return true;
+                            }
+                        } else if (budgetPlanOk && !preAnyActive) {
+                            dp->topoCache.TopoDynamicRecordAllMiss(psoKey, dynamicSig);
+                            s->noteTopoAllMiss();
                         }
                     }
                 }
@@ -7966,13 +8916,13 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
         if (choice == VariantChoice::kNone) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipNoVariantLog.Allow()) Diag("warn", "emu: sin variante FAST/FALLBACK valida; draw saltado");
-            return false;
+            return fail("variant_none");
         }
         const VariantInfo& v = (choice == VariantChoice::kFast) ? e->fast : e->fallback;
         if (!v.cs || !v.gfx || v.maxGroups == 0 || v.maxPrims == 0) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipNoVariantLog.Allow()) Diag("warn", "emu: variante seleccionada incompleta; draw saltado");
-            return false;
+            return fail("variant_unavailable_complete");
         }
         // Hito 5B: la ruta compacted usa ExecuteIndirect(DRAW_INDEXED), que
         // requiere la firma interna del dispositivo.
@@ -7980,7 +8930,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipNoVariantLog.Allow())
                 Diag("warn", "emu: variante compacted sin drawIndexedSig; draw saltado");
-            return false;
+            return fail("device_scratch_missing");
         }
         // Hito 7 Fase 3: la ruta AS+MS requiere asCsPso, zeroBlob, firmas internas
         // y buffer asDispatchArgBuf.
@@ -7989,7 +8939,11 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_skipNoVariantLog.Allow())
                 Diag("warn", "emu: variante AS+MS incompleta; draw saltado");
-            return false;
+            return fail("as_resources_missing");
+        }
+        if (!dp->scratch || !dp->zeroBlob || !dp->drawIndexedSig) {
+            g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
+            return fail("device_scratch_missing");
         }
 
         uint32_t cx = 0, cy = 0, cz = 0;
@@ -8002,7 +8956,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
         }
         if (cx == 0 || cy == 0 || cz == 0) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return fail("zero_dispatch_dims");
         }
 
         // Fail-safe defensivo: DrawIndexedInstanced recibe IndexCountPerInstance
@@ -8027,7 +8981,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                 g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
                 if (g_drawCountOverflowLog.Allow())
                     Diag("warn", "emu: DrawIndexedInstanced excede 0xFFFFFFFF indices en un chunk; draw saltado");
-                return false;
+                return fail("chunk_overflow");
             }
         }
 
@@ -8077,7 +9031,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
         if (acceptedChunks == 0) {
             g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
             if (g_uploadFullLog.Allow()) Diag("warn", "emu: upload ring sin slots libres; draw saltado");
-            return false;
+            return fail("upload_ring_full");
         }
         if (g_dispatchVariantLog.Allow()) {
             uint64_t groups = 1;
@@ -8170,12 +9124,13 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
                         ScratchSlotAlloc slotAlloc{};
                         bool okAlloc = AllocClScratchItem(
                             *dp, *s, isFast, usedIdxBytes, static_cast<uint64_t>(v.idxRegion), usedVtxBytes,
-                            slotAlloc);
+                            v.compacted, static_cast<uint64_t>(v.vertexBytes), slotAlloc);
                         if (!okAlloc && !s->pendingDispatches.empty()) {
                             FlushPendingDispatchesLocked(cl, *s, *dp, ops);
                             okAlloc = AllocClScratchItem(
                                 *dp, *s, isFast, usedIdxBytes, static_cast<uint64_t>(v.idxRegion),
-                                usedVtxBytes, slotAlloc);
+                                usedVtxBytes, v.compacted, static_cast<uint64_t>(v.vertexBytes),
+                                slotAlloc);
                         }
                         if (!okAlloc) {
                             allQueued = false;
@@ -8241,6 +9196,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
 
                         s->pendingLastStateVer = s->stateVer;
                         s->pendingAllocs.push_back(slotAlloc);
+                        if (!isFast) s->emuPendingHasNonfastAlloc = true;
                         s->pendingDispatches.push_back(std::move(pd));
                         track::SetEmuActive(*s, true);
                         s->compute_state_dirty = true;
@@ -8267,7 +9223,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
             if (!EnsureClAsOwner(*dp, *s)) {
                 g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
                 if (g_skipNoVariantLog.Allow()) Diag("warn", "emu: AS scratch exclusivo ocupado por otra CL; draw saltado");
-                return false;
+                return fail("as_owner_busy");
             }
             scratchBaseOff = 0ull;
         } else {
@@ -8294,10 +9250,11 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
             ScratchSlotAlloc immediateAlloc{};
             const uint64_t usedIdxAtLeast256 = usedIdxBytes > 256ull ? usedIdxBytes : 256ull;
             if (!AllocClScratchItem(*dp, *s, isFast, usedIdxAtLeast256,
-                                    static_cast<uint64_t>(v.idxRegion), usedVtxBytes, immediateAlloc)) {
+                                    static_cast<uint64_t>(v.idxRegion), usedVtxBytes, v.compacted,
+                                    static_cast<uint64_t>(v.vertexBytes), immediateAlloc)) {
                 g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
                 if (g_skipNoVariantLog.Allow()) Diag("warn", "emu: scratch sin hueco para DispatchMesh; draw saltado");
-                return false;
+                return fail("scratch_alloc_failed");
             }
             scratchBaseOff = immediateAlloc.baseOffset;
         }
@@ -8316,7 +9273,7 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
         if (needRsOrArgs && e->gfxCbvShrink && !e->gfxCbvShrink->empty()) {
             const auto vas = UploadShrinkCbPlan(*dp, *s, ops, s->gfx, e->gfxParamMap.get(),
                                                 *e->gfxCbvShrink);
-            if (!vas.has_value()) return false;
+            if (!vas.has_value()) return fail("cbv_shrink_failed");
             shrinkVas = std::move(*vas);
         }
         track::SetEmuActive(*s, true);
@@ -8566,14 +9523,19 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
         // (f) Hito 7 Fase 1: restore perezoso (FlushEmuStateIfActive se ejecuta
         // antes del siguiente draw/dispatch/executeIndirect no-mesh del juego).
         s->emuScratchState = scratchState;
-        if (drawOmitted) return false;
+        if (drawOmitted) return fail("chunk_overflow");
         g_emulatedDispatches.fetch_add(1, std::memory_order_relaxed);
+        if (outReason) *outReason = "none";
         return true;
     } catch (...) {
         g_skippedDispatches.fetch_add(1, std::memory_order_relaxed);
         if (g_skipNoPsoLog.Allow()) Diag("warn", "emu: excepcion en DispatchMesh; draw saltado");
-        return false;
+        return fail("panic");
     }
+}
+
+bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z, const EmuClOps& ops) noexcept {
+    return HandleDispatchMeshReason(self, x, y, z, ops, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -8859,23 +9821,22 @@ ID3D12CommandSignature* GetOrCreateInternalSignature(EmuDevice& d, ID3D12Device*
     }
 }
 
-bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT maxCount, ID3D12Resource* args,
-                               UINT64 argsOff, ID3D12Resource* countBuf, UINT64 countOff,
-                               const EmuClOps& ops) noexcept {
-    auto skip = [](const char* why) -> bool {
+bool HandleExecuteIndirectMeshReason(ID3D12GraphicsCommandList6* self, void* sig, UINT maxCount,
+                                     ID3D12Resource* args, UINT64 argsOff, ID3D12Resource* countBuf,
+                                     UINT64 countOff, const EmuClOps& ops, const char** outReason) noexcept {
+    auto skip = [outReason](const char* why) -> bool {
         g_skippedIndirect.fetch_add(1, std::memory_order_relaxed);
+        g_indirectSkipCount.fetch_add(1, std::memory_order_relaxed);
+        if (outReason) *outReason = why ? why : "unspecified";
         if (g_indirectSkipLog.Allow()) {
             Diag("warn", std::string("emu: ExecuteIndirect(DISPATCH_MESH) omitido (") + (why ? why : "?") +
                              "); draw saltado");
         }
         return false;
     };
-    auto skipStr = [&skip](const std::string& why) -> bool { return skip(why.c_str()); };
+    if (outReason) *outReason = "none";
     try {
         if (!self) return skip("self nulo");
-        if (track::AnyPendingDispatches()) {
-            FlushPendingDispatches(static_cast<ID3D12GraphicsCommandList*>(self), ops);
-        }
         CommandSignatureLayout layout;
         const void* sigRoot = nullptr;
         if (!GetMeshCommandSignatureInfo(sig, &layout, &sigRoot)) return skip("firma no mesh");
@@ -8890,8 +9851,7 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
         if (argsDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return skip("argument buffer no es buffer");
         const IndirectBatchRange batchRange =
             ComputeIndirectBatchRange(argsOff, maxCount, layout.byteStride, argsDesc.Width);
-        if (!batchRange.ok)
-            return skipStr(std::string("argument buffer rango invalido: ") + (batchRange.reason ? batchRange.reason : "?"));
+        if (!batchRange.ok) return skip("argument buffer rango invalido");
         const uint64_t argsVA0 = static_cast<uint64_t>(args->GetGPUVirtualAddress());
         if (argsVA0 == 0) return skip("argument buffer sin GPU VA");
         D3D12_HEAP_TYPE argsHeap{};
@@ -8961,8 +9921,7 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             }
             const char* vr = ValidatePrefixArgsAgainstRootParams(
                 layout, pinfo.empty() ? nullptr : pinfo.data(), static_cast<uint32_t>(pinfo.size()));
-            if (std::strcmp(vr, "ok") != 0)
-                return skipStr(std::string("prefijos incompatibles con root signature: ") + (vr ? vr : "?"));
+            if (std::strcmp(vr, "ok") != 0) return skip("prefijos incompatibles con root signature");
         }
 
         EmuDevice* dp = static_cast<EmuDevice*>(s->emuDeviceCached);
@@ -8984,10 +9943,15 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             dp = d.get();
             s->emuDeviceCached = dp;
         }
-        std::unique_lock<std::mutex> recordLock(dp->recordMu);
+        std::unique_lock<AdaptiveMutex> recordLock(dp->recordMu);
         if (dp->multiQueueDisabled.load(std::memory_order_acquire)) {
             WarnMultiQueueOnce(*dp);
             return skip("multi-cola deshabilitado");
+        }
+        // Preservar orden estricto antes de ExecuteIndirect bajo el mismo
+        // recordMu (una sola adquisicion, paridad Rust engine.rs).
+        if (!s->pendingDispatches.empty()) {
+            FlushPendingDispatchesLocked(static_cast<ID3D12GraphicsCommandList*>(self), *s, *dp, ops);
         }
 
         VariantSelection sel;
@@ -9039,8 +10003,8 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                          "degradado a FALLBACK legacy non-compacted");
         }
         const VariantInfo& v = *vp;
-        if (!dp->scratch || dp->scratchVA == 0 || !dp->zeroBlob || dp->zeroVA == 0 || !dp->dispatchSig ||
-            !dp->drawIndexedSig) {
+        if (!dp->scratch || dp->scratchVA == 0 || !dp->zeroBlob || dp->zeroVA == 0 ||
+            dp->indirectMarkerVA == 0 || !dp->dispatchSig || !dp->drawIndexedSig) {
             return skip("recursos emu/command signatures internas no disponibles");
         }
         if (e->hasAs && (!e->asCsPso || !dp->asDispatchArgBuf)) return skip("variante AS+MS incompleta");
@@ -9085,7 +10049,7 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
         {
             std::lock_guard<std::mutex> ulk(dp->uploadMu);
             const uint64_t reserved = ReserveUploadSlotsLocked(*dp, *s, 1ull, ops);
-            if (reserved != 1ull) return skip("upload ring lleno");
+            if (reserved != 1ull) return skip("upload ring sin slot para estado ExecuteIndirect");
         }
 
         ID3D12GraphicsCommandList* cl = static_cast<ID3D12GraphicsCommandList*>(self);
@@ -9179,20 +10143,6 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             countSrvRestore.RestoreNow();
         }
 
-        // Sin count buffer y con prefijos: el loop copia prefijos desde el
-        // argument buffer del juego (COPY_SOURCE) y lo usa tambien como
-        // argument/count buffer (INDIRECT_ARGUMENT). En default/custom se
-        // combina el estado y se restaura al final; upload ya es GENERIC_READ.
-        ScopedTransitionRestore argsCopyRestore;
-        if (!countBuf && hasPrefix && argsHeap != D3D12_HEAP_TYPE_UPLOAD) {
-            const D3D12_RESOURCE_STATES combined =
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE;
-            const D3D12_RESOURCE_BARRIER tb =
-                MakeTransition(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, combined);
-            ops.resourceBarrier(cl, 1, &tb);
-            argsCopyRestore.Arm(cl, &ops, args, combined, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-        }
-
         ID3D12Resource* srcRes = countBuf ? dp->normBuf.Get() : args;
         const D3D12_GPU_VIRTUAL_ADDRESS srcVA = countBuf ? dp->normVA : argsVA0;
         const uint64_t srcBase = countBuf ? 0ull : argsOff;
@@ -9224,8 +10174,9 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             ScratchSlotAlloc eiAlloc{};
             const uint64_t usedIdxAtLeast256 = usedIdxBytes > 256ull ? usedIdxBytes : 256ull;
             if (!AllocClScratchItem(*dp, *s, eiIsFast, usedIdxAtLeast256,
-                                    static_cast<uint64_t>(v.idxRegion), usedVtxBytes, eiAlloc)) {
-                return skip("scratch sin hueco para ExecuteIndirect");
+                                    static_cast<uint64_t>(v.idxRegion), usedVtxBytes, v.compacted,
+                                    static_cast<uint64_t>(v.vertexBytes), eiAlloc)) {
+                return skip("scratch_alloc_failed");
             }
             eiScratchBase = eiAlloc.baseOffset;
         }
@@ -9249,6 +10200,17 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                                                 *e->gfxCbvShrink);
             if (!vas.has_value()) return skip("upload ring sin slot para CBV shrink");
             shrinkVas = std::move(*vas);
+        }
+        // v0.10.11: transicion combinada del argument buffer aplicada SOLO tras
+        // los pasos fallibles (evita filtrar estado en early-returns).
+        ScopedTransitionRestore argsReadRestore;
+        const std::optional<D3D12_RESOURCE_STATES> argsReadState =
+            IndirectArgsReadState(countBuf == nullptr, hasPrefix, argsHeap);
+        if (argsReadState.has_value() && *argsReadState != D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) {
+            const D3D12_RESOURCE_BARRIER tb =
+                MakeTransition(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, *argsReadState);
+            ops.resourceBarrier(cl, 1, &tb);
+            argsReadRestore.Arm(cl, &ops, args, *argsReadState, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         }
         track::SetEmuActive(*s, true);
         s->compute_state_dirty = true;
@@ -9301,13 +10263,8 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             s->emuBoundIbSize = v.idxRegion;
             s->emuBoundIbFmt = static_cast<uint32_t>(ibFmt);
         }
-        const UINT zeroOff[6] = {0, 0, 0, 0, 0, 0};
-
         // M1 (Hito 6): marcar scratch antes de la primera transicion del loop;
         // el estado es POR CL (s->emuScratchState) y termina en kScratchRead.
-
-
-
         const VariantChoice effectiveChoice =
             (vp == &e->fallback) ? VariantChoice::kFallback : sel.choice;
         for (UINT k = 0; k < maxCount; ++k) {
@@ -9316,6 +10273,12 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             // El shader convertido lee dimx/dimy/dimz en offset 0 de su SRV
             // emuArgs: apuntar al campo DISPATCH_MESH del record (meshOffset).
             const D3D12_GPU_VIRTUAL_ADDRESS meshVAk = argsVAk + layout.meshOffset;
+            const IndirectVariantBinding bind =
+                IndirectFastBinding(eiIsFast, dp->zeroVA, dp->indirectMarkerVA, scratchItemVa, meshVAk);
+            const UINT offBind[6] = {bind.off[0], bind.off[1], bind.off[2],
+                                     bind.off[3], bind.off[4], bind.off[5]};
+            const uint64_t offBindVa = bind.offVa;
+            const uint64_t gfxArgsVak = bind.gfxArgsVa;
 
             // M1/M2 (auditoria): reset GPU-side del DrawIndexed en
             // kDrawArgsOffset y, en compacted, del contador de grupos, antes de
@@ -9325,7 +10288,6 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                     MakeTransition(scratchRes, scratchState, D3D12_RESOURCE_STATE_COPY_DEST);
                 ops.resourceBarrier(cl, 1, &tb);
                 scratchState = D3D12_RESOURCE_STATE_COPY_DEST;
-
             }
             ops.copyBufferRegion(cl, scratchRes, eiScratchBase + kDrawArgsOffset, dp->zeroBlob.Get(), 0, 4);
             if (e->hasAs) {
@@ -9346,20 +10308,18 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                         MakeTransition(scratchRes, prev, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     ops.resourceBarrier(cl, 1, &tb);
                     scratchState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-
                 } else {
                     const D3D12_RESOURCE_BARRIER ub = MakeUavBarrier(scratchRes);
                     ops.resourceBarrier(cl, 1, &ub);
                 }
             }
             const bool needZeroOff = !s->emuBoundOffValid ||
-                                     std::memcmp(s->emuBoundOff, zeroOff, sizeof(zeroOff)) != 0;
-            const uint64_t zeroOffVa = dp->zeroVA;
+                                     std::memcmp(s->emuBoundOff, offBind, sizeof(offBind)) != 0;
             if (e->hasAs) {
                 ops.setPipelineState(cl, e->asCsPso.Get());
                 ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsCompute), meshVAk);
                 if (needZeroOff) {
-                    (void)BindComputeOffImpl(cl, ops, static_cast<UINT>(e->emuOffCompute), zeroOff, zeroOffVa,
+                    (void)BindComputeOffImpl(cl, ops, static_cast<UINT>(e->emuOffCompute), offBind, offBindVa,
                                              e->offIsCbv);
                 }
                 ops.executeIndirect(cl, csSig, 1, srcRes, offk, nullptr, 0);
@@ -9374,7 +10334,6 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                     }
                     ops.resourceBarrier(cl, nb, bars);
                     scratchState = D3D12_RESOURCE_STATE_COPY_SOURCE;
-
                     dp->asDispatchArgState = D3D12_RESOURCE_STATE_COPY_DEST;
                 }
                 ops.copyBufferRegion(cl, dp->asDispatchArgBuf.Get(), 0, scratchRes,
@@ -9387,7 +10346,6 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                                              D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                     ops.resourceBarrier(cl, 2, bars);
                     scratchState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-
                     dp->asDispatchArgState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
                 }
                 ops.setPipelineState(cl, v.cs.Get());
@@ -9397,7 +10355,7 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
                 ops.setPipelineState(cl, v.cs.Get());
                 ops.setComputeRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsCompute), meshVAk);
                 if (needZeroOff) {
-                    (void)BindComputeOffImpl(cl, ops, static_cast<UINT>(e->emuOffCompute), zeroOff, zeroOffVa,
+                    (void)BindComputeOffImpl(cl, ops, static_cast<UINT>(e->emuOffCompute), offBind, offBindVa,
                                              e->offIsCbv);
                 }
                 ops.executeIndirect(cl, csSig, 1, srcRes, offk, nullptr, 0);
@@ -9412,12 +10370,12 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
 
             }
             ops.setPipelineState(cl, v.gfx.Get());
-            ops.setGraphicsRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsGfx), meshVAk);
+            ops.setGraphicsRootShaderResourceView(cl, static_cast<UINT>(e->emuArgsGfx), gfxArgsVak);
             if (needZeroOff) {
-                (void)BindGraphicsOffImpl(cl, ops, static_cast<UINT>(e->emuOffGfx), zeroOff, zeroOffVa,
+                (void)BindGraphicsOffImpl(cl, ops, static_cast<UINT>(e->emuOffGfx), offBind, offBindVa,
                                           e->offIsCbv);
                 s->emuBoundOffValid = true;
-                std::memset(s->emuBoundOff, 0, sizeof(s->emuBoundOff));
+                std::memcpy(s->emuBoundOff, offBind, sizeof(offBind));
             }
             // Con prefijos en la command signature interna, ExecuteIndirect muta
             // los root args de compute/gfx en GPU: invalidar las caches delta
@@ -9486,18 +10444,26 @@ bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT
             }
         }
 
-        argsCopyRestore.RestoreNow();
+        argsReadRestore.RestoreNow();
 
         // Hotfix v0.10.9 (Bloque 2): cada iteracion termina en kEmuScratchRead.
         s->emuScratchState = scratchState;
-        // (c) Hito 7 Fase 1: restore perezoso via FlushEmuStateIfActive.
+        if (outReason) *outReason = "none";
         return true;
     } catch (...) {
         g_skippedIndirect.fetch_add(1, std::memory_order_relaxed);
+        g_indirectSkipCount.fetch_add(1, std::memory_order_relaxed);
+        if (outReason) *outReason = "panic";
         if (g_indirectSkipLog.Allow())
             Diag("warn", "emu: excepcion en ExecuteIndirect(DISPATCH_MESH); draw saltado");
         return false;
     }
+}
+
+bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT maxCount, ID3D12Resource* args,
+                               UINT64 argsOff, ID3D12Resource* countBuf, UINT64 countOff,
+                               const EmuClOps& ops) noexcept {
+    return HandleExecuteIndirectMeshReason(self, sig, maxCount, args, argsOff, countBuf, countOff, ops, nullptr);
 }
 
 #ifdef MESH_HYBRID_TEST_HOOK_API
@@ -9506,21 +10472,22 @@ std::vector<ScratchDebugRange> DebugScratchRanges(ID3D12Device* dev) noexcept {
     try {
         auto d = FindEmuDevice(static_cast<void*>(dev));
         if (!d) return out;
-        std::lock_guard<std::mutex> rl(d->recordMu);
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
         DrainScratchOwners(*d);
         for (const ScratchOwner& o : d->scratchOwners) {
-            for (const auto& r : o.ranges) {
-                if (r.first < r.second) {
+            if (o.ranges.IsEmpty()) continue;
+            o.ranges.ForEach([&](uint64_t lo, uint64_t hi) {
+                if (lo < hi) {
                     ScratchDebugRange dr;
                     dr.clId = o.ownerCl;
                     dr.kind = o.kind;
                     dr.base = o.base;
-                    dr.lo = r.first;
-                    dr.hi = r.second;
+                    dr.lo = lo;
+                    dr.hi = hi;
                     dr.fence = o.fence;
                     out.push_back(dr);
                 }
-            }
+            });
         }
     } catch (...) {
     }
@@ -9589,6 +10556,75 @@ VariantSelectionTest VariantSelectionCachedForTest(track::ClState& s, uint64_t p
     out.choice = static_cast<int32_t>(sel.choice);
     return out;
 }
+uint64_t DebugScratchTotalBytes(ID3D12Device* dev) noexcept {
+    try {
+        auto d = FindEmuDevice(static_cast<void*>(dev));
+        if (!d) return 0ull;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return d->scratchTotalBytes;
+    } catch (...) {
+        return 0ull;
+    }
+}
+uint32_t DebugScratchFastSlotCount(ID3D12Device* dev) noexcept {
+    try {
+        auto d = FindEmuDevice(static_cast<void*>(dev));
+        if (!d) return 0u;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return d->scratchFastSlotCount;
+    } catch (...) {
+        return 0u;
+    }
+}
+uint32_t DebugScratchFusionBatchCap(ID3D12Device* dev) noexcept {
+    try {
+        auto d = FindEmuDevice(static_cast<void*>(dev));
+        if (!d) return 0u;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return d->scratchRingSlots;
+    } catch (...) {
+        return 0u;
+    }
+}
+std::pair<uint64_t, uint64_t> DebugTopoCacheStats(ID3D12Device* dev) noexcept {
+    try {
+        auto d = FindEmuDevice(static_cast<void*>(dev));
+        if (!d) return {0ull, 0ull};
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return {d->topoCache.hits, d->topoCache.misses};
+    } catch (...) {
+        return {0ull, 0ull};
+    }
+}
+std::pair<uint64_t, uint64_t> DebugTopoPlanStats(ID3D12Device* dev) noexcept {
+    try {
+        auto d = FindEmuDevice(static_cast<void*>(dev));
+        if (!d) return {0ull, 0ull};
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return {d->topoPlanCalls, d->topoCanAdmitCalls};
+    } catch (...) {
+        return {0ull, 0ull};
+    }
+}
+uint64_t DebugTopoFenceQueries(ID3D12Device* dev) noexcept {
+    try {
+        auto d = FindEmuDevice(static_cast<void*>(dev));
+        if (!d) return 0ull;
+        return d->topoFenceQueries.load(std::memory_order_relaxed);
+    } catch (...) {
+        return 0ull;
+    }
+}
+void ResetTopoDynamicStateForTest(ID3D12Device* dev) noexcept {
+    try {
+        auto d = FindEmuDevice(static_cast<void*>(dev));
+        if (!d) return;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        d->topoCache.ResetDynamicDetectorForTest();
+    } catch (...) {
+    }
+}
+
 uint32_t DebugUploadRingReservedCount(ID3D12Device* dev) noexcept {
     try {
         auto d = FindEmuDevice(static_cast<void*>(dev));
@@ -9668,6 +10704,189 @@ void DebugDestroyEmuDeviceForTest(void* key) noexcept {
         }
         (void)removed;
     } catch (...) {
+    }
+}
+
+void DebugCreateScratchEmuDeviceForTest(void* key, uint64_t totalScratchBytes,
+                                        uint32_t fusionBatchCap) noexcept {
+    try {
+        if (!key || totalScratchBytes < kScratchItemMaxRel) return;
+        DevState& st = DevS();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.map.find(key) != st.map.end()) return;
+        auto d = std::make_shared<EmuDevice>();
+        d->key = key;
+        d->ok = true;
+        d->tried = true;
+        d->scratchTotalBytes = totalScratchBytes;
+        d->scratchBaseMax = ScratchPoolBaseMax(totalScratchBytes);
+        d->scratchFallbackStart = 0ull;
+        d->scratchFastSlotCount = ScratchPoolFastSlotCount(totalScratchBytes);
+        d->scratchRingSlots = fusionBatchCap ? fusionBatchCap : kScratchFusionBatchCap;
+        st.map.emplace(key, std::move(d));
+    } catch (...) {
+    }
+}
+
+void DebugPushScratchOwnerForTest(void* key, uint64_t ownerCl, uint64_t gen, uint8_t kind,
+                                  uint64_t base, uint32_t slotStart, uint32_t slotLen,
+                                  const ScratchByteRange* ranges, size_t rangeCount,
+                                  const ScratchByteRange* trash, size_t trashCount) noexcept {
+    try {
+        auto d = FindEmuDevice(key);
+        if (!d) return;
+        ScratchOwner o;
+        o.ownerCl = ownerCl;
+        o.gen = gen;
+        o.kind = kind;
+        o.base = base;
+        o.fence = 0ull;
+        o.slotStart = slotStart;
+        o.slotLen = slotLen;
+        for (size_t i = 0; i < rangeCount; ++i) {
+            if (ranges && ranges[i].lo < ranges[i].hi)
+                o.ranges.PushUnique(ranges[i].lo, ranges[i].hi);
+        }
+        for (size_t i = 0; i < trashCount; ++i) {
+            if (trash && trash[i].lo < trash[i].hi) o.trash.PushUnique(trash[i].lo, trash[i].hi);
+        }
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        PushScratchOwner(*d, std::move(o));
+    } catch (...) {
+    }
+}
+
+void DebugRemoveScratchOwnersForClForTest(void* key, uint64_t ownerCl) noexcept {
+    try {
+        auto d = FindEmuDevice(key);
+        if (!d) return;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        (void)RemoveScratchOwnersWhere(*d, [ownerCl](const ScratchOwner& o) noexcept {
+            return o.ownerCl == ownerCl;
+        });
+        uint32_t submitted = 0;
+        for (const ScratchOwner& o : d->scratchOwners) {
+            if (o.fence != 0ull) ++submitted;
+        }
+        d->scratchSubmittedOwners = submitted;
+    } catch (...) {
+    }
+}
+
+void DebugClearScratchOwnersForTest(void* key) noexcept {
+    try {
+        auto d = FindEmuDevice(key);
+        if (!d) return;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        (void)RemoveScratchOwnersWhere(*d, [](const ScratchOwner&) noexcept { return true; });
+        d->scratchSubmittedOwners = 0u;
+        d->scratchAsOwnerCount = 0u;
+        d->scratchLegacyFallbackOwnerCount = 0u;
+    } catch (...) {
+    }
+}
+
+size_t DebugScratchOwnerCountForTest(void* key) noexcept {
+    try {
+        auto d = FindEmuDevice(key);
+        if (!d) return 0u;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return d->scratchOwners.size();
+    } catch (...) {
+        return 0u;
+    }
+}
+
+size_t DebugScratchOwnerRangeCountForTest(void* key, uint64_t ownerCl, uint8_t kind) noexcept {
+    try {
+        auto d = FindEmuDevice(key);
+        if (!d) return 0u;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        for (const ScratchOwner& o : d->scratchOwners) {
+            if (o.ownerCl != ownerCl || o.kind != kind) continue;
+            size_t n = 0u;
+            o.ranges.ForEach([&](uint64_t, uint64_t) { ++n; });
+            return n;
+        }
+        return 0u;
+    } catch (...) {
+        return 0u;
+    }
+}
+
+bool DebugAllocClScratchItemForTest(void* devKey, void* cl, bool isFast, uint64_t usedIdx,
+                                    uint64_t idxRegion, uint64_t usedVtx, bool compacted,
+                                    uint64_t vertexBytes, ScratchSlotAlloc& out) noexcept {
+    try {
+        out = ScratchSlotAlloc{};
+        auto d = FindEmuDevice(devKey);
+        if (!d) return false;
+        auto s = track::FindClState(cl);
+        if (!s) return false;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return AllocClScratchItem(*d, *s, isFast, usedIdx, idxRegion, usedVtx, compacted, vertexBytes,
+                                  out);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool DebugScratchConflictsOtherForTest(void* devKey, uint64_t ownerCl,
+                                       const ScratchSlotAlloc& alloc) noexcept {
+    try {
+        auto d = FindEmuDevice(devKey);
+        if (!d) return false;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return ScratchAllocConflictsOwners(*d, ownerCl, alloc);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool DebugScratchConflictsForeignAsForTest(void* devKey, uint64_t ownerCl,
+                                           const ScratchSlotAlloc& alloc) noexcept {
+    try {
+        auto d = FindEmuDevice(devKey);
+        if (!d) return false;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return ScratchAllocConflictsForeignAs(*d, ownerCl, alloc);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool DebugHasForeignFastConflictOwnerForTest(void* devKey, uint64_t ownerCl) noexcept {
+    try {
+        auto d = FindEmuDevice(devKey);
+        if (!d) return false;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return HasForeignFastConflictOwner(*d, ownerCl);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool DebugScratchConflictsLegacyOrForeignForTest(void* devKey, uint64_t ownerCl,
+                                                 const ScratchSlotAlloc& alloc) noexcept {
+    try {
+        auto d = FindEmuDevice(devKey);
+        if (!d) return false;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return ScratchAllocConflictsLegacyOrForeign(*d, ownerCl, alloc, ~size_t{0});
+    } catch (...) {
+        return false;
+    }
+}
+
+bool DebugScratchExtensionConflictsForTest(void* devKey, uint64_t ownerCl, uint64_t oldEnd,
+                                           uint64_t newEnd) noexcept {
+    try {
+        auto d = FindEmuDevice(devKey);
+        if (!d) return false;
+        std::lock_guard<AdaptiveMutex> rl(d->recordMu);
+        return ScratchExtensionConflictsOwners(*d, ownerCl, ~size_t{0}, oldEnd, newEnd);
+    } catch (...) {
+        return false;
     }
 }
 

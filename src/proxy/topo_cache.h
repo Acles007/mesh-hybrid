@@ -44,8 +44,28 @@ inline constexpr uint32_t kMaxDispatchDim = 65535u;
 inline constexpr uint32_t kMaxComputeGroupsPerDim = 65535u;
 // Indices R16: el chunk completo debe caber en 0..=65535 (65536 valores).
 inline constexpr uint64_t kR16IndexLimit = 65536ull;
-// Capacidad maxima del scratch de indices/vertices (256 MiB, contrato DXIL).
-inline constexpr uint64_t kTopoScratchCapBytes = 256ull << 20;
+// Capacidad maxima del scratch de indices/vertices (48 MiB, contrato DXIL v0.10.12+).
+inline constexpr uint64_t kTopoScratchCapBytes = 48ull << 20;
+
+// v0.10.14: detector adaptativo de thrash / low-hit analysis budget / bypass CL.
+inline constexpr uint32_t TOPO_DYNAMIC_MISS_THRESHOLD = 4u;
+inline constexpr uint32_t TOPO_DYNAMIC_SAME_MISS_THRESHOLD = 2u;
+inline constexpr uint32_t TOPO_DYNAMIC_SKIP_COOLDOWN = 64u;
+inline constexpr size_t TOPO_DYNAMIC_MAX_PSOS = 4096u;
+inline constexpr uint64_t TOPO_LOW_HIT_ANALYSIS_BUDGET = 64ull;
+inline constexpr uint64_t TOPO_LOW_HIT_REPROBE_INTERVAL = 1024ull;
+inline constexpr uint32_t TOPO_CL_MISS_BYPASS_THRESHOLD = 4u;
+
+struct TopoDynamicSig {
+    uint64_t depsHash = 0;
+    uint32_t x = 0;
+    uint32_t y = 0;
+    uint32_t z = 0;
+    uint32_t cx = 0;
+    uint32_t cy = 0;
+    uint32_t cz = 0;
+    bool operator==(const TopoDynamicSig& o) const noexcept = default;
+};
 
 struct TopoMissPlan {
     uint64_t groups = 0;
@@ -141,6 +161,19 @@ struct TopoDepsKey {
 // si un CBV dependiente vive en heap UPLOAD (mutable por CPU sin tracking).
 std::optional<TopoDepsKey> BuildTopoDepsKey(const TopoDeps& deps, const track::BindState& bs,
                                             bool (*isUploadVa)(uint64_t)) noexcept;
+// v0.10.14: reutiliza trackedVas (sin allocs en hits de TopologyCache).
+std::optional<uint64_t> BuildTopoDepsKeyInto(const TopoDeps& deps, const track::BindState& bs,
+                                             bool (*isUploadVa)(uint64_t),
+                                             std::vector<uint64_t>& trackedVas) noexcept;
+
+// v0.10.14: pool global de MS DXBC + cache de analisis por ms_hash64.
+void RegisterMsDxbcForTopo(uint64_t msHash64, const uint8_t* data, size_t len) noexcept;
+bool TopoAnalysisIsCached(uint64_t msHash64) noexcept;
+void AnalyzeMsTopoForHash(uint64_t msHash64, std::optional<mh::dxil::StaticTopologyInfo>& outInfo,
+                          bool& outPerformed) noexcept;
+uint64_t DebugTopoAnalysisCalls() noexcept;
+void ResetTopoAnalysisStatsForTest() noexcept;
+size_t DebugTopoMsPoolLen() noexcept;
 
 // ---------------------------------------------------------------------------
 // Bus global de invalidacion (lo alimenta proxy.cpp)
@@ -152,6 +185,18 @@ bool IsUploadHeapVa(uint64_t va) noexcept;
 void NotifyResourceMutated(uintptr_t resPtr) noexcept;
 void NotifyDescriptorMutated() noexcept;
 void NotifyPsoReleased(uint64_t psoKey) noexcept;
+
+// v0.10.13/14: contadores de entradas activas y diagnostico del bus.
+uint64_t DebugTopoActiveEntries() noexcept;
+uint64_t DebugTopoActiveDirectEntries() noexcept;
+uint64_t DebugTopoInvQueuePushes() noexcept;
+uint64_t DebugTopoDynamicSkips() noexcept;
+uint64_t DebugTopoClBypassSkips() noexcept;
+void ResetTopoDynamicStatsForTest() noexcept;
+void NoteTopoDynamicSkip() noexcept;
+void NoteTopoClBypassSkip() noexcept;
+void TopoActiveEntryAdd(bool direct) noexcept;
+void TopoActiveEntrySub(bool direct) noexcept;
 
 struct InvSnapshot {
     uint64_t allGen = 0;
@@ -220,6 +265,73 @@ class TopoCacheStore {
         bool inserted = false;
     };
 
+    struct TopoPsoDynamicState {
+        bool hasLastSig = false;
+        TopoDynamicSig lastSig{};
+        uint32_t varyingMissStreak = 0;
+        uint32_t sameMissStreak = 0;
+        uint32_t skipRemaining = 0;
+        bool probing = false;
+    };
+
+    struct TopoDynamicDetector {
+        std::unordered_map<uint64_t, TopoPsoDynamicState> states;
+
+        bool ShouldSkip(uint64_t psoKey) noexcept {
+            if (states.empty()) return false;
+            auto it = states.find(psoKey);
+            if (it == states.end() || it->second.skipRemaining == 0) return false;
+            TopoPsoDynamicState& st = it->second;
+            --st.skipRemaining;
+            if (st.skipRemaining == 0) st.probing = true;
+            return true;
+        }
+        void RecordHit(uint64_t psoKey) noexcept {
+            if (!states.empty()) states.erase(psoKey);
+        }
+        bool RecordAllMiss(uint64_t psoKey, const TopoDynamicSig& sig) {
+            if (!states.count(psoKey) && states.size() >= TOPO_DYNAMIC_MAX_PSOS) states.clear();
+            TopoPsoDynamicState& st = states[psoKey];
+            if (st.probing) {
+                st.probing = false;
+                st.skipRemaining = TOPO_DYNAMIC_SKIP_COOLDOWN;
+                st.varyingMissStreak = 0;
+                st.sameMissStreak = 1;
+                st.lastSig = sig;
+                st.hasLastSig = true;
+                return true;
+            }
+            if (st.hasLastSig && st.lastSig == sig) {
+                st.varyingMissStreak = 0;
+                if (st.sameMissStreak != 0xFFFFFFFFu) ++st.sameMissStreak;
+            } else {
+                st.lastSig = sig;
+                st.hasLastSig = true;
+                if (st.varyingMissStreak != 0xFFFFFFFFu) ++st.varyingMissStreak;
+                st.sameMissStreak = 1;
+            }
+            if (st.varyingMissStreak >= TOPO_DYNAMIC_MISS_THRESHOLD ||
+                st.sameMissStreak >= TOPO_DYNAMIC_SAME_MISS_THRESHOLD) {
+                st.varyingMissStreak = 0;
+                st.sameMissStreak = 0;
+                st.skipRemaining = TOPO_DYNAMIC_SKIP_COOLDOWN;
+                st.probing = false;
+                return true;
+            }
+            return false;
+        }
+        void ClearPso(uint64_t psoKey) noexcept {
+            if (!states.empty()) states.erase(psoKey);
+        }
+        void ClearAll() noexcept {
+            if (!states.empty()) states.clear();
+        }
+    };
+
+    static bool EntryIsDirect(bool hasTableDep, const std::vector<uint64_t>& trackedVas) noexcept {
+        return !hasTableDep && !trackedVas.empty();
+    }
+
     std::unordered_map<TopologyCacheKey, Entry, TopologyCacheKeyHash> entries_;
     std::vector<PendingRelease> pendingRelease_;
     uint64_t nextId_ = 0;
@@ -232,6 +344,13 @@ class TopoCacheStore {
     uint64_t tick_ = 0;
     uint64_t seenAllGen_ = 0;
     uint64_t seenPendingSeq_ = 0;
+    uint64_t seenDescGen_ = 0;
+    uint64_t seenTableBufGen_ = 0;
+    uint64_t staleTableMisses_ = 0;
+    bool lastLookupInvalidatedTable_ = false;
+    TopoDynamicDetector topoDynamic_;
+    uint64_t lowHitNewAnalyses_ = 0;
+    uint64_t lowHitProbeDispatches_ = 0;
 
     uint64_t AllocId() noexcept {
         for (;;) {
@@ -256,6 +375,7 @@ class TopoCacheStore {
     bool RemoveActiveToPending(const TopologyCacheKey& key) {
         auto it = entries_.find(key);
         if (it == entries_.end()) return false;
+        TopoActiveEntrySub(EntryIsDirect(it->second.hasTableDep, it->second.trackedVas));
         const uint64_t id = it->second.id;
         const uint64_t byteSize = it->second.byteSize;
         const uint64_t lastUsedFence = it->second.lastUsedFence;
@@ -265,6 +385,16 @@ class TopoCacheStore {
         activeBytes_ = SatSub(activeBytes_, byteSize);
         RetireValue(id, std::move(value), byteSize, lastUsedFence, pendingUses);
         return true;
+    }
+
+    void InvalidateAllEntries() {
+        if (entries_.empty()) return;
+        const uint64_t n = static_cast<uint64_t>(entries_.size());
+        std::vector<TopologyCacheKey> keys;
+        keys.reserve(entries_.size());
+        for (const auto& kv : entries_) keys.push_back(kv.first);
+        for (const TopologyCacheKey& k : keys) (void)RemoveActiveToPending(k);
+        invalidations += n;
     }
 
 public:
@@ -277,6 +407,8 @@ public:
         maxBytes_ = maxBytes < kMinTopoEntryBytes ? kMinTopoEntryBytes : maxBytes;
         seenAllGen_ = topo_detail::LoadGlobalAllGen();
         seenPendingSeq_ = topo_detail::LoadGlobalPendingSeq();
+        seenDescGen_ = topo_detail::LoadGlobalDescGen();
+        seenTableBufGen_ = topo_detail::LoadGlobalTableBufGen();
     }
 
     TopoCacheStore(const TopoCacheStore&) = delete;
@@ -377,6 +509,54 @@ public:
         return true;
     }
 
+    // v0.10.13/14: diagnosticos y detector dinamico.
+    uint64_t StaleTableMisses() const noexcept { return staleTableMisses_; }
+    bool LastLookupInvalidatedTable() const noexcept { return lastLookupInvalidatedTable_; }
+    void ResetDynamicDetectorForTest() noexcept { topoDynamic_.ClearAll(); }
+    bool TopoDynamicShouldSkip(uint64_t psoKey) noexcept { return topoDynamic_.ShouldSkip(psoKey); }
+    void TopoDynamicRecordHit(uint64_t psoKey) noexcept { topoDynamic_.RecordHit(psoKey); }
+    uint64_t RetireActiveForPso(uint64_t psoKey) {
+        std::vector<TopologyCacheKey> keys;
+        for (const auto& kv : entries_) {
+            if (kv.first.psoKey == psoKey) keys.push_back(kv.first);
+        }
+        uint64_t count = 0;
+        for (const TopologyCacheKey& k : keys) {
+            if (RemoveActiveToPending(k)) ++count;
+        }
+        if (count != 0) invalidations += count;
+        return count;
+    }
+    void TopoDynamicRecordAllMiss(uint64_t psoKey, const TopoDynamicSig& sig) {
+        if (topoDynamic_.RecordAllMiss(psoKey, sig)) (void)RetireActiveForPso(psoKey);
+    }
+    bool LowHitNewAnalysisAllowed(bool analysisCached) noexcept {
+        if (analysisCached || hits != 0) return true;
+        if (lowHitNewAnalyses_ < TOPO_LOW_HIT_ANALYSIS_BUDGET) return true;
+        return LowHitProbeTick();
+    }
+    bool LowHitProbeDispatch() noexcept {
+        if (hits != 0) return true;
+        return LowHitProbeTick();
+    }
+    bool LowHitProbeTick() noexcept {
+        ++lowHitProbeDispatches_;
+        if (lowHitProbeDispatches_ >= TOPO_LOW_HIT_REPROBE_INTERVAL) {
+            lowHitProbeDispatches_ = 0;
+            return true;
+        }
+        return false;
+    }
+    void NoteLowHitNewAnalysis() noexcept {
+        if (hits == 0 && lowHitNewAnalyses_ != ~0ull) ++lowHitNewAnalyses_;
+    }
+    size_t TopoDynamicTrackedPsos() const noexcept { return topoDynamic_.states.size(); }
+    std::optional<bool> ActiveHasTableDep(const TopologyCacheKey& key) const noexcept {
+        auto it = entries_.find(key);
+        if (it == entries_.end()) return std::nullopt;
+        return it->second.hasTableDep;
+    }
+
     // Retiene un valor que no pudo insertarse (presion de presupuesto) pero
     // cuyos recursos GPU referencia la CL en grabacion. Devuelve el id nuevo;
     // la entrada queda pendiente con 1 uso sin sellar (fence UINT64_MAX).
@@ -417,6 +597,7 @@ public:
     void ClearPendingRelease() {
         pendingRelease_.clear();
         pendingBytes_ = 0;
+        topoDynamic_.ClearAll();
     }
 
     // Devuelve true si `key` esta actualmente en el mapa activo.
@@ -461,7 +642,26 @@ public:
         const uint64_t allGen = topo_detail::LoadGlobalAllGen();
         if (allGen != seenAllGen_) {
             seenAllGen_ = allGen;
-            InvalidateAll();
+            // Global invalidation retires entries but keeps the adaptive detector.
+            InvalidateAllEntries();
+        }
+        const uint64_t descGen = topo_detail::LoadGlobalDescGen();
+        const uint64_t tbGen = topo_detail::LoadGlobalTableBufGen();
+        if (descGen != seenDescGen_ || tbGen != seenTableBufGen_) {
+            seenDescGen_ = descGen;
+            seenTableBufGen_ = tbGen;
+            std::vector<TopologyCacheKey> stale;
+            for (const auto& kv : entries_) {
+                if (kv.second.hasTableDep &&
+                    (kv.second.createdDescGen != descGen || kv.second.createdTableBufGen != tbGen)) {
+                    stale.push_back(kv.first);
+                }
+            }
+            uint64_t count = 0;
+            for (const TopologyCacheKey& k : stale) {
+                if (RemoveActiveToPending(k)) ++count;
+            }
+            if (count != 0) invalidations += count;
         }
         const uint64_t seq = topo_detail::LoadGlobalPendingSeq();
         if (seq != seenPendingSeq_) {
@@ -472,22 +672,23 @@ public:
             for (const auto& r : ranges) InvalidateVaRange(r.first, r.second);
             for (uint64_t pk : psos) InvalidatePso(pk);
         }
-        // Re-chequear all_gen tras drenar rangos pendientes (una barrera global
-        // concurrente entre las dos cargas no puede dejar entradas validas).
+        // Re-chequear all_gen tras drenar rangos pendientes.
         const uint64_t allGenPost = topo_detail::LoadGlobalAllGen();
         if (allGenPost != seenAllGen_) {
             seenAllGen_ = allGenPost;
-            InvalidateAll();
+            InvalidateAllEntries();
         }
     }
 
     // Busca la entrada activa para `key` y devuelve (entry_id, valor mutable).
     std::pair<uint64_t, V*> GetMutWithId(const TopologyCacheKey& key) {
+        lastLookupInvalidatedTable_ = false;
         const uint64_t descGen = topo_detail::LoadGlobalDescGen();
         const uint64_t tbGen = topo_detail::LoadGlobalTableBufGen();
         auto it = entries_.find(key);
         if (it != entries_.end() && it->second.hasTableDep &&
             (it->second.createdDescGen != descGen || it->second.createdTableBufGen != tbGen)) {
+            TopoActiveEntrySub(EntryIsDirect(it->second.hasTableDep, it->second.trackedVas));
             const uint64_t id = it->second.id;
             const uint64_t byteSize = it->second.byteSize;
             const uint64_t lastUsedFence = it->second.lastUsedFence;
@@ -497,6 +698,8 @@ public:
             activeBytes_ = SatSub(activeBytes_, byteSize);
             ++invalidations;
             ++misses;
+            ++staleTableMisses_;
+            lastLookupInvalidatedTable_ = true;
             RetireValue(id, std::move(value), byteSize, lastUsedFence, pendingUses);
             return {0, nullptr};
         }
@@ -504,6 +707,8 @@ public:
             ++tick_;
             it->second.lastUsedTick = tick_;
             ++hits;
+            lowHitNewAnalyses_ = 0;
+            lowHitProbeDispatches_ = 0;
             return {it->second.id, &it->second.value};
         }
         ++misses;
@@ -516,17 +721,34 @@ public:
     // (pending_uses==0 y last_used_fence <= last_completed_fence); el resto es
     // un no-op conservador. Si `value` se rechaza no se mueve (el llamador
     // conserva su valor).
-    InsertOutcome InsertChecked(const TopologyCacheKey& key, V&& value, std::vector<uint64_t>&& trackedVas,
-                                bool hasTableDep, uint64_t byteSize, InvSnapshot inv) {
+    struct InsertResult {
+        bool ok = false;
+        uint64_t id = 0;
+        V value{};
+    };
+
+    InsertResult InsertCheckedCore(const TopologyCacheKey& key, V&& value, std::vector<uint64_t>&& trackedVas,
+                                   bool hasTableDep, uint64_t byteSize, const InvSnapshot& inv,
+                                   bool countsPrepublished) {
+        const bool direct = EntryIsDirect(hasTableDep, trackedVas);
+        if (!countsPrepublished) TopoActiveEntryAdd(direct);
+        InsertResult res = InsertCheckedInner(key, std::move(value), std::move(trackedVas), hasTableDep,
+                                              byteSize, inv);
+        if (!res.ok) TopoActiveEntrySub(direct);
+        return res;
+    }
+
+    InsertResult InsertCheckedInner(const TopologyCacheKey& key, V&& value,
+                                    std::vector<uint64_t>&& trackedVas, bool hasTableDep,
+                                    uint64_t byteSize, const InvSnapshot& inv) {
         const uint64_t cost = byteSize < kMinTopoEntryBytes ? kMinTopoEntryBytes : byteSize;
-        if (cost > maxBytes_) return InsertOutcome{};
+        if (cost > maxBytes_) return InsertResult{false, 0, std::move(value)};
         uint64_t active = activeBytes_;
         uint64_t pending = pendingBytes_;
 
-        // Reemplazar una key activa retira primero la instancia antigua; sigue
-        // contabilizada en el presupuesto pendiente hasta que su fence complete.
         auto oldIt = entries_.find(key);
         if (oldIt != entries_.end()) {
+            TopoActiveEntrySub(EntryIsDirect(oldIt->second.hasTableDep, oldIt->second.trackedVas));
             Entry& old = oldIt->second;
             active = SatSub(active, old.byteSize);
             pending = SatAdd(pending, old.byteSize);
@@ -542,11 +764,10 @@ public:
             pendingRelease_.push_back(std::move(pr));
         }
 
-        // Si los bytes pendientes solos no dejan hueco: no-op conservador.
         if (SatAdd(pending, cost) > maxBytes_) {
             activeBytes_ = active;
             pendingBytes_ = pending;
-            return InsertOutcome{};
+            return InsertResult{false, 0, std::move(value)};
         }
 
         if (SatAdd(SatAdd(active, pending), cost) > maxBytes_) {
@@ -575,13 +796,13 @@ public:
             if (freed < need) {
                 activeBytes_ = active;
                 pendingBytes_ = pending;
-                return InsertOutcome{};
+                return InsertResult{false, 0, std::move(value)};
             }
             for (const TopologyCacheKey& k : chosen) {
                 auto evIt = entries_.find(k);
                 if (evIt == entries_.end()) continue;
+                TopoActiveEntrySub(EntryIsDirect(evIt->second.hasTableDep, evIt->second.trackedVas));
                 const uint64_t sz = evIt->second.byteSize;
-                // Segura: sin usos pendientes y fence ya observado completado.
                 entries_.erase(evIt);
                 active = SatSub(active, sz);
                 ++evictions;
@@ -590,7 +811,7 @@ public:
         if (SatAdd(SatAdd(active, pending), cost) > maxBytes_) {
             activeBytes_ = active;
             pendingBytes_ = pending;
-            return InsertOutcome{};
+            return InsertResult{false, 0, std::move(value)};
         }
         ++tick_;
         const uint64_t id = AllocId();
@@ -608,19 +829,54 @@ public:
         e.lastUsedFence = 0;
         e.pendingUses = 0;
         entries_.emplace(key, std::move(e));
-        return InsertOutcome{id, true};
+        // Post-insert validation: reject/rollback if invalidation raced.
+        const InvSnapshot cur = CurrentInvSnapshot();
+        if (cur.allGen != inv.allGen || cur.descGen != inv.descGen ||
+            cur.tableBufGen != inv.tableBufGen) {
+            auto inserted = entries_.find(key);
+            if (inserted != entries_.end()) {
+                V rolled = std::move(inserted->second.value);
+                entries_.erase(inserted);
+                activeBytes_ = active;
+                pendingBytes_ = pending;
+                return InsertResult{false, 0, std::move(rolled)};
+            }
+        }
+        return InsertResult{true, id, V{}};
+    }
+
+    InsertOutcome InsertChecked(const TopologyCacheKey& key, V&& value, std::vector<uint64_t>&& trackedVas,
+                                bool hasTableDep, uint64_t byteSize, InvSnapshot inv) {
+        InsertResult r = InsertCheckedCore(key, std::move(value), std::move(trackedVas), hasTableDep,
+                                           byteSize, inv, false);
+        if (r.ok) return InsertOutcome{r.id, true};
+        return InsertOutcome{};
     }
 
     // Inserta o, si el presupuesto rechaza el slot activo, retiene via
     // HoldRetired con id fresco. Devuelve (entry_id, insertedActive):
     //  - true: activa pendiente_uses==0; el llamador debe MarkUsed(id).
     //  - false: retenida con 1 uso sin sellar ya contabilizado; NO MarkUsed.
+    std::pair<uint64_t, bool> InsertOrDeferFresh(const TopologyCacheKey& key, V&& value,
+                                                 std::vector<uint64_t>&& trackedVas, bool hasTableDep,
+                                                 uint64_t byteSize) {
+        const bool direct = EntryIsDirect(hasTableDep, trackedVas);
+        TopoActiveEntryAdd(direct);
+        const InvSnapshot inv = CurrentInvSnapshot();
+        InsertResult r = InsertCheckedCore(key, std::move(value), std::move(trackedVas), hasTableDep,
+                                           byteSize, inv, true);
+        if (r.ok) return {r.id, true};
+        const uint64_t id = HoldRetired(key, std::move(r.value), byteSize);
+        return {id, false};
+    }
+
     std::pair<uint64_t, bool> InsertOrDefer(const TopologyCacheKey& key, V&& value,
                                             std::vector<uint64_t>&& trackedVas, bool hasTableDep,
                                             uint64_t byteSize, InvSnapshot inv) {
-        InsertOutcome out = InsertChecked(key, std::move(value), std::move(trackedVas), hasTableDep, byteSize, inv);
-        if (out.inserted) return {out.id, true};
-        const uint64_t id = HoldRetired(key, std::move(value), byteSize);
+        InsertResult r = InsertCheckedCore(key, std::move(value), std::move(trackedVas), hasTableDep,
+                                           byteSize, inv, false);
+        if (r.ok) return {r.id, true};
+        const uint64_t id = HoldRetired(key, std::move(r.value), byteSize);
         return {id, false};
     }
 
@@ -652,6 +908,7 @@ public:
     }
 
     void InvalidatePso(uint64_t psoKey) {
+        topoDynamic_.ClearPso(psoKey);
         std::vector<TopologyCacheKey> hitKeys;
         for (const auto& kv : entries_) {
             if (kv.first.psoKey == psoKey) hitKeys.push_back(kv.first);
@@ -664,6 +921,7 @@ public:
     }
 
     void InvalidateAll() {
+        topoDynamic_.ClearAll();
         if (entries_.empty()) return;
         const uint64_t n = static_cast<uint64_t>(entries_.size());
         std::vector<TopologyCacheKey> keys;

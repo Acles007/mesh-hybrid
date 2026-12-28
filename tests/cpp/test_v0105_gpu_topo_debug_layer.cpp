@@ -746,6 +746,10 @@ int test_v0105_gpu_topo_debug_layer_main() {
 
             // 3) Hit + promocion pendingRb (fence completo drena pendientes) y
             //    evictions (varias claves distintas sin invalidar, presupuesto 1 MiB).
+            // v0.10.14+: los 6 misses consecutivos con misma firma entran en
+            // cooldown adaptativo global; se limpia el detector para validar la
+            // ruta de hit/promocion con este PSO.
+            mh::emu::ResetTopoDynamicStateForTest(dev);
             // El ultimo NotifyResourceMutated(0) del bucle anterior invalida al
             // sincronizar: el primer dispatch x=130 es miss; el segundo es hit
             // (pendingRb aun no enviado) y el siguiente tras submit promociona.

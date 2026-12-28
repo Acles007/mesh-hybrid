@@ -70,9 +70,9 @@ class TestHito7AsBundle(unittest.TestCase):
         checked = 0
         for sample in ("MeshletCull", "DynamicLOD"):
             base = ROOT / "build" / "samples_validation" / "run" / sample / "cache"
-            cache_dir = base / "translated" / "v11"
+            cache_dir = base / "translated" / "v11_cg14"
             if not cache_dir.exists():
-                cache_dir = base / "v11"
+                cache_dir = base / "v11_cg14"
             if not cache_dir.exists():
                 continue
             for bundle_dir in sorted(cache_dir.iterdir()):
@@ -98,8 +98,18 @@ class TestHito7AsBundle(unittest.TestCase):
                             parts.append(p.read_bytes())
                     self.assertEqual(compute_bundle_crc(raw, parts), m["bundle_crc32"])
                     checked += 1
-        # Si los samples ya se ejecutaron en este repo, debe haberse validado al menos 2 bundles AS.
-        if (ROOT / "build" / "samples_validation" / "run" / "MeshletCull" / "cache").exists():
+        # Si los samples ya se ejecutaron con la cache v11_cg14 en este repo,
+        # debe haberse validado al menos 2 bundles AS.
+        cg_dir = (
+            ROOT
+            / "build"
+            / "samples_validation"
+            / "run"
+            / "MeshletCull"
+            / "cache"
+            / "v11_cg14"
+        )
+        if cg_dir.exists():
             self.assertGreaterEqual(checked, 2)
 
 

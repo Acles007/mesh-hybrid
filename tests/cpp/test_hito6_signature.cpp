@@ -328,8 +328,8 @@ void TestAutoFastPolicy() {
 
 FastCheckInput MakeValidAutoFast() {
     using namespace mh::registry;
-    constexpr uint32_t kCap = 256u << 20;
-    constexpr uint32_t kDrawArgsOffset = 256u << 20;
+    constexpr uint32_t kCap = 48u << 20;
+    constexpr uint32_t kDrawArgsOffset = 48u << 20;
     constexpr uint32_t kArgsRegion = 64u * 1024u;
     constexpr uint32_t kTrashOffset = kCap + kArgsRegion;
     constexpr uint32_t kAvail = 1u << 0;
@@ -428,8 +428,8 @@ void TestAutoFastValidation() {
         f.fastIndexSize = 4;
         f.fastIndexR16 = false;
         f.fastCompacted = false;
-        f.fastMaxGroups = 177536;
-        f.fastIdxRegion = 177536u * 126u * 12u;  // 268434432 <= cap
+        f.fastMaxGroups = 33288;
+        f.fastIdxRegion = 33288u * 126u * 12u;  // 50331456 <= 48 MiB
         f.fastFlags = kAvail | kIndexOnly | kNanSanitized;
         Check(ValidateAutoFastVariant(f) == FastReject::kNone,
               "auto-FAST legacy R32 saneado sin entrada valido");
@@ -554,7 +554,7 @@ void TestAutoFastValidation() {
         f4.fastDrawArgsOffset = 0x1000;
         expectAuto(f4, FastReject::kMetaOffsetsMismatch, "auto-FAST rechaza draw_args_offset");
         FastCheckInput f5 = MakeValidAutoFast();
-        f5.fastTrashOffset = (256u << 20) + 256u;
+        f5.fastTrashOffset = (48u << 20) + 256u;
         expectAuto(f5, FastReject::kMetaOffsetsMismatch, "auto-FAST rechaza trash_offset");
     }
 }

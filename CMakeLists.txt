@@ -1,10 +1,17 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(mesh_hybrid
-    VERSION 0.1.0
+    VERSION 0.10.8
     DESCRIPTION "Proxy híbrido D3D12 (MeshEmu + SCSKiller + MeshGroupID)"
     LANGUAGES CXX
 )
+
+# CRT estatica (/MT en Release, /MTd en Debug) para todos los targets C++
+# enlazados entre si: elimina imports MSVCP140/VCRUNTIME140/api-ms-win-crt-*.
+# CMP0091 se activa por defecto con cmake_minimum_required >= 3.15.
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 # ------------------------------------------------------------------------------
 # Validaciones de plataforma (Windows x64 + C++20)
@@ -249,7 +256,6 @@ if(MESH_HYBRID_BUILD_PROXY AND PROXY_SOURCES)
     target_link_libraries(d3d12_proxy PRIVATE
         mesh_hybrid_options
         mesh_registry_headers
-        dxgi
         dxguid
         shlwapi
     )
@@ -313,8 +319,6 @@ if(MESH_HYBRID_BUILD_WARMER AND WARMER_SOURCES)
     target_link_libraries(mesh_warmer PRIVATE
         mesh_hybrid_options
         mesh_registry_headers
-        d3d12
-        dxgi
         dxguid
     )
     if(MESH_HYBRID_HAS_DXC)
@@ -438,6 +442,26 @@ if(MESH_HYBRID_BUILD_TESTS)
                  COMMAND mesh_registry_tests --gpu-v0109-as-non-as-same-cl)
         add_test(NAME gpu_v0109_tier0_upload_reset_debug_layer
                  COMMAND mesh_registry_tests --gpu-v0109-tier0-upload-reset)
+        add_test(NAME gpu_v01014_topo_auto_jason_parity_debug_layer
+                 COMMAND mesh_registry_tests --gpu-v01014-topo-auto-parity)
+        add_test(NAME gpu_v01015_wave_blocker_fallback_debug_layer
+                 COMMAND mesh_registry_tests --gpu-v01015-wave-blocker)
+        add_test(NAME gpu_v01015_zprepass_attr_parity_debug_layer
+                 COMMAND mesh_registry_tests --gpu-v01015-zprepass-attr-parity)
+        add_test(NAME gpu_v01015_indirect_fusion_recycle_debug_layer
+                 COMMAND mesh_registry_tests --gpu-v01015-indirect-fusion-recycle)
+        add_test(NAME gpu_v01016_fallback_pso_linkage_debug_layer
+                 COMMAND mesh_registry_tests --gpu-v01016-pso-linkage)
+        add_test(NAME gpu_v01016_fallback_mass_draws_multi_cl_debug_layer
+                 COMMAND mesh_registry_tests --gpu-v01016-fallback-mass-draws)
+        set_tests_properties(
+            gpu_v01014_topo_auto_jason_parity_debug_layer
+            gpu_v01015_wave_blocker_fallback_debug_layer
+            gpu_v01015_zprepass_attr_parity_debug_layer
+            gpu_v01015_indirect_fusion_recycle_debug_layer
+            gpu_v01016_fallback_pso_linkage_debug_layer
+            gpu_v01016_fallback_mass_draws_multi_cl_debug_layer
+            PROPERTIES TIMEOUT 900)
         add_test(NAME mesh_v0109_cpu_prep_microbench
                  COMMAND mesh_registry_tests --cpu-microbench)
         add_test(NAME mesh_warmer_debug_smoke COMMAND mesh_registry_tests --warmer-debug-smoke)

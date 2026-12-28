@@ -14,6 +14,7 @@
 #include <system_error>
 #include <thread>
 
+#include "../dxil/dxil_converter.h"
 #include "sha256.h"
 
 namespace mh::warmer {
@@ -368,12 +369,25 @@ bool ParseLayoutHashDirName(const std::string& name, uint64_t& out) noexcept {
     return true;
 }
 
-std::vector<DiscoveredBundle> DiscoverBundles(const std::wstring& cacheRoot, uint32_t convertAbi) {
+bool ParseBundleDirName(const std::string& name, uint64_t& outHash, bool& outPacked) noexcept {
+    const std::string suffix = "_np";
+    if (name.size() > suffix.size() &&
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        if (!ParseLayoutHashDirName(name.substr(0, name.size() - suffix.size()), outHash)) return false;
+        outPacked = false;
+        return true;
+    }
+    if (!ParseLayoutHashDirName(name, outHash)) return false;
+    outPacked = true;
+    return true;
+}
+
+std::vector<DiscoveredBundle> DiscoverBundles(const std::wstring& cacheRoot) {
     std::vector<DiscoveredBundle> out;
     try {
         if (cacheRoot.empty()) return out;
-        const std::filesystem::path base =
-            std::filesystem::path(cacheRoot) / (L"v" + std::to_wstring(convertAbi));
+        const std::wstring dir = mh::dxil::DxilCacheDir(cacheRoot);
+        const std::filesystem::path base = std::filesystem::path(dir);
         std::error_code ec;
         if (!std::filesystem::is_directory(base, ec) || ec) return out;
         for (std::filesystem::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
@@ -382,8 +396,11 @@ std::vector<DiscoveredBundle> DiscoverBundles(const std::wstring& cacheRoot, uin
             DiscoveredBundle d;
             d.dirPath = it->path().wstring();
             d.dirName = PathToUtf8(it->path().filename());
-            d.nameValid = ParseLayoutHashDirName(d.dirName, d.layoutHash);
-            if (!d.nameValid) d.layoutHash = 0;
+            d.nameValid = ParseBundleDirName(d.dirName, d.layoutHash, d.packedAttr);
+            if (!d.nameValid) {
+                d.layoutHash = 0;
+                d.packedAttr = false;
+            }
             out.push_back(std::move(d));
         }
         std::sort(out.begin(), out.end(), [](const DiscoveredBundle& a, const DiscoveredBundle& b) {
@@ -453,13 +470,13 @@ std::vector<std::wstring> BuildCacheRootCandidates(const std::wstring& exeDir, c
     return out;
 }
 
-std::wstring DiscoverCacheRoot(const std::vector<std::wstring>& candidates, uint32_t convertAbi,
+std::wstring DiscoverCacheRoot(const std::vector<std::wstring>& candidates,
                                bool* hasBundlesOut) noexcept {
     if (hasBundlesOut) *hasBundlesOut = false;
     try {
         for (const std::wstring& c : candidates) {
             if (!DirExistsPathW(c)) continue;
-            const std::vector<DiscoveredBundle> bundles = DiscoverBundles(c, convertAbi);
+            const std::vector<DiscoveredBundle> bundles = DiscoverBundles(c);
             if (!bundles.empty()) {
                 if (hasBundlesOut) *hasBundlesOut = true;
                 return c;

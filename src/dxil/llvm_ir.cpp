@@ -3,7 +3,7 @@
 //   - lower_native16 (obligatorio en mesh shaders; limpia flag 0x20; error si
 //     quedan usos de half/i16 no soportados)
 //   - vs_mode_blocker / convert_ms_to_vs / convert_ms / gen_vs / check_linkage
-//   - plan_layout / scratch layout (kScratchCap 256 MiB, DRAW_ARGS, TRASH)
+//   - plan_layout / scratch layout (kScratchCap 48 MiB, DRAW_ARGS, TRASH)
 //   - saneamiento NaN/Inf en todo storeVertexOutput/storeOutput f32:
 //     (bitcast->i32 & 0x7F800000) == 0x7F800000 => 0.0f; para SV_Position si
 //     cualquier componente es no finito se fuerzan todos los presentes a 0.0f.
@@ -24,7 +24,7 @@ namespace mh::dxil::ir {
 namespace {
 
 constexpr long long EMU_SPACE = 999;
-constexpr long long SCRATCH_CAP = 256LL << 20;
+constexpr long long SCRATCH_CAP = 48LL << 20;
 constexpr long long DRAW_ARGS = SCRATCH_CAP;
 // Hito 5B (ABI 11): region de argumentos indirectos por grupo.
 constexpr long long DRAW_ARGS_REGION_BYTES = 64LL * 1024;
@@ -32,6 +32,9 @@ constexpr long long INDIRECT_DRAW_ARG_STRIDE = 20;
 constexpr long long INDIRECT_COUNT_RESERVE_BYTES = 256;
 constexpr long long MAX_FAST_GROUPS =
     (DRAW_ARGS_REGION_BYTES - INDIRECT_COUNT_RESERVE_BYTES) / INDIRECT_DRAW_ARG_STRIDE;  // 3264
+// v0.10.12: registro compartido de 32 B escrito por el CS index-only.
+constexpr long long EMU_VS_PARAMS_OFFSET =
+    DRAW_ARGS + MAX_FAST_GROUPS * INDIRECT_DRAW_ARG_STRIDE;  // 0x0300FF00
 constexpr long long INDIRECT_COUNT_OFFSET = DRAW_ARGS + DRAW_ARGS_REGION_BYTES - 16;
 constexpr long long TRASH = SCRATCH_CAP + DRAW_ARGS_REGION_BYTES;
 // Hito 7 Fase 3: region AS dentro del mismo scratch u0/t0 (space 999).
@@ -51,10 +54,16 @@ const char* const kSystemGeneratedPsInputs[8] = {
     "SV_PrimitiveID", "SV_SampleIndex", "SV_IsFrontFace", "SV_Coverage",
     "SV_InnerCoverage", "SV_Barycentrics", "SV_ViewID", "SV_ShadingRate"};
 
-bool IsSystemGeneratedPsInput(const std::string& name) {
-    for (const char* s : kSystemGeneratedPsInputs)
-        if (name == s) return true;
-    return false;
+bool EqualsIgnoreCaseAscii(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
 }
 
 std::string Upper(std::string s) {
@@ -131,17 +140,6 @@ long long ParseInt(const std::string& item) {
     }
 }
 
-long long Gcd(long long a, long long b) {
-    if (a < 0) a = -a;
-    if (b < 0) b = -b;
-    while (b != 0) {
-        long long t = a % b;
-        a = b;
-        b = t;
-    }
-    return a;
-}
-
 // ---------------------------------------------------------------------------
 // Module LLVM text
 // ---------------------------------------------------------------------------
@@ -169,7 +167,9 @@ struct Module {
                 if (i > 1 && ln.compare(i, 3, " = ") == 0) {
                     try {
                         long long id = std::stoll(ln.substr(1, i - 1));
-                        md[id] = ln.substr(i + 3);
+                        std::string body = ln.substr(i + 3);
+                        while (!body.empty() && body.back() == '\r') body.pop_back();
+                        md[id] = std::move(body);
                     } catch (...) {
                     }
                 }
@@ -181,7 +181,9 @@ struct Module {
 
     std::optional<std::string> named_md(const std::string& name) const {
         const std::string prefix = "!" + name + " = !{";
-        for (const std::string& ln : lines) {
+        for (const std::string& lnRaw : lines) {
+            std::string ln = lnRaw;
+            while (!ln.empty() && ln.back() == '\r') ln.pop_back();
             if (ln.size() >= prefix.size() + 1 && StartsWith(ln, prefix) && EndsWith(ln, "}"))
                 return ln.substr(prefix.size(), ln.size() - prefix.size() - 1);
         }
@@ -475,12 +477,12 @@ struct GroupOffsetResult {
 GroupOffsetResult AddGroupOffset(Module& m, std::vector<std::string>& res, bool legacy_handles) {
     EnsureType(m, "%dx.types.Handle", "{ i8* }");
     EnsureType(m, "%dx.types.CBufRet.i32", "{ i32, i32, i32, i32 }");
-    EnsureType(m, "%struct.EmuGroupOffset", "{ <3 x i32> }");
+    EnsureType(m, "%struct.EmuGroupOffset", "{ <4 x i32> }");
     auto lst = ListOf(m, res[2]);
     const long long cbvId = static_cast<long long>(lst.size());
     long long nid = m.add_md("!{i32 " + std::to_string(lst.size()) +
                              ", %struct.EmuGroupOffset* undef, !\"\", i32 " + std::to_string(EMU_SPACE) +
-                             ", i32 0, i32 1, i32 12, null}");
+                             ", i32 0, i32 1, i32 16, null}");
     lst.push_back("!" + std::to_string(nid));
     res[2] = "!" + std::to_string(m.add_md("!{" + Join(lst, ", ") + "}"));
     long long ro = AttrGroup(m, "nounwind readonly");
@@ -499,7 +501,7 @@ GroupOffsetResult AddGroupOffset(Module& m, std::vector<std::string>& res, bool 
         out += "  %emu.hc = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind "
                "{ i32 0, i32 0, i32 " + std::to_string(EMU_SPACE) + ", i8 2 }, i32 0, i1 false)\n";
         out += "  %emu.cb = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.hc, "
-               "%dx.types.ResourceProperties { i32 13, i32 12 })\n";
+               "%dx.types.ResourceProperties { i32 13, i32 16 })\n";
     }
     out += "  %emu.o = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle "
            "%emu.cb, i32 0)\n";
@@ -638,6 +640,12 @@ std::pair<std::map<long long, long long>, long long> PlanLayout(const std::vecto
 }
 
 }  // namespace
+
+bool IsSystemGeneratedPsInput(const std::string& name) {
+    for (const char* s : kSystemGeneratedPsInputs)
+        if (EqualsIgnoreCaseAscii(name, s)) return true;
+    return false;
+}
 
 bool IsCompressibleAttr(const SigElem& e) {
     return !StartsWith(Upper(e.name), "SV_") && e.comp == 9 && e.interp != 1 && e.rows == 1;
@@ -849,6 +857,7 @@ bool ParseMdDefLine(const std::string& line, long long& id, std::string& body) {
     }
     if (line.compare(i, 3, " = ") != 0) return false;
     body = line.substr(i + 3);
+    while (!body.empty() && body.back() == '\r') body.pop_back();
     return true;
 }
 
@@ -1871,29 +1880,42 @@ std::optional<std::string> VsModeBlocker(const std::string& ms_ll_raw) {
     }
     if (ei.sig.size() > 2 && ei.sig[2] != "null") return "per-primitive outputs";
     if (ms_ll.find("addrspace(3)") != std::string::npos) return "groupshared memory";
-    {
-        static const std::regex re_bar(R"(call [^@]*@dx\.op\.(barrier|wave\w*|quad\w*)\.?)");
-        if (std::regex_search(ms_ll, re_bar)) return "barrier or wave/quad op";
-    }
-    {
-        static const std::regex re_uav(R"(call [^@]*@dx\.op\.(bufferStore|rawBufferStore|textureStore\w*|atomic\w+|bufferUpdateCounter))");
-        if (std::regex_search(ms_ll, re_uav)) return "UAV writes";
-    }
+    if (ms_ll.find("@dx.op.barrier") != std::string::npos ||
+        ms_ll.find("@dx.op.wave") != std::string::npos ||
+        ms_ll.find("@dx.op.quad") != std::string::npos)
+        return "barrier or wave/quad op";
+    if (ms_ll.find("@dx.op.bufferStore") != std::string::npos ||
+        ms_ll.find("@dx.op.rawBufferStore") != std::string::npos ||
+        ms_ll.find("@dx.op.textureStore") != std::string::npos ||
+        ms_ll.find("@dx.op.atomic") != std::string::npos ||
+        ms_ll.find("@dx.op.bufferUpdateCounter") != std::string::npos)
+        return "UAV writes";
     if (ms_ll.find("@dx.op.getMeshPayload") != std::string::npos) return "payload";
     std::unordered_set<std::string> tids;
-    {
-        static const std::regex re_tid1(R"((%[\w.]+) = call i32 @dx\.op\.threadIdInGroup\.i32\(i32 95, i32 0\))");
-        static const std::regex re_tid2(R"((%[\w.]+) = call i32 @dx\.op\.flattenedThreadIdInGroup\.i32\(i32 96\))");
-        for (std::sregex_iterator it(ms_ll.begin(), ms_ll.end(), re_tid1), end; it != end; ++it)
-            tids.insert((*it)[1].str());
-        for (std::sregex_iterator it(ms_ll.begin(), ms_ll.end(), re_tid2), end; it != end; ++it)
-            tids.insert((*it)[1].str());
-    }
     std::vector<std::string> vis;
-    {
-        static const std::regex re_vis(R"(@dx\.op\.storeVertexOutput\.\w+\(i32 171, [^)]*, i32 (%[\w.]+|\d+)\))");
-        for (std::sregex_iterator it(ms_ll.begin(), ms_ll.end(), re_vis), end; it != end; ++it)
-            vis.push_back((*it)[1].str());
+    static const std::regex re_vis(
+        R"(^\s*call void @dx\.op\.storeVertexOutput\.\w+\(i32 171, [^)]*, i32 (%[\w.]+|\d+)\)$)");
+    size_t pos = 0;
+    while (pos <= ms_ll.size()) {
+        const size_t nl = ms_ll.find('\n', pos);
+        const std::string raw = Trim(ms_ll.substr(
+            pos, nl == std::string::npos ? std::string::npos : nl - pos));
+        const size_t semi = raw.find(';');
+        const std::string ln = Trim(semi == std::string::npos ? raw : raw.substr(0, semi));
+        const std::string delim = " = call i32 @dx.op.";
+        const size_t dpos = ln.find(delim);
+        if (dpos != std::string::npos) {
+            const std::string lhs = ln.substr(0, dpos);
+            const std::string rhs = ln.substr(dpos + delim.size());
+            if (rhs == "threadIdInGroup.i32(i32 95, i32 0)" ||
+                rhs == "flattenedThreadIdInGroup.i32(i32 96)") {
+                tids.insert(lhs);
+            }
+        }
+        std::smatch vm;
+        if (std::regex_match(ln, vm, re_vis)) vis.push_back(Trim(vm[1].str()));
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
     }
     if (vis.empty()) return "vertex outputs not indexed by the thread id";
     for (const std::string& v : vis)
@@ -1918,6 +1940,119 @@ bool CountsCanExceedPrims(const std::string& ms_ll_raw, long long bound_prims, l
     }
     return false;
 }
+
+namespace {
+
+// v0.10.11: indice lineal de grupo con saturacion por pasos (intermedios i64
+// si max_groups > 65535) y %emu.ok = g < max_groups. Evita que dimensiones
+// indirectas hostiles envuelvan g a un valor valido en rango.
+void EmitGroupIndexSaturating(std::vector<std::string>& out, long long max_groups) {
+    const std::pair<const char*, const char*> clamp_list[5] = {
+        {"gx2", "%emu.gx"}, {"gy2", "%emu.gy"}, {"gz2", "%emu.gz"},
+        {"dx2", "%emu.dimx"}, {"dy2", "%emu.dimy"}};
+    for (const auto& item : clamp_list) {
+        out.push_back(std::string("  %emu.") + item.first + "c = icmp ult i32 " + item.second + ", " +
+                      std::to_string(max_groups));
+        out.push_back(std::string("  %emu.") + item.first + " = select i1 %emu." + item.first + "c, i32 " +
+                      item.second + ", i32 " + std::to_string(max_groups));
+    }
+    if (max_groups <= 65535) {
+        out.push_back("  %emu.l0 = mul i32 %emu.gz2, %emu.dy2");
+        out.push_back("  %emu.l1a = add i32 %emu.l0, %emu.gy2");
+        out.push_back("  %emu.l1c = icmp ult i32 %emu.l1a, " + std::to_string(max_groups));
+        out.push_back("  %emu.l1 = select i1 %emu.l1c, i32 %emu.l1a, i32 " + std::to_string(max_groups));
+        out.push_back("  %emu.l2a = mul i32 %emu.l1, %emu.dx2");
+        out.push_back("  %emu.l2b = add i32 %emu.l2a, %emu.gx2");
+        out.push_back("  %emu.gc = icmp ult i32 %emu.l2b, " + std::to_string(max_groups));
+        out.push_back("  %emu.g = select i1 %emu.gc, i32 %emu.l2b, i32 " + std::to_string(max_groups));
+        out.push_back("  %emu.ok = icmp ult i32 %emu.g, " + std::to_string(max_groups));
+    } else {
+        out.push_back("  %emu.gz64 = zext i32 %emu.gz2 to i64");
+        out.push_back("  %emu.dy64 = zext i32 %emu.dy2 to i64");
+        out.push_back("  %emu.l0 = mul i64 %emu.gz64, %emu.dy64");
+        out.push_back("  %emu.gy64 = zext i32 %emu.gy2 to i64");
+        out.push_back("  %emu.l1a = add i64 %emu.l0, %emu.gy64");
+        out.push_back("  %emu.l1c = icmp ult i64 %emu.l1a, " + std::to_string(max_groups));
+        out.push_back("  %emu.l1 = select i1 %emu.l1c, i64 %emu.l1a, i64 " + std::to_string(max_groups));
+        out.push_back("  %emu.dx64 = zext i32 %emu.dx2 to i64");
+        out.push_back("  %emu.l2a = mul i64 %emu.l1, %emu.dx64");
+        out.push_back("  %emu.gx64 = zext i32 %emu.gx2 to i64");
+        out.push_back("  %emu.l2b = add i64 %emu.l2a, %emu.gx64");
+        out.push_back("  %emu.gc = icmp ult i64 %emu.l2b, " + std::to_string(max_groups));
+        out.push_back("  %emu.g64 = select i1 %emu.gc, i64 %emu.l2b, i64 " + std::to_string(max_groups));
+        out.push_back("  %emu.g = trunc i64 %emu.g64 to i32");
+        out.push_back("  %emu.ok = icmp ult i64 %emu.l2b, " + std::to_string(max_groups));
+    }
+}
+
+// v0.10.12: registro compartido de 32 B en EMU_VS_PARAMS_OFFSET:
+// [dimx,dimy,dimz,0, magic_x,magic_y,0,0] con magics de divisor seguro
+// (d in 1..=65535, 0 si invalida), 1-2 udiv por grupo (no por vertice).
+void EmitEmuVsParams(std::vector<std::string>& out) {
+    const char* axes[2] = {"x", "y"};
+    const char* dims[2] = {"%emu.dimx", "%emu.dimy"};
+    for (int ai = 0; ai < 2; ++ai) {
+        const std::string n = std::string("%emu.vp") + axes[ai];
+        const std::string dim = dims[ai];
+        out.push_back("  " + n + "nz = icmp ne i32 " + dim + ", 0");
+        out.push_back("  " + n + "le = icmp ule i32 " + dim + ", 65535");
+        out.push_back("  " + n + "ok = and i1 " + n + "nz, " + n + "le");
+        out.push_back("  " + n + "d = select i1 " + n + "ok, i32 " + dim + ", i32 1");
+        out.push_back("  " + n + "f = uitofp i32 " + n + "d to float");
+        out.push_back("  " + n + "b = bitcast float " + n + "f to i32");
+        out.push_back("  " + n + "e = lshr i32 " + n + "b, 23");
+        out.push_back("  " + n + "sh = sub i32 " + n + "e, 127");
+        out.push_back("  " + n + "s = add i32 " + n + "sh, 16");
+        out.push_back("  " + n + "p2 = shl i32 1, " + n + "s");
+        out.push_back("  " + n + "dm1 = sub i32 " + n + "d, 1");
+        out.push_back("  " + n + "num = add i32 " + n + "p2, " + n + "dm1");
+        out.push_back("  " + n + "m = udiv i32 " + n + "num, " + n + "d");
+        out.push_back("  " + n + "s20 = shl i32 " + n + "s, 20");
+        out.push_back("  " + n + "pk = or i32 " + n + "s20, " + n + "m");
+        out.push_back("  " + n + "mg = select i1 " + n + "ok, i32 " + n + "pk, i32 0");
+    }
+    out.push_back(
+        "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " +
+        std::to_string(EMU_VS_PARAMS_OFFSET) +
+        ", i32 undef, i32 %emu.dimx, i32 %emu.dimy, i32 %emu.dimz, i32 0, i8 15, i32 4)");
+    out.push_back(
+        "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " +
+        std::to_string(EMU_VS_PARAMS_OFFSET + 16) +
+        ", i32 undef, i32 %emu.vpxmg, i32 %emu.vpymg, i32 0, i32 0, i8 15, i32 4)");
+}
+
+// v0.10.11: min(dimx*dimy*dimz, max_groups) saturado en %emu.cn3 (u32) con
+// intermedios i64 y clamp tras cada multiplicacion.
+void EmitClampedGroupCount(std::vector<std::string>& out, long long max_groups) {
+    const std::string mg = std::to_string(max_groups);
+    out.push_back("  %emu.cdxc = icmp ult i32 %emu.dimx, " + mg);
+    out.push_back("  %emu.cdx = select i1 %emu.cdxc, i32 %emu.dimx, i32 " + mg);
+    out.push_back("  %emu.cdyc = icmp ult i32 %emu.dimy, " + mg);
+    out.push_back("  %emu.cdy = select i1 %emu.cdyc, i32 %emu.dimy, i32 " + mg);
+    out.push_back("  %emu.cdzc = icmp ult i32 %emu.dimz, " + mg);
+    out.push_back("  %emu.cdz = select i1 %emu.cdzc, i32 %emu.dimz, i32 " + mg);
+    if (max_groups <= 65535) {
+        out.push_back("  %emu.cn0 = mul i32 %emu.cdx, %emu.cdy");
+        out.push_back("  %emu.cn0c = icmp ult i32 %emu.cn0, " + mg);
+        out.push_back("  %emu.cn0m = select i1 %emu.cn0c, i32 %emu.cn0, i32 " + mg);
+        out.push_back("  %emu.cn1 = mul i32 %emu.cn0m, %emu.cdz");
+        out.push_back("  %emu.cn1c = icmp ult i32 %emu.cn1, " + mg);
+        out.push_back("  %emu.cn3 = select i1 %emu.cn1c, i32 %emu.cn1, i32 " + mg);
+    } else {
+        out.push_back("  %emu.cdx64 = zext i32 %emu.cdx to i64");
+        out.push_back("  %emu.cdy64 = zext i32 %emu.cdy to i64");
+        out.push_back("  %emu.cdz64 = zext i32 %emu.cdz to i64");
+        out.push_back("  %emu.cn0 = mul i64 %emu.cdx64, %emu.cdy64");
+        out.push_back("  %emu.cn0c = icmp ult i64 %emu.cn0, " + mg);
+        out.push_back("  %emu.cn0m = select i1 %emu.cn0c, i64 %emu.cn0, i64 " + mg);
+        out.push_back("  %emu.cn1 = mul i64 %emu.cn0m, %emu.cdz64");
+        out.push_back("  %emu.cn1c = icmp ult i64 %emu.cn1, " + mg);
+        out.push_back("  %emu.cn2 = select i1 %emu.cn1c, i64 %emu.cn1, i64 " + mg);
+        out.push_back("  %emu.cn3 = trunc i64 %emu.cn2 to i32");
+    }
+}
+
+}  // namespace
 
 MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigElem>* ps_inputs, bool index_only,
                           long long max_prims_override, bool sanitize_nan, bool compacted, int index_size,
@@ -2029,10 +2164,12 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     bool has_other_prim_outputs = false;
     for (const SigElem& e : prim_outputs)
         if (Upper(e.name) != "SV_CULLPRIMITIVE") has_other_prim_outputs = true;
+    // v0.10.15: fail-closed ante cualquier salida per-primitive distinta de
+    // SV_CullPrimitive aunque el LL no contenga @dx.op.storePrimitiveOutput.
+    if (has_other_prim_outputs)
+        throw IrError("per-primitive outputs other than SV_CullPrimitive unsupported");
     bool cull_active = false;
     if (ms_ll.find("@dx.op.storePrimitiveOutput") != std::string::npos) {
-        if (has_other_prim_outputs)
-            throw IrError("per-primitive outputs other than SV_CullPrimitive unsupported");
         size_t pos = 0;
         while (pos <= ms_ll.size()) {
             size_t nl = ms_ll.find('\n', pos);
@@ -2116,6 +2253,22 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
         layout = std::move(pl.first);
         vertex_bytes = pl.second;
     }
+    if (!index_only) {
+        // v0.10.11: gen_vs rechaza elementos de firma array (rows > 1 o
+        // multiples sem_idx); rechazarlos tambien en convert_ms para que
+        // FALLBACK falle de forma consistente.
+        for (const SigElem* e : KeptOutputs(outputs, ps_inputs)) {
+            if (e->rows != 1 || e->sem_idx.size() != 1)
+                throw IrError("array signature element " + e->name + " unsupported");
+        }
+        if (ps_inputs) {
+            for (const SigElem& e : *ps_inputs) {
+                if (!IsSystemGeneratedPsInput(e.name) &&
+                    (e.rows != 1 || e.sem_idx.size() != 1))
+                    throw IrError("array signature element " + e.name + " unsupported");
+            }
+        }
+    }
     long long ms_payload_bytes = static_cast<long long>(as_payload_bytes);
     if (has_as && ms_payload_bytes == 0 && ms_state->size() >= 5) {
         ms_payload_bytes = ParseInt((*ms_state)[4]);
@@ -2178,6 +2331,10 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     if (!sm_id) throw IrError("dx.shaderModel reference invalido");
     m.set_md(*sm_id, "!{!\"cs\", i32 " + std::to_string(sk.major) + ", i32 " + std::to_string(sk.minor) + "}");
     long long out_flags = flags | 0x10LL;
+    if (max_groups > 65535) {
+        // La reconstruccion saturada de grupo/conteo usa intermedios i64.
+        out_flags |= 0x100000LL;
+    }
     if (compacted) {
         // Wave ops (WavePrefixCountBits/WaveActiveCountBits/WaveReadLaneFirst).
         out_flags |= 0x80000LL;
@@ -2344,22 +2501,6 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     auto tmp = [&]() { return "%emu.t" + std::to_string(++counter); };
     auto counter_ref = [&]() -> int& { return counter; };
 
-    auto addr_expr = [&](std::vector<std::string>& lines, const std::string& base, long long parts_const,
-                         const std::vector<std::string>& parts_dyn) -> std::string {
-        std::string cur = base;
-        for (const std::string& d : parts_dyn) {
-            std::string t = tmp();
-            lines.push_back("  " + t + " = add i32 " + cur + ", " + d);
-            cur = t;
-        }
-        if (parts_const != 0) {
-            std::string t = tmp();
-            lines.push_back("  " + t + " = add i32 " + cur + ", " + std::to_string(parts_const));
-            cur = t;
-        }
-        return cur;
-    };
-
     long long fill_steps = (max_prims + nthreads - 1) / nthreads;
     const long long prim_idx_stride = verts_per_prim * static_cast<long long>(out_index_size);
     auto degenerate_store = [&](const std::string& addr) -> std::string {
@@ -2427,25 +2568,30 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
             auto elemIt = by_id.find(ps.sig_id);
             if (elemIt == by_id.end()) continue;
             const SigElem& elem = *elemIt->second;
-            // Saneamiento NaN/Inf (B8): todo storeVertexOutput f32 se sanea por
-            // componente ((bits & 0x7F800000)==0x7F800000 -> 0.0f). Para
-            // SV_Position, en el caso comun DXC emite los 4 componentes en la
-            // misma racha/bloque y se combinan con OR: si cualquiera no es
-            // finito se fuerzan los 4 (presentes) a 0.0f. Si un shader raro
-            // escribiera componentes de Position en bloques basicos distintos,
-            // cada grupo se sanea conjuntamente sobre sus componentes presentes
-            // y, como minimo, cada componente no finito se anula individualmente.
-            bool isPos = Upper(elem.name) == "SV_POSITION";
-            const bool compressible = packed_attr_active && IsCompressibleAttr(elem);
-            long long rb = RowBytes(elem);
-            std::string t1 = tmp();
-            out.push_back("  " + t1 + " = mul i32 " + ps.vi + ", " + std::to_string(vertex_bytes));
             auto layIt = layout.find(ps.sig_id);
             if (layIt == layout.end()) continue;
+            const long long base_off = layIt->second;
+            if (elem.rows != 1 || elem.sem_idx.size() != 1)
+                throw IrError("array signature element " + elem.name + " unsupported");
+            if (!IsIntegerLiteral(ps.row) || std::stoll(ps.row) != 0)
+                throw IrError("storeVertexOutput row index " + ps.row +
+                              " unsupported for single-row element " + elem.name);
+            // v0.10.11: indice de vertice fuera de rango se descarta (DXC emite
+            // verts[gtid] sin comprobar vi < max_verts); direccion segura TRASH.
+            const std::string vi_in = tmp();
+            out.push_back("  " + vi_in + " = icmp ult i32 " + ps.vi + ", " + std::to_string(max_verts));
+            const std::string vi_ok = tmp();
+            out.push_back("  " + vi_ok + " = and i1 %emu.ok, " + vi_in);
+            const std::string t1 = tmp();
+            out.push_back("  " + t1 + " = mul i32 " + ps.vi + ", " + std::to_string(vertex_bytes));
+            const std::string raw_base = tmp();
+            out.push_back("  " + raw_base + " = add i32 %emu.vb, " + t1);
+            const std::string safe_base = tmp();
+            out.push_back("  " + safe_base + " = select i1 " + vi_ok + ", i32 " + raw_base +
+                          ", i32 " + std::to_string(TRASH));
+            const bool isPos = EqualsIgnoreCaseAscii(elem.name, "SV_POSITION");
+            const bool compressible = packed_attr_active && IsCompressibleAttr(elem);
             if (compressible) {
-                std::string baseAddr = tmp();
-                out.push_back("  " + baseAddr + " = add i32 %emu.vb, " + t1);
-                const long long baseOff = layIt->second;
                 for (const auto& [c, tv] : ps.comps) {
                     const std::string& ty = tv.first;
                     const std::string& val = tv.second;
@@ -2477,28 +2623,19 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                     out.push_back("  " + h + " = call i32 @dx.op.legacyF32ToF16(i32 130, float " + fval + ")");
                     std::string h16 = tmp();
                     out.push_back("  " + h16 + " = trunc i32 " + h + " to i16");
-                    const long long boff = baseOff + 2 * c;
-                    std::string addr = baseAddr;
+                    const long long boff = base_off + 2 * c;
+                    std::string addr = safe_base;
                     if (boff != 0) {
                         addr = tmp();
-                        out.push_back("  " + addr + " = add i32 " + baseAddr + ", " + std::to_string(boff));
+                        out.push_back("  " + addr + " = add i32 " + safe_base + ", " + std::to_string(boff));
                     }
                     out.push_back("  call void @dx.op.rawBufferStore.i16(i32 140, %dx.types.Handle %emu.uav, i32 " +
                                   addr + ", i32 undef, i16 " + h16 + ", i16 undef, i16 undef, i16 undef, i8 1, i32 2)");
                 }
                 continue;
             }
-            std::vector<std::string> dyn{t1};
-            long long cnst = layIt->second;
-            long long row_align = vertex_bytes;
-            if (IsIntegerLiteral(ps.row)) {
-                cnst += std::stoll(ps.row) * rb;
-            } else {
-                std::string t2 = tmp();
-                out.push_back("  " + t2 + " = mul i32 " + ps.row + ", " + std::to_string(rb));
-                dyn.push_back(t2);
-                row_align = Gcd(vertex_bytes, rb);
-            }
+            const long long cnst = base_off;
+            const long long row_align = vertex_bytes;
             std::map<long long, std::string> jointVals;
             if (isPos && sanitize_nan) {
                 std::vector<std::pair<long long, std::string>> f32vals;
@@ -2518,10 +2655,44 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                             bad = n;
                         }
                     }
+                    // Flag pegajoso por invocacion: si cualquier componente de
+                    // SV_Position de `vi` no es finito, todo store posterior de
+                    // ese mismo vertice (incluidos componentes ausentes de un
+                    // store parcial) se fuerza a 0.0f.
+                    const std::string prev = tmp();
+                    out.push_back("  " + prev + " = load i32, i32* %emu.posbadvi, align 4");
+                    const std::string same_c = tmp();
+                    out.push_back("  " + same_c + " = icmp eq i32 " + prev + ", " + ps.vi);
+                    const std::string same = tmp();
+                    out.push_back("  " + same + " = and i1 " + same_c + ", " + vi_in);
+                    const std::string any_bad = tmp();
+                    out.push_back("  " + any_bad + " = or i1 " + same + ", " + bad);
+                    const std::string mark = tmp();
+                    out.push_back("  " + mark + " = select i1 " + bad + ", i32 " + ps.vi +
+                                  ", i32 " + prev);
+                    out.push_back("  store i32 " + mark + ", i32* %emu.posbadvi, align 4");
                     for (const auto& [c, val] : f32vals) {
                         std::string s = tmp();
-                        out.push_back("  " + s + " = select i1 " + bad + ", float 0.000000e+00, float " + val);
+                        out.push_back("  " + s + " = select i1 " + any_bad + ", float 0.000000e+00, float " +
+                                      val);
                         jointVals[c] = s;
+                    }
+                    for (long long c = 0; c < 4; ++c) {
+                        if (ps.comps.count(c)) continue;
+                        const long long moff = base_off + 4 * c;
+                        std::string mbase = safe_base;
+                        if (moff != 0) {
+                            mbase = tmp();
+                            out.push_back("  " + mbase + " = add i32 " + safe_base + ", " +
+                                          std::to_string(moff));
+                        }
+                        const std::string maddr = tmp();
+                        out.push_back("  " + maddr + " = select i1 " + any_bad + ", i32 " + mbase +
+                                      ", i32 " + std::to_string(TRASH));
+                        out.push_back(
+                            "  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle %emu.uav, i32 " +
+                            maddr +
+                            ", i32 undef, float 0.000000e+00, float undef, float undef, float undef, i8 1, i32 4)");
                     }
                     nan_sanitized = true;
                 }
@@ -2585,8 +2756,13 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                     }
                 }
                 const std::string vt = (st == "f32") ? "float" : "i32";
-                long long boff = cnst + run[0] * 4;
-                std::string a = addr_expr(out, "%emu.vb", boff, dyn);
+                const long long boff = cnst + run[0] * 4;
+                std::string a = safe_base;
+                if (boff != 0) {
+                    const std::string t2 = tmp();
+                    out.push_back("  " + t2 + " = add i32 " + a + ", " + std::to_string(boff));
+                    a = t2;
+                }
                 std::string ops;
                 for (size_t k = 0; k < 4; ++k) {
                     if (k) ops += ", ";
@@ -2640,6 +2816,12 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
             }
             out.push_back(origLn);
             out.push_back("  %emu.primbound = alloca i32, align 4");
+            if (!index_only) {
+                // v0.10.11: ultimo indice de vertice con SV_Position no finito
+                // (-1 = ninguno), flag pegajoso por invocacion.
+                out.push_back("  %emu.posbadvi = alloca i32, align 4");
+                out.push_back("  store i32 -1, i32* %emu.posbadvi, align 4");
+            }
             if (legacyHandles) {
                 out.push_back("  %emu.uav = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 " +
                               std::to_string(uavId) + ", i32 0, i1 false)");
@@ -2687,11 +2869,7 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 out.push_back("  %emu.gx = call i32 @dx.op.groupId.i32(i32 94, i32 0)");
                 out.push_back("  %emu.gy = call i32 @dx.op.groupId.i32(i32 94, i32 1)");
                 out.push_back("  %emu.gz = call i32 @dx.op.groupId.i32(i32 94, i32 2)");
-                out.push_back("  %emu.l0 = mul i32 %emu.gz, %emu.dimy");
-                out.push_back("  %emu.l1 = add i32 %emu.l0, %emu.gy");
-                out.push_back("  %emu.l2 = mul i32 %emu.l1, %emu.dimx");
-                out.push_back("  %emu.g = add i32 %emu.l2, %emu.gx");
-                out.push_back("  %emu.ok = icmp ult i32 %emu.g, " + std::to_string(max_groups));
+                EmitGroupIndexSaturating(out, max_groups);
             }
             out.push_back("  %emu.ib0 = mul i32 %emu.g, " + std::to_string(idx_bytes));
             out.push_back("  %emu.ib = select i1 %emu.ok, i32 %emu.ib0, i32 " + std::to_string(TRASH));
@@ -2715,6 +2893,16 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                               std::to_string(tdims[i]));
             }
             out.push_back("  store i32 " + std::to_string(max_prims) + ", i32* %emu.primbound, align 4");
+            if (index_only && !compacted) {
+                // v0.10.12: solo tid==0 publica el registro compartido de
+                // parametros VS; el resto de hilos salta la aritmetica.
+                out.push_back("  %emu.vpt0 = icmp eq i32 %emu.tid, 0");
+                out.push_back("  br i1 %emu.vpt0, label %emu.vpw, label %emu.vpd");
+                out.push_back("emu.vpw:");
+                EmitEmuVsParams(out);
+                out.push_back("  br label %emu.vpd");
+                out.push_back("emu.vpd:");
+            }
             if (compacted) {
                 // ABI 11 FAST compacted: argumentos DrawIndexed por grupo y
                 // contador de grupos del dispatch (lo usa ExecuteIndirect).
@@ -2725,6 +2913,7 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 out.push_back("  %emu.at0 = icmp eq i32 %emu.tid, 0");
                 out.push_back("  br i1 %emu.at0, label %emu.aw, label %emu.ac");
                 out.push_back("emu.aw:");
+                EmitEmuVsParams(out);
                 out.push_back("  %emu.iv2 = mul i32 %emu.g, " + std::to_string(max_prims * 3));
                 // BaseVertexLocation = 0: SV_VertexID en D3D12 no incorpora
                 // BaseVertexLocation, asi que el indice ya codifica
@@ -2739,15 +2928,11 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 out.push_back("  %emu.ig0 = icmp eq i32 %emu.g, 0");
                 out.push_back("  br i1 %emu.ig0, label %emu.cw, label %emu.cc");
                 out.push_back("emu.cw:");
-                out.push_back("  %emu.n0 = mul i32 %emu.dimx, %emu.dimy");
-                out.push_back("  %emu.n1 = mul i32 %emu.n0, %emu.dimz");
-                out.push_back("  %emu.n2 = icmp ult i32 %emu.n1, " + std::to_string(max_groups));
-                out.push_back("  %emu.n3 = select i1 %emu.n2, i32 %emu.n1, i32 " +
-                              std::to_string(max_groups));
+                EmitClampedGroupCount(out, max_groups);
                 out.push_back(
                     "  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " +
                     std::to_string(INDIRECT_COUNT_OFFSET) +
-                    ", i32 undef, i32 %emu.n3, i32 undef, i32 undef, i32 undef, i8 1, i32 4)");
+                    ", i32 undef, i32 %emu.cn3, i32 undef, i32 undef, i32 undef, i8 1, i32 4)");
                 out.push_back("  br label %emu.cc");
                 out.push_back("emu.cc:");
                 out.push_back("  br label %emu.ac");
@@ -2785,11 +2970,8 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
             out.push_back("  %emu.w = icmp eq i32 %emu.w0, 0");
             out.push_back("  br i1 %emu.w, label %emu.wr, label %emu.cont");
             out.push_back("emu.wr:");
-            out.push_back("  %emu.n0 = mul i32 %emu.dimx, %emu.dimy");
-            out.push_back("  %emu.n1 = mul i32 %emu.n0, %emu.dimz");
-            out.push_back("  %emu.n2 = icmp ult i32 %emu.n1, " + std::to_string(max_groups));
-            out.push_back("  %emu.n3 = select i1 %emu.n2, i32 %emu.n1, i32 " + std::to_string(max_groups));
-            out.push_back("  %emu.ic = mul i32 %emu.n3, " + std::to_string(max_prims * verts_per_prim));
+            EmitClampedGroupCount(out, max_groups);
+            out.push_back("  %emu.ic = mul i32 %emu.cn3, " + std::to_string(max_prims * verts_per_prim));
             out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " +
                           std::to_string(DRAW_ARGS) + ", i32 undef, i32 %emu.ic, i32 1, i32 0, i32 0, i8 15, i32 4)");
             out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " +
@@ -3020,6 +3202,23 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
             std::string v2 = em[4].str();
             const std::string bound = tmp();
             out.push_back("  " + bound + " = load i32, i32* %emu.primbound, align 4");
+            // v0.10.11: indices locales al grupo (gv = g * max_verts); un valor
+            // >= max_verts colapsa el primitivo completo a degenerado gv.
+            const std::string vok0 = tmp();
+            out.push_back("  " + vok0 + " = icmp ult i32 " + v0 + ", " + std::to_string(max_verts));
+            std::string vok_all = vok0;
+            {
+                std::vector<std::string> vertexVals{v1};
+                if (!is_line) vertexVals.push_back(v2);
+                for (const std::string& v : vertexVals) {
+                    const std::string vok = tmp();
+                    out.push_back("  " + vok + " = icmp ult i32 " + v + ", " +
+                                  std::to_string(max_verts));
+                    const std::string all = tmp();
+                    out.push_back("  " + all + " = and i1 " + vok_all + ", " + vok);
+                    vok_all = all;
+                }
+            }
             if (compacted) {
                 // ABI 11 compaction: cada lane elegible (p < max_prims y
                 // p < primbound) reserva un slot denso dentro del bloque fijo
@@ -3040,7 +3239,8 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 out.push_back("  " + rank + " = call i32 @dx.op.wavePrefixOp(i32 136, i1 " + lane_ok + ")");
                 const std::string isLead = tmp();
                 out.push_back("  " + isLead + " = icmp eq i32 " + pref + ", 0");
-                const int eid = ++compact_emit_seq;
+                compact_emit_seq += 1;
+                const int eid = compact_emit_seq;
                 const std::string leadLbl = "emu.el" + std::to_string(eid);
                 const std::string afterLbl = "emu.ea" + std::to_string(eid);
                 out.push_back("  br i1 " + isLead + ", label %" + leadLbl + ", label %" + afterLbl);
@@ -3055,12 +3255,31 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                               " = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %emu.uav, i32 0, "
                               "i32 %emu.aa, i32 undef, i32 undef, i32 " +
                               inc + ")");
+                // v0.10.11: clamp atomico del contador compartido a
+                // max_prims*3 (atomicOp 6 = Min) manteniendo el prefijo denso.
+                const long long limit = max_prims * 3;
+                const std::string newCnt = tmp();
+                out.push_back("  " + newCnt + " = add i32 " + oldRaw + ", " + inc);
+                const std::string ovf = tmp();
+                out.push_back("  " + ovf + " = icmp ugt i32 " + newCnt + ", " + std::to_string(limit));
+                compact_emit_seq += 1;
+                const std::string clampLbl = "emu.ek" + std::to_string(compact_emit_seq);
+                const std::string leadDoneLbl = "emu.ed" + std::to_string(compact_emit_seq);
+                out.push_back("  br i1 " + ovf + ", label %" + clampLbl + ", label %" + leadDoneLbl);
+                out.push_back(clampLbl + ":");
+                const std::string clamped = tmp();
+                out.push_back("  " + clamped +
+                              " = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %emu.uav, i32 6, "
+                              "i32 %emu.aa, i32 undef, i32 undef, i32 " +
+                              std::to_string(limit) + ")");
+                out.push_back("  br label %" + leadDoneLbl);
+                out.push_back(leadDoneLbl + ":");
                 out.push_back("  br label %" + afterLbl);
                 out.push_back(afterLbl + ":");
                 std::string old = tmp();
                 const std::string curBlkLabel = cur_block;
                 protected_phi_lines.insert(out.size());
-                out.push_back("  " + old + " = phi i32 [ " + oldRaw + ", %" + leadLbl + " ], [ 0, " +
+                out.push_back("  " + old + " = phi i32 [ " + oldRaw + ", %" + leadDoneLbl + " ], [ 0, " +
                               curBlkLabel + " ]");
                 std::string baseIdx = tmp();
                 out.push_back("  " + baseIdx + " = udiv i32 " + old + ", 3");
@@ -3087,8 +3306,11 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 // y t=vid%max_verts; SV_VertexID no suma BaseVertexLocation.
                 std::vector<std::string> gvs;
                 for (const std::string& v : {v0, v1, v2}) {
-                    std::string g = tmp();
-                    out.push_back("  " + g + " = add i32 " + v + ", %emu.gv");
+                    const std::string sum = tmp();
+                    out.push_back("  " + sum + " = add i32 " + v + ", %emu.gv");
+                    const std::string g = tmp();
+                    out.push_back("  " + g + " = select i1 " + vok_all + ", i32 " + sum +
+                                  ", i32 %emu.gv");
                     gvs.push_back(g);
                 }
                 if (index_size == 2) {
@@ -3124,9 +3346,15 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                 std::string addr = tmp();
                 out.push_back("  " + addr + " = select i1 " + okc + ", i32 " + a + ", i32 " +
                               std::to_string(TRASH));
+                const std::string g0s = tmp();
+                const std::string g1s = tmp();
+                out.push_back("  " + g0s + " = add i32 " + v0 + ", %emu.gv");
+                out.push_back("  " + g1s + " = add i32 " + v1 + ", %emu.gv");
                 std::string g0 = tmp(), g1 = tmp();
-                out.push_back("  " + g0 + " = add i32 " + v0 + ", %emu.gv");
-                out.push_back("  " + g1 + " = add i32 " + v1 + ", %emu.gv");
+                out.push_back("  " + g0 + " = select i1 " + vok_all + ", i32 " + g0s +
+                              ", i32 %emu.gv");
+                out.push_back("  " + g1 + " = select i1 " + vok_all + ", i32 " + g1s +
+                              ", i32 %emu.gv");
                 out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %emu.uav, i32 " + addr +
                               ", i32 undef, i32 " + g0 + ", i32 " + g1 + ", i32 undef, i32 undef, i8 3, i32 4)");
                 continue;
@@ -3148,8 +3376,11 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
                           std::to_string(TRASH));
             std::vector<std::string> gvs;
             for (const std::string& v : {v0, v1, v2}) {
+                const std::string sum = tmp();
+                out.push_back("  " + sum + " = add i32 " + v + ", %emu.gv");
                 std::string g = tmp();
-                out.push_back("  " + g + " = add i32 " + v + ", %emu.gv");
+                out.push_back("  " + g + " = select i1 " + vok_all + ", i32 " + sum +
+                              ", i32 %emu.gv");
                 gvs.push_back(g);
             }
             if (use_r16) {
@@ -3237,20 +3468,17 @@ MsConvertResult ConvertMs(const std::string& ms_ll_raw, const std::vector<SigEle
     return outRes;
 }
 
-bool ShouldPreferDirectR16(const std::string& ms_ll) {
-    // Env override para A/B benchmark: MESH_HYBRID_FAST_R16_MODE=direct|compacted|auto.
-    if (const char* env = std::getenv("MESH_HYBRID_FAST_R16_MODE")) {
-        std::string mode = env;
-        std::transform(mode.begin(), mode.end(), mode.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (mode == "direct") return true;
-        if (mode == "compacted") return false;
-    }
-    // Heuristica estatica conservadora: si el MS usa compactacion wave/atomic
-    // o setMeshOutputCounts con valor dinamico calculado tras operaciones de
-    // wave/ballot/culling, preferir COMPACTED. En geometria densa (como
-    // ms_game.hlsl o D3D12MeshletRender), DIRECT R16 evita wave ops, atomicos,
-    // udiv 3, escritura de draw args por grupo e indireccion ExecuteIndirect.
+bool ShouldPreferDirectR16WithMode(const std::string& ms_ll,
+                                   const std::optional<std::string>& mode_override) {
+    // Override explicito (equivalente a Rust
+    // `should_prefer_direct_r16_with_mode`): direct|compacted|auto.
+    std::string mode = Trim(mode_override.value_or(std::string()));
+    std::transform(mode.begin(), mode.end(), mode.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (mode == "direct") return true;
+    if (mode == "compacted") return false;
+    // Heuristica estatica conservadora: si el MS usa wave/atomic, preferir
+    // COMPACTED; si no, DIRECT cuando setMeshOutputCounts post-domina.
     const bool hasWaveOrAtomic =
         ms_ll.find("@dx.op.wave") != std::string::npos ||
         ms_ll.find("@dx.op.atomicBinOp") != std::string::npos;
@@ -3285,6 +3513,13 @@ bool ShouldPreferDirectR16(const std::string& ms_ll) {
     } catch (...) {
     }
     return false;
+}
+
+bool ShouldPreferDirectR16(const std::string& ms_ll) {
+    // Env override para A/B benchmark: MESH_HYBRID_FAST_R16_MODE=direct|compacted|auto.
+    std::string mode;
+    if (const char* env = std::getenv("MESH_HYBRID_FAST_R16_MODE")) mode = env;
+    return ShouldPreferDirectR16WithMode(ms_ll, mode);
 }
 
 namespace {
@@ -3559,6 +3794,13 @@ VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw, bool sanitize_nan) {
     if (ms_ll.find("@dx.op.storePrimitiveOutput") != std::string::npos)
         throw IrError("unsupported op storePrimitiveOutput in VS mode");
     EntryInfo ei = EntryInfoOf(m);
+    if (ei.sig.size() > 2) {
+        const std::vector<SigElem> prim_outputs = ParseSigElements(m, MdRef(ei.sig[2]));
+        for (const SigElem& e : prim_outputs) {
+            if (!EqualsIgnoreCaseAscii(e.name, "SV_CullPrimitive"))
+                throw IrError("per-primitive outputs other than SV_CullPrimitive unsupported");
+        }
+    }
     auto propsRef = MdRef(ei.eitems[4]);
     if (!propsRef) throw IrError("no shader flags");
     auto props_opt = Module::MdItems(m.md_at(*propsRef));
@@ -3742,6 +3984,10 @@ VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw, bool sanitize_nan) {
                 for (size_t k = 0; k < pending.size(); ++k) {
                     if (pending[k].ty == "f32" && pending[k].sid == ps.sid) idxs.push_back(k);
                 }
+                std::set<long long> posCols;
+                for (size_t k : idxs) posCols.insert(pending[k].col);
+                if (idxs.size() != 4 || posCols != std::set<long long>{0, 1, 2, 3})
+                    throw IrError("partial SV_Position store in VS mode unsupported");
                 std::string bad;
                 for (size_t k : idxs) {
                     std::string nf = EmitNonFiniteCheck(out, "t", counter, pending[k].val);
@@ -3828,30 +4074,45 @@ VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw, bool sanitize_nan) {
                           "%emu.args, i32 0, i32 undef, i8 3, i32 4)");
             out.push_back("  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.d, 0");
             out.push_back("  %emu.dimy = extractvalue %dx.types.ResRet.i32 %emu.d, 1");
+            // CBV offset [ox,oy,oz,nx]: dword 3 (nx) es >=1 en DispatchMesh
+            // directo y 0 en ExecuteIndirect (engine bindea CBV cero). Nunca
+            // sondear %emu.args+16 aqui: en indirecto aliasa el siguiente
+            // registro de 12 B o basura posterior.
+            {
+                std::stringstream ss(offset_lines);
+                std::string line;
+                while (std::getline(ss, line)) out.push_back(line);
+            }
+            out.push_back("  %emu.od3 = extractvalue %dx.types.CBufRet.i32 %emu.o, 3");
+            out.push_back("  %emu.hasm = icmp ne i32 %emu.od3, 0");
+            out.push_back("  br i1 %emu.hasm, label %emu.fmag, label %emu.sdiv");
+            // Sonda de validez de magics: solo alcanzable con marcador != 0.
+            out.push_back("emu.fmag:");
             out.push_back(
                 "  %emu.dm = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle "
                 "%emu.args, i32 16, i32 undef, i8 3, i32 4)");
             out.push_back("  %emu.px = extractvalue %dx.types.ResRet.i32 %emu.dm, 0");
             out.push_back("  %emu.py = extractvalue %dx.types.ResRet.i32 %emu.dm, 1");
-            out.push_back("  %emu.hasm = icmp ne i32 %emu.px, 0");
-            out.push_back("  br i1 %emu.hasm, label %emu.fdiv, label %emu.sdiv");
-            // Ruta rapida de division magica 32-bit (DispatchMesh directo,
-            // exacta para 0..=65535).
-            out.push_back("emu.fdiv:");
             out.push_back("  %emu.mx = and i32 %emu.px, 1048575");
+            out.push_back("  %emu.my = and i32 %emu.py, 1048575");
+            out.push_back("  %emu.mxok = icmp ne i32 %emu.mx, 0");
+            out.push_back("  %emu.myok = icmp ne i32 %emu.my, 0");
+            out.push_back("  %emu.magicok = and i1 %emu.mxok, %emu.myok");
+            out.push_back("  br i1 %emu.magicok, label %emu.fdiv, label %emu.sdiv");
+            // Ruta rapida de division magica 32-bit (exacta 0..=65535).
+            out.push_back("emu.fdiv:");
             out.push_back("  %emu.sx = lshr i32 %emu.px, 20");
             out.push_back("  %emu.gx0 = mul i32 %emu.g, %emu.mx");
             out.push_back("  %emu.qf = lshr i32 %emu.gx0, %emu.sx");
             out.push_back("  %emu.qxm = mul i32 %emu.qf, %emu.dimx");
             out.push_back("  %emu.cxf = sub i32 %emu.g, %emu.qxm");
-            out.push_back("  %emu.my = and i32 %emu.py, 1048575");
             out.push_back("  %emu.sy = lshr i32 %emu.py, 20");
             out.push_back("  %emu.qy0 = mul i32 %emu.qf, %emu.my");
             out.push_back("  %emu.czf = lshr i32 %emu.qy0, %emu.sy");
             out.push_back("  %emu.qym = mul i32 %emu.czf, %emu.dimy");
             out.push_back("  %emu.cyf = sub i32 %emu.qf, %emu.qym");
             out.push_back("  br label %emu.djoin");
-            // Ruta fallback udiv/urem (ExecuteIndirect escribe solo [nx,ny,nz,0]).
+            // Ruta fallback udiv/urem: solo dims en offset 0, nunca +16.
             out.push_back("emu.sdiv:");
             out.push_back("  %emu.cxs = urem i32 %emu.g, %emu.dimx");
             out.push_back("  %emu.qs = udiv i32 %emu.g, %emu.dimx");
@@ -3862,11 +4123,6 @@ VsConvertResult ConvertMsToVs(const std::string& ms_ll_raw, bool sanitize_nan) {
             out.push_back("  %emu.cx = phi i32 [ %emu.cxf, %emu.fdiv ], [ %emu.cxs, %emu.sdiv ]");
             out.push_back("  %emu.cy = phi i32 [ %emu.cyf, %emu.fdiv ], [ %emu.cys, %emu.sdiv ]");
             out.push_back("  %emu.cz = phi i32 [ %emu.czf, %emu.fdiv ], [ %emu.czs, %emu.sdiv ]");
-            {
-                std::stringstream ss(offset_lines);
-                std::string line;
-                while (std::getline(ss, line)) out.push_back(line);
-            }
             out.push_back("  %emu.gx = add i32 %emu.cx, %emu.ox");
             out.push_back("  %emu.gy = add i32 %emu.cy, %emu.oy");
             out.push_back("  %emu.gz = add i32 %emu.cz, %emu.oz");
@@ -4164,6 +4420,187 @@ std::vector<std::string> CheckLinkage(const std::string& vs_ll_raw, const std::s
         }
     }
     return problems;
+}
+
+// v0.10.16: alineacion de la firma de salida del VS a los registros reales de
+// entrada del PS (ISG1). Solo modifica metadata de firma; preserva el resto
+// del LL byte a byte (incluido CRLF).
+namespace {
+
+constexpr size_t kMaxSigRegRows = 64;
+constexpr long long kMaxSigRegCols = 32;
+
+uint32_t SigColMask(long long start_col, long long cols) {
+    if (cols <= 0 || start_col < 0 || start_col + cols > kMaxSigRegCols) return 0u;
+    const uint32_t width = static_cast<uint32_t>(cols);
+    const uint32_t low = (width >= 32u) ? 0xFFFFFFFFu : ((1u << width) - 1u);
+    return low << static_cast<uint32_t>(start_col);
+}
+
+std::string ReplaceTrailingInt(const std::string& field, long long value,
+                               const std::string& fallback_ty) {
+    const std::string t = Trim(field);
+    size_t i = t.size();
+    auto is_ws = [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+    };
+    while (i > 0 && !is_ws(t[i - 1])) --i;
+    const std::string tok = t.substr(i);
+    if (i > 0 && IsIntegerLiteral(tok)) return t.substr(0, i) + std::to_string(value);
+    return fallback_ty + " " + std::to_string(value);
+}
+
+}  // namespace
+
+std::optional<std::string> AlignVsOutputSignature(
+    const std::string& vs_ll_raw, const std::vector<SigElem>& ps_inputs) {
+    Module m(vs_ll_raw);
+    EntryInfo ei = EntryInfoOf(m);
+    auto out_list_ref = MdRef(ei.sig[1]);
+    if (!out_list_ref) return std::nullopt;
+    auto list_items_opt = Module::MdItems(m.md_at(*out_list_ref));
+    if (!list_items_opt)
+        throw IrError("VS output signature list is not a metadata tuple");
+    const std::vector<std::string>& list_items = *list_items_opt;
+    const std::vector<SigElem> outputs = ParseSigElements(m, out_list_ref);
+    std::vector<long long> elem_rrs;
+    elem_rrs.reserve(outputs.size());
+    for (const std::string& item : list_items) {
+        auto rr = MdRef(item);
+        if (!rr) continue;
+        auto it = Module::MdItems(m.md_at(*rr));
+        if (!it) continue;
+        elem_rrs.push_back(*rr);
+    }
+    if (elem_rrs.size() != outputs.size())
+        throw IrError("VS output signature element/list length mismatch");
+
+    uint32_t occupied[kMaxSigRegRows] = {};
+    long long max_ps_row = -1;
+    for (const SigElem& p : ps_inputs) {
+        if (p.rows != 1 || p.cols < 1 || p.cols > 4) continue;
+        if (p.start_row < 0 || p.start_row >= static_cast<long long>(kMaxSigRegRows)) continue;
+        if (p.start_col < 0 || p.start_col + p.cols > kMaxSigRegCols) continue;
+        max_ps_row = std::max(max_ps_row, p.start_row);
+        occupied[p.start_row] |= SigColMask(p.start_col, p.cols);
+    }
+
+    std::map<long long, std::pair<long long, long long>> patches;
+    std::vector<size_t> extras;
+    for (size_t idx = 0; idx < outputs.size(); ++idx) {
+        const SigElem& vo = outputs[idx];
+        const SigElem* matched = nullptr;
+        for (const SigElem& p : ps_inputs) {
+            if (EqualsIgnoreCaseAscii(p.name, vo.name) && p.sem_idx == vo.sem_idx) {
+                matched = &p;
+                break;
+            }
+        }
+        if (!matched) {
+            extras.push_back(idx);
+            continue;
+        }
+        const SigElem& p = *matched;
+        if (vo.rows == 1 && p.rows == 1) {
+            if (vo.cols != p.cols) {
+                const long long sem = vo.sem_idx.empty() ? 0 : vo.sem_idx[0];
+                throw IrError("VS output " + vo.name + " semantic " + std::to_string(sem) +
+                              " has cols " + std::to_string(vo.cols) +
+                              " but PS input has cols " + std::to_string(p.cols));
+            }
+            if (vo.start_row != p.start_row || vo.start_col != p.start_col)
+                patches[elem_rrs[idx]] = {p.start_row, p.start_col};
+        } else if (vo.rows != p.rows || vo.cols != p.cols ||
+                   vo.start_row != p.start_row || vo.start_col != p.start_col) {
+            throw IrError("VS output " + vo.name + " requires relocation with rows " +
+                          std::to_string(vo.rows) + " (PS rows " + std::to_string(p.rows) + ")");
+        }
+    }
+
+    for (size_t idx : extras) {
+        const SigElem& vo = outputs[idx];
+        if (vo.rows != 1 || vo.cols < 1 || vo.cols > 4) {
+            throw IrError("VS extra output " + vo.name + " cannot be relocated: rows " +
+                          std::to_string(vo.rows) + " cols " + std::to_string(vo.cols));
+        }
+        const long long cols = vo.cols;
+        const bool pos_valid =
+            vo.start_row >= 0 && vo.start_row < static_cast<long long>(kMaxSigRegRows) &&
+            vo.start_col >= 0 && vo.start_col + cols <= kMaxSigRegCols;
+        const bool collides =
+            !pos_valid ||
+            (occupied[vo.start_row] & SigColMask(vo.start_col, cols)) != 0u;
+        if (collides) {
+            const uint32_t low_mask = SigColMask(0, cols);
+            long long start = max_ps_row + 1;
+            if (start < 0) start = 0;
+            if (start > static_cast<long long>(kMaxSigRegRows))
+                start = static_cast<long long>(kMaxSigRegRows);
+            std::optional<size_t> placed;
+            for (size_t row = static_cast<size_t>(start); row < kMaxSigRegRows; ++row) {
+                if ((occupied[row] & low_mask) == 0u) {
+                    placed = row;
+                    break;
+                }
+            }
+            if (!placed)
+                throw IrError("no free VS output register for extra output " + vo.name);
+            occupied[*placed] |= low_mask;
+            patches[elem_rrs[idx]] = {static_cast<long long>(*placed), 0};
+        } else {
+            occupied[vo.start_row] |= SigColMask(vo.start_col, cols);
+        }
+    }
+
+    if (patches.empty()) return std::nullopt;
+
+    std::map<long long, std::string> new_bodies;
+    for (const auto& [rr, pos] : patches) {
+        const std::string& body = m.md_at(rr);
+        auto items_opt = Module::MdItems(body);
+        if (!items_opt)
+            throw IrError("signature element !" + std::to_string(rr) +
+                          " is not a metadata tuple");
+        std::vector<std::string> items = *items_opt;
+        if (items.size() < 10)
+            throw IrError("signature element !" + std::to_string(rr) + " is incomplete");
+        items[8] = ReplaceTrailingInt(items[8], pos.first, "i32");
+        items[9] = ReplaceTrailingInt(items[9], pos.second, "i8");
+        new_bodies[rr] = "!{" + Join(items, ", ") + "}";
+    }
+
+    std::vector<std::string> new_lines;
+    std::set<long long> applied;
+    size_t pos = 0;
+    while (true) {
+        const size_t nl = vs_ll_raw.find('\n', pos);
+        const std::string ln =
+            vs_ll_raw.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        bool has_cr = false;
+        std::string content = ln;
+        if (!content.empty() && content.back() == '\r') {
+            content.pop_back();
+            has_cr = true;
+        }
+        bool replaced = false;
+        if (!content.empty() && content[0] == '!') {
+            for (const auto& [rr, new_body] : new_bodies) {
+                const std::string prefix = "!" + std::to_string(rr) + " = ";
+                if (StartsWith(content, prefix)) {
+                    applied.insert(rr);
+                    new_lines.push_back(prefix + new_body + (has_cr ? "\r" : ""));
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if (!replaced) new_lines.push_back(ln);
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    if (applied.size() != new_bodies.size())
+        throw IrError("signature element definition line not found");
+    return Join(new_lines, "\n");
 }
 
 // ---------------------------------------------------------------------------

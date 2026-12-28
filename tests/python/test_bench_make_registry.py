@@ -125,7 +125,7 @@ def add_bundle(
     *,
     meta_mesh_group_id: int = 0,
     fast_flags: int = V_AVAILABLE | V_INDEX_ONLY,
-    fallback_flags: int = V_AVAILABLE,
+    fallback_flags: int = V_AVAILABLE | V_NAN,
     fast_overrides: dict | None = None,
     meta_overrides: dict | None = None,
 ) -> int:
@@ -282,7 +282,7 @@ class TestMultiBundleRoundtrip(unittest.TestCase):
                     cache,
                     0x0123456789ABCDE1,
                     fast_flags=V_AVAILABLE | V_INDEX_ONLY | V_NAN,
-                    fallback_flags=V_AVAILABLE,
+                    fallback_flags=V_AVAILABLE | V_NAN,
                 ),
                 0x0123456789ABCDE2: add_bundle(cache, 0x0123456789ABCDE2),
             }
@@ -721,8 +721,8 @@ class TestMultiBundleErrors(unittest.TestCase):
             # Corromper un artefacto del segundo bundle.
             bad_file = (
                 cache
-                / f"v{rs.KCONVERT_ABI_CURRENT}"
-                / f"{corrupt:016x}"
+                / "v11_cg14"
+                / f"{corrupt:016x}_np"
                 / "fast_cs.dxil"
             )
             bad_file.write_bytes(b"CORRUPTED")

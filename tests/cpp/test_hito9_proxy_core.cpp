@@ -52,28 +52,34 @@ int test_hito9_proxy_core_main() {
         Check(exact, "pack magic exact quotient/remainder for all g<=32767");
     }
 
-    // 2. Tope L2 de 2 MiB en TryAllocScratchSlot (rama index-only FAST).
-    constexpr uint64_t kCap = 256ull << 20;
-    constexpr uint64_t kLayoutTotal = (256ull << 20) + (2ull << 20);
+    // 2. Tope L2 de 2 MiB en TryAllocScratchSlot (rama index-only FAST) y
+    // separacion real extra/trash (64 KiB + 16 B => paso 65_792 B).
+    constexpr uint64_t kCap = 48ull << 20;
+    constexpr uint64_t kLayoutTotal = (48ull << 20) + (2ull << 20);
     constexpr uint64_t kStride = 2ull << 20;
-    constexpr uint64_t kTotal = kLayoutTotal + 63ull * kStride;
+    constexpr uint64_t kTotal = 96ull << 20;
+    constexpr uint64_t kStep = 65'792ull;
+    constexpr uint64_t kFastSz = 48ull << 10;  // 0x0C000
 
     {
-        // 32 slots de 64 KiB llenan exactamente los 2 MiB; el siguiente se rechaza
-        // por el tope L2 (no por maxSlots=64).
+        // 32 items de 48 KiB con paso 65792 caben en 2 MiB; el siguiente se
+        // rechaza por el tope L2 (no por maxSlots=64).
         std::vector<ScratchSlotAlloc> allocs;
         bool allOk = true;
         for (uint32_t i = 0u; i < 32u; ++i) {
             ScratchSlotAlloc a{};
             const bool ok = TryAllocScratchSlot(allocs.data(), allocs.size(), 64u, kStride, kTotal,
-                                                kLayoutTotal, 65536ull, kCap, 0ull, true, a);
-            if (!ok || a.baseOffset != static_cast<uint64_t>(i) * 65536ull) allOk = false;
+                                                kLayoutTotal, kFastSz, kFastSz, 0ull, true, false, 0ull, a);
+            if (!ok || a.baseOffset != static_cast<uint64_t>(i) * kStep) allOk = false;
+            if (a.extraHi - a.extraLo != kScratchDrawArgsRegionBytes) allOk = false;
             allocs.push_back(a);
         }
-        Check(allOk, "fast L2: 32 x 64 KiB accepted up to exact 2 MiB");
+        Check(allOk, "fast L2: 32 x 48 KiB (step 65792) accepted within 2 MiB");
+        Check(!allocs.empty() && allocs.back().idxHi == 31ull * kStep + kFastSz,
+              "fast L2: last idx_hi within 2 MiB");
         ScratchSlotAlloc extra{};
         Check(!TryAllocScratchSlot(allocs.data(), allocs.size(), 64u, kStride, kTotal, kLayoutTotal,
-                                   65536ull, kCap, 0ull, true, extra),
+                                   kFastSz, kFastSz, 0ull, true, false, 0ull, extra),
               "fast L2: next slot rejected at 2 MiB cap");
     }
 
@@ -83,18 +89,18 @@ int test_hito9_proxy_core_main() {
         ScratchSlotAlloc a0{};
         ScratchSlotAlloc a1{};
         Check(TryAllocScratchSlot(allocs.data(), allocs.size(), 64u, kStride, kTotal, kLayoutTotal,
-                                  (1ull << 20), kCap, 0ull, true, a0) &&
+                                  (1ull << 20), kCap, 0ull, true, false, 0ull, a0) &&
                   a0.baseOffset == 0ull,
               "fast L2: 1 MiB slot 0 accepted");
         allocs.push_back(a0);
         Check(TryAllocScratchSlot(allocs.data(), allocs.size(), 64u, kStride, kTotal, kLayoutTotal,
-                                  (1ull << 20), kCap, 0ull, true, a1) &&
+                                  (1ull << 20), kCap, 0ull, true, false, 0ull, a1) &&
                   a1.baseOffset == (1ull << 20),
               "fast L2: 1 MiB slot 1 accepted at exact boundary");
         allocs.push_back(a1);
         ScratchSlotAlloc a2{};
         Check(!TryAllocScratchSlot(allocs.data(), allocs.size(), 64u, kStride, kTotal, kLayoutTotal,
-                                   (1ull << 20), kCap, 0ull, true, a2),
+                                   (1ull << 20), kCap, 0ull, true, false, 0ull, a2),
               "fast L2: 1 MiB slot 2 rejected beyond 2 MiB");
     }
 
@@ -106,7 +112,8 @@ int test_hito9_proxy_core_main() {
         for (uint32_t i = 0u; i < 4u; ++i) {
             ScratchSlotAlloc a{};
             const bool ok = TryAllocScratchSlot(allocs.data(), allocs.size(), 8u, kFbStride, kTotal,
-                                                kLayoutTotal, kFbStride, kFbStride, 0ull, false, a);
+                                                kLayoutTotal, kFbStride, kFbStride, 0ull, false, false,
+                                                0ull, a);
             if (!ok || a.baseOffset != static_cast<uint64_t>(i) * kFbStride) allOk = false;
             allocs.push_back(a);
         }

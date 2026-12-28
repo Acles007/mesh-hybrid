@@ -19,6 +19,7 @@
 namespace mh::track {
 struct BindState;
 struct RootArg;
+struct BoundRootArg;
 struct ClState;
 }
 
@@ -252,6 +253,9 @@ bool GetMeshCommandSignatureInfo(const void* sig, CommandSignatureLayout* layout
 // Devuelve true si la variante FAST/FALLBACK se grabo realmente (compute+draw
 // emitidos en la command list); false si salio por fail-safe/skip sin dibujar.
 bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z, const EmuClOps& ops) noexcept;
+// v0.10.13: variante con motivo estatico ("none" si emulado).
+bool HandleDispatchMeshReason(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z, const EmuClOps& ops,
+                              const char** outReason) noexcept;
 
 // Hito 5B/6: ExecuteIndirect(DISPATCH_MESH) emulado (nunca llama al
 // ExecuteIndirect original con la firma mesh). Soporta pCountBuffer GPU-side
@@ -262,6 +266,9 @@ bool HandleDispatchMesh(ID3D12GraphicsCommandList6* self, UINT x, UINT y, UINT z
 bool HandleExecuteIndirectMesh(ID3D12GraphicsCommandList6* self, void* sig, UINT maxCount, ID3D12Resource* args,
                                UINT64 argsOff, ID3D12Resource* countBuf, UINT64 countOff,
                                const EmuClOps& ops) noexcept;
+bool HandleExecuteIndirectMeshReason(ID3D12GraphicsCommandList6* self, void* sig, UINT maxCount,
+                                     ID3D12Resource* args, UINT64 argsOff, ID3D12Resource* countBuf,
+                                     UINT64 countOff, const EmuClOps& ops, const char** outReason) noexcept;
 
 // Hotfix v0.10.6 (paridad Rust v0.10.7): aislamiento/restauracion de estado
 // Compute/Graphics del host y trazas opt-in MESH_HYBRID_TRACE_ROOTS=1.
@@ -280,6 +287,17 @@ void TraceClRsEvent(uintptr_t cl, const char* event, bool graphics, uintptr_t rs
 void TraceHostRootParam(bool graphics, UINT idx, const char* kind, uintptr_t cl) noexcept;
 void TraceRootParam(uintptr_t cl, bool graphics, UINT idx, uint32_t value, const char* kind) noexcept;
 void ResetTraceRootsStateForTest() noexcept;
+
+// v0.10.14: diagnostico TLS de fallo definitivo de scratch (captura).
+bool TakeScratchAllocDiag(ScratchAllocDiag& out) noexcept;
+uint64_t DebugScratchClamped() noexcept;
+uint64_t DebugScratchAllocFailed() noexcept;
+void DebugResetScratchStats() noexcept;
+void SetAutoFastOverrideForTest(int value) noexcept;
+uint64_t DebugMaxObservedInflight() noexcept;
+uint64_t DebugInflightWaitCount() noexcept;
+void DebugResetInflightStats() noexcept;
+uint64_t DebugIndirectSkipCount() noexcept;
 
 // M1: estado de upload ring por command list + fence por cola.
 void OnClReset(void* cl) noexcept;
@@ -309,7 +327,7 @@ void BindRootArgsImplTrackedForTest(ID3D12GraphicsCommandList* cl, const EmuClOp
                                     const std::vector<int32_t>* map,
                                     const std::vector<std::pair<uint32_t, uint32_t>>* shrink,
                                     const std::vector<std::pair<UINT, uint64_t>>* shrinkVas,
-                                    std::vector<mh::track::RootArg>* last) noexcept;
+                                    std::vector<mh::track::BoundRootArg>* last) noexcept;
 
 struct VariantSelectionTest {
     bool validGroupMatch = false;
@@ -348,6 +366,15 @@ struct ScratchDebugRange {
 };
 std::vector<ScratchDebugRange> DebugScratchRanges(ID3D12Device* dev) noexcept;
 std::vector<std::pair<uint32_t, uint64_t>> DebugUploadSlots(void* cl) noexcept;
+uint64_t DebugScratchClamped() noexcept;
+void DebugResetScratchStats() noexcept;
+uint64_t DebugScratchTotalBytes(ID3D12Device* dev) noexcept;
+uint32_t DebugScratchFastSlotCount(ID3D12Device* dev) noexcept;
+uint32_t DebugScratchFusionBatchCap(ID3D12Device* dev) noexcept;
+std::pair<uint64_t, uint64_t> DebugTopoCacheStats(ID3D12Device* dev) noexcept;
+std::pair<uint64_t, uint64_t> DebugTopoPlanStats(ID3D12Device* dev) noexcept;
+uint64_t DebugTopoFenceQueries(ID3D12Device* dev) noexcept;
+void ResetTopoDynamicStateForTest(ID3D12Device* dev) noexcept;
 // Overrides de test: -1 = env/auto, 0 = off, 1 = on.
 void SetBarrierFusionOverrideForTest(int value) noexcept;
 void SetTopoCacheEnabledOverrideForTest(int value) noexcept;
@@ -361,6 +388,29 @@ bool Tier0EnabledForTest() noexcept;
 void DebugCreateEmuDeviceForTest(void* key, uint32_t totalSlots) noexcept;
 bool DebugReserveUploadSlotsForTest(void* key, void* cl, uint32_t want) noexcept;
 void DebugDestroyEmuDeviceForTest(void* key) noexcept;
+// v0.10.16: EmuDevice de prueba con scratch/pool configurable (sin COM dev).
+void DebugCreateScratchEmuDeviceForTest(void* key, uint64_t totalScratchBytes,
+                                        uint32_t fusionBatchCap) noexcept;
+void DebugPushScratchOwnerForTest(void* key, uint64_t ownerCl, uint64_t gen, uint8_t kind,
+                                  uint64_t base, uint32_t slotStart, uint32_t slotLen,
+                                  const ScratchByteRange* ranges, size_t rangeCount,
+                                  const ScratchByteRange* trash, size_t trashCount) noexcept;
+void DebugRemoveScratchOwnersForClForTest(void* key, uint64_t ownerCl) noexcept;
+void DebugClearScratchOwnersForTest(void* key) noexcept;
+size_t DebugScratchOwnerCountForTest(void* key) noexcept;
+size_t DebugScratchOwnerRangeCountForTest(void* key, uint64_t ownerCl, uint8_t kind) noexcept;
+bool DebugAllocClScratchItemForTest(void* devKey, void* cl, bool isFast, uint64_t usedIdx,
+                                    uint64_t idxRegion, uint64_t usedVtx, bool compacted,
+                                    uint64_t vertexBytes, ScratchSlotAlloc& out) noexcept;
+bool DebugScratchConflictsOtherForTest(void* devKey, uint64_t ownerCl,
+                                       const ScratchSlotAlloc& alloc) noexcept;
+bool DebugScratchConflictsForeignAsForTest(void* devKey, uint64_t ownerCl,
+                                           const ScratchSlotAlloc& alloc) noexcept;
+bool DebugHasForeignFastConflictOwnerForTest(void* devKey, uint64_t ownerCl) noexcept;
+bool DebugScratchConflictsLegacyOrForeignForTest(void* devKey, uint64_t ownerCl,
+                                                 const ScratchSlotAlloc& alloc) noexcept;
+bool DebugScratchExtensionConflictsForTest(void* devKey, uint64_t ownerCl, uint64_t oldEnd,
+                                           uint64_t newEnd) noexcept;
 #endif
 
 }  // namespace mh::emu

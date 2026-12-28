@@ -1391,6 +1391,15 @@ int test_v0109_gpu_scratch_reuse_main();
 int test_v0109_gpu_parallel_cl_scratch_main();
 int test_v0109_gpu_as_non_as_same_cl_main();
 int test_v0109_gpu_tier0_upload_reset_main();
+int test_v01016_dxil_main();
+int test_v01016_runtime_main();
+int test_v01014_gpu_topo_auto_jason_parity_main();
+int test_v01015_gpu_wave_blocker_main();
+int test_v01015_gpu_zprepass_attr_parity_main();
+int test_v01015_gpu_indirect_fusion_recycle_main();
+int test_v01016_gpu_fallback_pso_linkage_main();
+int test_v01016_gpu_fallback_mass_timing_main(const wchar_t* resultPath);
+int test_v01016_gpu_fallback_mass_draws_main();
 
 int main(int argc, char** argv) {
     ConfigureAgilitySdkExportsAtStartup();
@@ -1410,6 +1419,22 @@ int main(int argc, char** argv) {
             return test_v0109_gpu_as_non_as_same_cl_main();
         if (std::strcmp(argv[1], "--gpu-v0109-tier0-upload-reset") == 0)
             return test_v0109_gpu_tier0_upload_reset_main();
+        if (std::strcmp(argv[1], "--gpu-v01014-topo-auto-parity") == 0)
+            return test_v01014_gpu_topo_auto_jason_parity_main();
+        if (std::strcmp(argv[1], "--gpu-v01015-wave-blocker") == 0)
+            return test_v01015_gpu_wave_blocker_main();
+        if (std::strcmp(argv[1], "--gpu-v01015-zprepass-attr-parity") == 0)
+            return test_v01015_gpu_zprepass_attr_parity_main();
+        if (std::strcmp(argv[1], "--gpu-v01015-indirect-fusion-recycle") == 0)
+            return test_v01015_gpu_indirect_fusion_recycle_main();
+        if (std::strcmp(argv[1], "--gpu-v01016-pso-linkage") == 0)
+            return test_v01016_gpu_fallback_pso_linkage_main();
+        if (std::strcmp(argv[1], "--gpu-v01016-fallback-mass-draws") == 0)
+            return test_v01016_gpu_fallback_mass_draws_main();
+        if (std::strcmp(argv[1], "--gpu-v01016-fallback-mass-timing") == 0 && argc == 3) {
+            const std::wstring resultPath = WidenArg(argv[2]);
+            return test_v01016_gpu_fallback_mass_timing_main(resultPath.c_str());
+        }
         if (std::strcmp(argv[1], "--cpu-microbench") == 0) return test_v0109_block3_microbench_main();
         if (std::strcmp(argv[1], "--warmer-debug-smoke") == 0) return test_warmer_debug_smoke_main();
         if (std::strcmp(argv[1], "--dump-registry") == 0 && argc == 3) {
@@ -1421,6 +1446,10 @@ int main(int argc, char** argv) {
                              "--gpu-block3-root-sig-topo-off | --gpu-v0109-barycentrics-root-sig | "
                              "--gpu-v0109-scratch-reuse | --gpu-v0109-parallel-cl-scratch | "
                              "--gpu-v0109-as-non-as-same-cl | --gpu-v0109-tier0-upload-reset | "
+                             "--gpu-v01014-topo-auto-parity | --gpu-v01015-wave-blocker | "
+                             "--gpu-v01015-zprepass-attr-parity | "
+                             "--gpu-v01015-indirect-fusion-recycle | --gpu-v01016-pso-linkage | "
+                             "--gpu-v01016-fallback-mass-draws | "
                              "--cpu-microbench | --warmer-debug-smoke | "
                              "--dump-registry <path>]\n");
         return 2;
@@ -1466,6 +1495,10 @@ int main(int argc, char** argv) {
     rc = test_v0109_block2_main();
     if (rc != 0) return rc;
     rc = test_v0109_block3_main();
+    if (rc != 0) return rc;
+    rc = test_v01016_dxil_main();
+    if (rc != 0) return rc;
+    rc = test_v01016_runtime_main();
     if (rc != 0) return rc;
     rc = RunRegistryLoaderTests();
     if (rc != 0) return rc;

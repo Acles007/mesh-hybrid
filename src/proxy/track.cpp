@@ -1075,17 +1075,8 @@ void ClState::emuDirtyReset() noexcept {
     }
     compute_state_dirty = false;
     graphics_state_dirty = false;
-    emuBoundTopoTri = false;
-    emuBoundOffValid = false;
-    emuBoundIbSize = 0;
-    emuBoundIbFmt = 0;
-    std::memset(emuBoundOff, 0, sizeof(emuBoundOff));
-    emuBoundComputeRs = nullptr;
-    emuBoundGfxRs = nullptr;
-    emuBoundArgsVer = 0;
-    emuBoundScratchVA = 0;
-    emuBoundGfxArgs.clear();
-    emuBoundCmpArgs.clear();
+    emuInvalidateAllBindings();
+    emuShrinkCbCache.clear();
     emuVariantCacheValid = false;
 }
 
@@ -1126,6 +1117,8 @@ void ClState::clearPendingDispatches() noexcept {
     pendingDispatches.clear();
     pendingAllocs.clear();
     pendingLastStateVer = 0;
+    emuScratchSlotReuseCursor = 0;
+    emuPendingHasNonfastAlloc = false;
     SetHasPendingDispatches(*this, false);
 }
 
@@ -1230,11 +1223,18 @@ void OnCmdSetRootSignature(void* cl, bool graphics, void* rs) {
                 s->emuBoundGfxRs = nullptr;
                 s->emuBoundArgsVer = 0;
                 s->emuBoundOffValid = false;
+                std::memset(s->emuBoundOff, 0, sizeof(s->emuBoundOff));
+                s->emuBoundTopoTri = false;
+                s->emuBoundIbSize = 0;
+                s->emuBoundIbFmt = 0;
+                s->emuBoundScratchVA = 0;
+                s->emuBoundGfxPso = nullptr;
                 s->emuBoundGfxArgs.clear();
             } else {
                 s->compute_state_dirty = false;
                 s->emuBoundComputeRs = nullptr;
                 s->emuBoundOffValid = false;
+                std::memset(s->emuBoundOff, 0, sizeof(s->emuBoundOff));
                 s->emuBoundCmpArgs.clear();
             }
             if (!s->graphics_state_dirty && !s->compute_state_dirty) {
@@ -1385,7 +1385,7 @@ void OnCmdWrite(void* cl, ID3D12Resource* dst, int writeKind) {
     }
 }
 
-void OnCmdDispatchMesh(void* cl, UINT x, UINT y, UINT z, bool emulated) {
+void OnCmdDispatchMesh(void* cl, UINT x, UINT y, UINT z, bool emulated, const char* skipReason) {
     if (!CaptureIsEnabled()) return;
     try {
         auto s = FindCl(cl);
@@ -1395,6 +1395,14 @@ void OnCmdDispatchMesh(void* cl, UINT x, UINT y, UINT z, bool emulated) {
         {
             std::shared_lock<std::shared_mutex> lk(g_dataMu);
             CaptureDispatchLocked(*s, cl, dseq, ctx);
+        }
+        std::string reason;
+        if (emulated) {
+            reason = "none";
+        } else if (skipReason && skipReason[0]) {
+            reason = skipReason;
+        } else {
+            reason = "unspecified";
         }
         std::string f;
         JsonAdd(f, "cmdlist_va", ctx.cmdlistVa);
@@ -1407,6 +1415,15 @@ void OnCmdDispatchMesh(void* cl, UINT x, UINT y, UINT z, bool emulated) {
         JsonAdd(f, "groups", JsonU64(GroupsMul3(x, y, z)));
         JsonAdd(f, "dispatch_seq", JsonU64(dseq));
         JsonAdd(f, "emulated", JsonBool(emulated));
+        JsonAdd(f, "skip_reason", JsonStr(reason));
+        if (!emulated && reason == "scratch_alloc_failed") {
+            mh::emu::ScratchAllocDiag diag{};
+            if (mh::emu::TakeScratchAllocDiag(diag)) {
+                JsonAdd(f, "needed_bytes", JsonU64(diag.neededBytes));
+                JsonAdd(f, "free_slots", JsonU64(diag.freeSlots));
+                JsonAdd(f, "max_run", JsonU64(diag.maxRun));
+            }
+        }
         JsonAdd(f, "buffers", ctx.buffersJson);
         Emit("dispatch_mesh", f, "dm:" + ctx.dedupe + ":" + std::to_string(x) + ":" + std::to_string(y) + ":" +
                                     std::to_string(z));
@@ -1415,7 +1432,7 @@ void OnCmdDispatchMesh(void* cl, UINT x, UINT y, UINT z, bool emulated) {
 }
 
 void OnCmdExecuteIndirect(void* cl, void* sig, UINT maxCount, ID3D12Resource* args, UINT64 argsOff,
-                          ID3D12Resource* count, UINT64 countOff) {
+                          ID3D12Resource* count, UINT64 countOff, bool emulated, const char* skipReason) {
     if (!CaptureIsEnabled() || !sig) return;
     try {
         SigInfo si;
@@ -1475,6 +1492,26 @@ void OnCmdExecuteIndirect(void* cl, void* sig, UINT maxCount, ID3D12Resource* ar
         JsonAdd(f, "groups_note", "\"gpu-only\"");
         JsonAdd(f, "args", "null");
         JsonAdd(f, "dispatch_seq", JsonU64(dseq));
+        JsonAdd(f, "emulated", JsonBool(emulated));
+        {
+            std::string reason;
+            if (emulated) {
+                reason = "none";
+            } else if (skipReason && skipReason[0]) {
+                reason = skipReason;
+            } else {
+                reason = "unspecified";
+            }
+            JsonAdd(f, "skip_reason", JsonStr(reason));
+            if (!emulated && reason == "scratch_alloc_failed") {
+                mh::emu::ScratchAllocDiag diag{};
+                if (mh::emu::TakeScratchAllocDiag(diag)) {
+                    JsonAdd(f, "needed_bytes", JsonU64(diag.neededBytes));
+                    JsonAdd(f, "free_slots", JsonU64(diag.freeSlots));
+                    JsonAdd(f, "max_run", JsonU64(diag.maxRun));
+                }
+            }
+        }
         JsonAdd(f, "buffers", ctx.buffersJson);
         Emit("execute_indirect_mesh", f,
              "ei:" + ctx.dedupe + ":" + std::to_string((uintptr_t)sig) + ":" + std::to_string(maxCount) + ":" +

@@ -9,8 +9,10 @@ Sin ``--cache-root`` el comportamiento es el de siempre: ``artifact_crc32 = 0``
 y el runtime degrada ``STATIC_FAST_PATH`` a ``FULL_COMPUTE_FALLBACK``.
 
 Con ``--cache-root <dir>`` (normalmente ``<logs>/cache/translated`` o
-``cache/translated``), tras generar cada entrada se busca el bundle
-``<cache-root>/v<convert_abi>/<layout_hash_hex16>/`` (contrato en
+``cache/translated``), tras generar cada entrada se busca el bundle en
+``<cache-root>/v11_cg14/<layout_hash_hex16>/`` (paridad packed) o
+``<cache-root>/v11_cg14/<layout_hash_hex16>_np/`` (paridad no-packed), con
+``DXIL_CODEGEN_REV = "v11_cg14"`` (paridad Rust v0.10.16; contrato en
 ``docs/HITO3_CONTRACT.md`` §1: ``meta.bin`` 208 B LE + artefactos
 ``fast_cs.dxil``, ``fast_vs.dxil``, ``fallback_cs.dxil``, ``fallback_vs.dxil``
 + ``bundle.crc32``). Si el bundle es válido y coherente con el ``layout_hash``,
@@ -1354,9 +1356,13 @@ def merge_collision_groups(groups: List[Group]) -> Group:
 # ---------------------------------------------------------------------------
 # Bundles convertidos (docs/HITO3_CONTRACT.md §1)
 # ---------------------------------------------------------------------------
-# <cache_root>/v<convert_abi>/<layout_hash_hex16>/
+# <cache_root>/v11_cg14/<layout_hash_hex16>[_np]/
 #   meta.bin (208 B LE packed), fast_cs.dxil, fast_vs.dxil,
 #   fallback_cs.dxil, fallback_vs.dxil, bundle.crc32 (hex 8 chars).
+#
+# La revision de codegen DXIL versiona el subdirectorio de cache (Rust
+# v0.10.16: DXIL_CODEGEN_REV = "v11_cg14"); el ABI binario 11 no cambia.
+DXIL_CODEGEN_REV = "v11_cg14"
 META_MAGIC = 0x544D484D  # "MHMT" LE
 META_VERSION = 1
 META_HEADER_SIZE = 208
@@ -1393,11 +1399,29 @@ VARIANT_FLAG_PACKED_ATTR = 1 << 9
 # Bits 0..9 definidos; 10..31 reservados y rechazados al parsear meta.bin.
 VARIANT_FLAGS_KNOWN = (1 << 10) - 1  # 0x3FF
 KAS_MAX_PAYLOAD_BYTES = 16384
-# Layout de scratch del contrato ABI 11 (espejo de src/dxil/dxil_converter.h).
-KSCRATCH_CAP = 256 << 20
-KMAX_FAST_GROUPS = 3264
-KDRAW_ARGS_OFFSET = 256 << 20
-KTRASH_OFFSET = (256 << 20) + (64 << 10)
+# Layout de scratch compacto del contrato ABI 11 (v0.10.12+, espejo de
+# crates/mh-dxil/src/meta.rs y src/dxil/dxil_converter.h).
+KSCRATCH_CAP = 48 << 20  # 0x03000000 (48 MiB)
+KINDIRECT_DRAW_ARG_STRIDE = 20
+KDRAW_ARGS_REGION_BYTES = 64 * 1024  # 64 KiB
+KINDIRECT_COUNT_RESERVE_BYTES = 256
+KMAX_FAST_GROUPS = (
+    KDRAW_ARGS_REGION_BYTES - KINDIRECT_COUNT_RESERVE_BYTES
+) // KINDIRECT_DRAW_ARG_STRIDE  # 3264
+KDRAW_ARGS_OFFSET = 48 << 20  # 0x03000000
+KINDIRECT_COUNT_OFFSET = KDRAW_ARGS_OFFSET + KDRAW_ARGS_REGION_BYTES - 16
+KTRASH_OFFSET = KDRAW_ARGS_OFFSET + KDRAW_ARGS_REGION_BYTES
+KTRASH_REGION_BYTES = 1 << 20  # 1 MiB
+KAS_HEADER_OFFSET = KTRASH_OFFSET + KTRASH_REGION_BYTES  # 0x03110000
+KAS_HEADER_BYTES = 256
+KAS_WORKLIST_OFFSET = KAS_HEADER_OFFSET + KAS_HEADER_BYTES  # 0x03110100
+KAS_WORKLIST_BYTES = 4 << 20
+KAS_PAYLOAD_POOL_OFFSET = KAS_WORKLIST_OFFSET + KAS_WORKLIST_BYTES  # 0x03510100
+KAS_PAYLOAD_POOL_BYTES = 16 << 20
+KSCRATCH_TOTAL = KAS_PAYLOAD_POOL_OFFSET + KAS_PAYLOAD_POOL_BYTES  # 0x04510100
+KEMU_VS_PARAMS_OFFSET = (
+    KDRAW_ARGS_OFFSET + KMAX_FAST_GROUPS * KINDIRECT_DRAW_ARG_STRIDE
+)
 # Alias conservado para consumidores existentes (scripts/bench_make_registry.py).
 COMPACTED_MAX_GROUPS = KMAX_FAST_GROUPS
 
@@ -1467,6 +1491,8 @@ class BundleApplyResult:
     fast_available: bool = False
     vertex_stride: int = 0
     vertex_stride_source: str = "provisional_zero"
+    # Paridad efectiva del FALLBACK en meta.bin (VARIANT_FLAG_PACKED_ATTR).
+    effective_packed: Optional[bool] = None
 
 
 def _unpack_variant(data: bytes, offset: int) -> MetaVariant:
@@ -1493,7 +1519,8 @@ def _unpack_variant(data: bytes, offset: int) -> MetaVariant:
 
 
 def validate_variant_flags(name: str, variant: MetaVariant, is_fast: bool) -> None:
-    """Valida VariantMeta.flags replicando la política C++ ValidateVariantBasic.
+    """Valida VariantMeta.flags replicando Rust `bundle_flags_valid` +
+    `validate_variant_basic` (v0.10.16).
 
     * Bits 0..9 definidos (VARIANT_FLAGS_KNOWN = 0x3FF); 10..31 reservados
       => rechazo.
@@ -1501,8 +1528,9 @@ def validate_variant_flags(name: str, variant: MetaVariant, is_fast: bool) -> No
       la variante fallback, y exigen AVAILABLE|INDEX_ONLY.
     * PACKED_ATTR (bit 9, Tier-1) solo se permite en la variante fallback.
     * NAN_FREE_FAST además entra en conflicto con NAN_SANITIZED.
-    * flags == 0 (variante no disponible) y el resto de combinaciones válidas
-      existentes se aceptan sin cambios.
+    * FAST: AVAILABLE e INDEX_ONLY deben ser coherentes (ambos o ninguno).
+    * FALLBACK: debe estar AVAILABLE, declarar NAN_SANITIZED y no puede llevar
+      REJECTED (flags exclusivos de FAST).
     """
     flags = variant.flags
     if (flags & ~VARIANT_FLAGS_KNOWN) != 0:
@@ -1510,33 +1538,60 @@ def validate_variant_flags(name: str, variant: MetaVariant, is_fast: bool) -> No
             f"meta.{name}.flags 0x{flags:x}: bits desconocidos/reservados "
             f"(máscara conocida 0x{VARIANT_FLAGS_KNOWN:x})"
         )
-    if is_fast and (flags & VARIANT_FLAG_PACKED_ATTR):
-        raise BundleError(
-            f"meta.{name}.flags: PACKED_ATTR no está permitido en la variante fast"
-        )
-    fast_only = (
-        ("NAN_FREE_FAST", VARIANT_FLAG_NAN_FREE_FAST),
-        ("INDEX_R16", VARIANT_FLAG_INDEX_R16),
-        ("COMPACTED", VARIANT_FLAG_COMPACTED),
-    )
-    need = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_INDEX_ONLY
-    for fname, bit in fast_only:
-        if not (flags & bit):
-            continue
-        if not is_fast:
+    if is_fast:
+        if flags & VARIANT_FLAG_PACKED_ATTR:
             raise BundleError(
-                f"meta.{name}.flags: {fname} no está permitido en la "
-                "variante fallback"
+                f"meta.{name}.flags: PACKED_ATTR no está permitido en la variante fast"
             )
-        if fname == "NAN_FREE_FAST" and (flags & VARIANT_FLAG_NAN_SANITIZED):
+        avail = bool(flags & VARIANT_FLAG_AVAILABLE)
+        index_only = bool(flags & VARIANT_FLAG_INDEX_ONLY)
+        if avail != index_only:
+            raise BundleError(
+                f"meta.{name}.flags 0x{flags:x}: FAST AVAILABLE/INDEX_ONLY "
+                "incoherente (deben activarse juntos)"
+            )
+        if (flags & VARIANT_FLAG_NAN_FREE_FAST) and (
+            flags & VARIANT_FLAG_NAN_SANITIZED
+        ):
             raise BundleError(
                 f"meta.{name}.flags: NAN_FREE_FAST entra en conflicto con "
                 "NAN_SANITIZED"
             )
-        if (flags & need) != need:
+        fast_only = (
+            ("NAN_FREE_FAST", VARIANT_FLAG_NAN_FREE_FAST),
+            ("INDEX_R16", VARIANT_FLAG_INDEX_R16),
+            ("COMPACTED", VARIANT_FLAG_COMPACTED),
+        )
+        need = VARIANT_FLAG_AVAILABLE | VARIANT_FLAG_INDEX_ONLY
+        for fname, bit in fast_only:
+            if not (flags & bit):
+                continue
+            if (flags & need) != need:
+                raise BundleError(
+                    f"meta.{name}.flags: {fname} requiere AVAILABLE|INDEX_ONLY"
+                )
+        return
+
+    forbidden_fb = (
+        ("INDEX_R16", VARIANT_FLAG_INDEX_R16),
+        ("COMPACTED", VARIANT_FLAG_COMPACTED),
+        ("NAN_FREE_FAST", VARIANT_FLAG_NAN_FREE_FAST),
+        ("REJECTED", VARIANT_FLAG_REJECTED),
+    )
+    for fname, bit in forbidden_fb:
+        if flags & bit:
             raise BundleError(
-                f"meta.{name}.flags: {fname} requiere AVAILABLE|INDEX_ONLY"
+                f"meta.{name}.flags: {fname} no está permitido en la "
+                "variante fallback"
             )
+    if not (flags & VARIANT_FLAG_AVAILABLE):
+        raise BundleError(
+            f"meta.{name}.flags: la variante fallback debe estar AVAILABLE"
+        )
+    if not (flags & VARIANT_FLAG_NAN_SANITIZED):
+        raise BundleError(
+            f"meta.{name}.flags: la variante fallback debe declarar NAN_SANITIZED"
+        )
 
 
 def validate_variant_index_size(
@@ -1604,26 +1659,67 @@ def validate_variant_scratch_offsets(name: str, variant: MetaVariant) -> None:
         )
 
 
-def validate_fast_scratch_layout(name: str, variant: MetaVariant) -> None:
-    """Valida la fórmula exacta de scratch de la variante FAST disponible.
+def _noncompacted_layout(
+    max_verts: int, max_prims: int, vertex_bytes: int, bpp: int
+) -> Optional[Tuple[int, int]]:
+    """Replica `check_non_compacted(bpp)` de Rust `validate_variant_basic`."""
+    cap = KSCRATCH_CAP
+    ib = max_prims * bpp
+    if vertex_bytes > cap or (
+        vertex_bytes != 0 and max_verts > cap // vertex_bytes
+    ):
+        return None
+    vb = max_verts * vertex_bytes
+    denom = ib + vb
+    if denom == 0 or denom > cap:
+        return None
+    groups = cap // denom
+    if groups == 0:
+        return None
+    region = _align_up_256(groups * ib)
+    while groups > 0 and region + groups * vb > cap:
+        groups -= 1
+    if groups == 0:
+        return None
+    return groups, region
 
-    Replica C++ ValidateVariantBasic/ValidateFastVariant:
-    * COMPACTED: idx_bytes = max_prims*3*index_size; limit = 3264, o
-      min(3264, 65536 // max_verts) si index_size == 2 (INDEX_R16).
-      expected_groups = min(cap // idx_bytes, limit);
-      expected_region = align256(expected_groups * idx_bytes).
-    * Legacy non-compacted: idx_bytes = max_prims*12 (R32);
-      expected_groups = cap // idx_bytes;
-      expected_region = align256(expected_groups * idx_bytes).
-    * Bucle while de ajuste para garantizar expected_region <= cap y
-      comparación exacta de max_groups e idx_region.
+
+def validate_variant_scratch_layout(
+    name: str, variant: MetaVariant, is_fast: bool
+) -> None:
+    """Valida max_verts/max_prims/numthreads y el layout exacto de scratch.
+
+    Replica `validate_variant_basic` de Rust v0.10.16 (`K_SCRATCH_CAP = 48 MiB`):
+    * FAST disponible: `vertex_bytes == 0`, cs/vs > 0; COMPACTED/INDEX_R16:
+      `idx_bytes = max_prims*3*index_size`, `limit = 3264` o
+      `min(3264, 65536 // max_verts)` si `index_size == 2`.
+      Legacy R32: `idx_bytes = max_prims*12`.
+    * FALLBACK: `vertex_bytes != 0`, cs/vs > 0, índice de salida 4 B; layout
+      non-compacted con `denom = max_prims*12 + max_verts*vertex_bytes`;
+      si no coincide se acepta el layout legacy LINE (`bpp = 8`).
+    * FAST no disponible: admite index_size {0,2,4} y no exige layout.
     """
-    if not (variant.flags & VARIANT_FLAG_AVAILABLE):
+    avail = bool(variant.flags & VARIANT_FLAG_AVAILABLE)
+    if not avail:
+        if variant.cs_size != 0 or variant.vs_size != 0:
+            raise BundleError(
+                f"meta.{name}: variante no disponible con artefactos "
+                f"(cs_size={variant.cs_size}, vs_size={variant.vs_size})"
+            )
         return
-    if variant.vertex_bytes != 0:
+    if variant.cs_size == 0 or variant.vs_size == 0:
         raise BundleError(
-            f"meta.{name}.vertex_bytes {variant.vertex_bytes} != 0 (FAST exige 0)"
+            f"meta.{name}: variante disponible sin artefactos "
+            f"(cs_size={variant.cs_size}, vs_size={variant.vs_size})"
         )
+    if is_fast:
+        if variant.vertex_bytes != 0:
+            raise BundleError(
+                f"meta.{name}.vertex_bytes {variant.vertex_bytes} != 0 (FAST exige 0)"
+            )
+    else:
+        if variant.vertex_bytes == 0:
+            raise BundleError(f"meta.{name}.vertex_bytes == 0 (fallback)")
     if not (1 <= variant.max_verts <= 256):
         raise BundleError(
             f"meta.{name}.max_verts {variant.max_verts} fuera de [1,256]"
@@ -1632,55 +1728,106 @@ def validate_fast_scratch_layout(name: str, variant: MetaVariant) -> None:
         raise BundleError(
             f"meta.{name}.max_prims {variant.max_prims} fuera de [1,256]"
         )
-    if variant.index_size not in (2, 4):
+    if (
+        variant.numthreads_x == 0
+        or variant.numthreads_y == 0
+        or variant.numthreads_z == 0
+    ):
         raise BundleError(
-            f"meta.{name}.index_size {variant.index_size} fuera de {{2,4}}"
+            f"meta.{name}.numthreads debe ser > 0 "
+            f"({variant.numthreads_x},{variant.numthreads_y},"
+            f"{variant.numthreads_z})"
         )
-    if (variant.flags & VARIANT_FLAG_COMPACTED) or (variant.flags & VARIANT_FLAG_INDEX_R16):
+
+    fast_compacted = is_fast and bool(
+        (variant.flags & VARIANT_FLAG_COMPACTED)
+        or (variant.flags & VARIANT_FLAG_INDEX_R16)
+    )
+    if fast_compacted:
+        idx_product = variant.max_groups * variant.max_verts
+        if idx_product > 0x7FFF_FFFF:
+            raise BundleError(
+                f"meta.{name}: max_groups*max_verts {idx_product} desborda i32"
+            )
+        if variant.index_size == 2:
+            if variant.max_verts > 65536:
+                raise BundleError(
+                    f"meta.{name}.max_verts {variant.max_verts} fuera de rango "
+                    "uint16 para FAST R16"
+                )
+            if idx_product > 65536:
+                raise BundleError(
+                    f"meta.{name}: max_groups*max_verts {idx_product} excede "
+                    "rango uint16 FAST R16"
+                )
         idx_bytes = variant.max_prims * 3 * variant.index_size
         if idx_bytes <= 0:
             raise BundleError(f"meta.{name}.idx_bytes inválido: {idx_bytes}")
         limit = KMAX_FAST_GROUPS
         if variant.index_size == 2:
-            if variant.max_verts == 0 or variant.max_verts > 65536:
-                raise BundleError(
-                    f"meta.{name}.max_verts {variant.max_verts} fuera de rango "
-                    "uint16 para FAST R16"
-                )
             limit = min(limit, 65536 // variant.max_verts)
         exp_groups = min(KSCRATCH_CAP // idx_bytes, limit)
-    else:
-        # Legacy non-compacted R32 (fórmula antigua con índice de 12 B/prims).
-        idx_bytes = variant.max_prims * 12
-        if idx_bytes <= 0:
-            raise BundleError(f"meta.{name}.idx_bytes inválido: {idx_bytes}")
-        exp_groups = KSCRATCH_CAP // idx_bytes
-    if exp_groups == 0:
-        raise BundleError(f"meta.{name}: max_groups esperado == 0")
-    exp_region = _align_up_256(exp_groups * idx_bytes)
-    while exp_groups > 0 and exp_region > KSCRATCH_CAP:
-        exp_groups -= 1
+        if exp_groups == 0:
+            raise BundleError(f"meta.{name}: max_groups esperado == 0")
         exp_region = _align_up_256(exp_groups * idx_bytes)
-    if exp_groups == 0:
-        raise BundleError(
-            f"meta.{name}: max_groups cero tras ajustar layout de scratch"
+        while exp_groups > 0 and exp_region > KSCRATCH_CAP:
+            exp_groups -= 1
+            exp_region = _align_up_256(exp_groups * idx_bytes)
+        if exp_groups == 0:
+            raise BundleError(
+                f"meta.{name}: max_groups cero tras ajustar layout de scratch"
+            )
+    else:
+        result = _noncompacted_layout(
+            variant.max_verts,
+            variant.max_prims,
+            variant.vertex_bytes,
+            12,
         )
-    if exp_region > KSCRATCH_CAP:
-        raise BundleError(
-            f"meta.{name}.idx_region esperado {exp_region} > cap {KSCRATCH_CAP}"
-        )
+        if result is None:
+            raise BundleError(
+                f"meta.{name}: scratch layout excede capacidad "
+                f"(cap={KSCRATCH_CAP})"
+            )
+        exp_groups, exp_region = result
+        if not is_fast and (
+            variant.max_groups != exp_groups
+            or variant.idx_region != exp_region
+        ):
+            legacy = _noncompacted_layout(
+                variant.max_verts,
+                variant.max_prims,
+                variant.vertex_bytes,
+                8,
+            )
+            if legacy is not None and (
+                variant.max_groups == legacy[0]
+                and variant.idx_region == legacy[1]
+            ):
+                exp_groups, exp_region = legacy
     if variant.max_groups != exp_groups:
         raise BundleError(
-            f"meta.{name}.max_groups {variant.max_groups} != esperado {exp_groups} "
-            f"(idx_bytes={idx_bytes}, compacted="
-            f"{bool(variant.flags & VARIANT_FLAG_COMPACTED)}, "
-            f"index_size={variant.index_size})"
+            f"meta.{name}.max_groups {variant.max_groups} != esperado "
+            f"{exp_groups} (compacted={fast_compacted}, "
+            f"index_size={variant.index_size}, cap={KSCRATCH_CAP})"
         )
     if variant.idx_region != exp_region:
         raise BundleError(
             f"meta.{name}.idx_region {variant.idx_region} != esperado "
-            f"{exp_region} (max_groups={exp_groups}, idx_bytes={idx_bytes})"
+            f"{exp_region} (max_groups={exp_groups}, cap={KSCRATCH_CAP})"
         )
+    if variant.vertex_bytes != 0:
+        prod = variant.max_groups * variant.max_verts
+        if prod * variant.vertex_bytes > KSCRATCH_CAP:
+            raise BundleError(
+                f"meta.{name}: max_groups*max_verts*vertex_bytes excede "
+                f"cap {KSCRATCH_CAP}"
+            )
+
+
+def validate_fast_scratch_layout(name: str, variant: MetaVariant) -> None:
+    """Compatibilidad: valida layout de la variante FAST."""
+    validate_variant_scratch_layout(name, variant, True)
 
 
 def parse_meta_file(data: bytes) -> MetaFile:
@@ -1742,27 +1889,185 @@ def parse_meta_file(data: bytes) -> MetaFile:
     validate_variant_index_size("fallback", meta.fallback, False)
     validate_variant_scratch_offsets("fast", meta.fast)
     validate_variant_scratch_offsets("fallback", meta.fallback)
-    validate_fast_scratch_layout("fast", meta.fast)
+    validate_variant_scratch_layout("fast", meta.fast, True)
+    validate_variant_scratch_layout("fallback", meta.fallback, False)
     return meta
 
 
-def bundle_dir_for(cache_root: Path, layout_hash: int, convert_abi: int) -> Path:
-    return Path(cache_root) / f"v{convert_abi}" / f"{layout_hash & rs.MASK64:016x}"
+def dxil_cache_dir_name() -> str:
+    """Nombre del subdirectorio de cache para la revision de codegen DXIL."""
+    return DXIL_CODEGEN_REV
 
 
-def load_bundle(
+def dxil_cache_dir(cache_root: Path) -> Path:
+    """Devuelve ``<cache_root>/v11_cg14`` (raiz de bundles por revision)."""
+    return Path(cache_root) / DXIL_CODEGEN_REV
+
+
+def bundle_dir_for_parity(
+    cache_root: Path, layout_hash: int, packed_attr: bool
+) -> Path:
+    """Directorio canonico por paridad efectiva del FALLBACK.
+
+    ``<cache_root>/v11_cg14/<layout16>`` para bundles packed (fallback con
+    ``VARIANT_FLAG_PACKED_ATTR``) y ``<cache_root>/v11_cg14/<layout16>_np``
+    para bundles no-packed.
+    """
+    base = dxil_cache_dir(cache_root)
+    name = f"{layout_hash & rs.MASK64:016x}"
+    if not packed_attr:
+        name += "_np"
+    return base / name
+
+
+def bundle_dir_for(
     cache_root: Path,
     layout_hash: int,
     convert_abi: int = rs.KCONVERT_ABI_CURRENT,
-) -> Tuple[MetaFile, Dict[str, bytes], str]:
-    """Carga y valida un bundle completo.
+    *,
+    packed_attr: Optional[bool] = None,
+) -> Path:
+    """Compatibilidad para consumidores que pasan ``convert_abi``.
 
-    Devuelve (meta, artefactos_por_nombre, bundle_crc32) o lanza
-    BundleMissing/BundleError. Valida: magic/version/header_size/reserved,
-    convert_abi, layout_hash, tamaños y CRC-32 individual de cada artefacto,
-    CRC-32 concatenado del bundle y coherencia con bundle.crc32.
+    El subdirectorio en disco ya no es ``v<convert_abi>`` sino ``v11_cg14``
+    (DXIL_CODEGEN_REV); el ABI binario 11 no cambia. Si ``packed_attr`` es
+    ``None`` se prefiere ``<layout16>`` si tiene ``meta.bin``, luego ``_np``
+    y, si no existe ninguno, ``<layout16>``.
     """
-    bdir = bundle_dir_for(cache_root, layout_hash, convert_abi)
+    del convert_abi  # ABI 11 se valida en meta.bin; el path usa DXIL_CODEGEN_REV
+    if packed_attr is None:
+        packed_dir = bundle_dir_for_parity(cache_root, layout_hash, True)
+        np_dir = bundle_dir_for_parity(cache_root, layout_hash, False)
+        if (packed_dir / "meta.bin").is_file():
+            return packed_dir
+        if (np_dir / "meta.bin").is_file():
+            return np_dir
+        return packed_dir
+    return bundle_dir_for_parity(cache_root, layout_hash, bool(packed_attr))
+
+
+def bundle_parity_compatible(requested_packed: bool, effective_packed: bool) -> bool:
+    """Compatibilidad de paridad Rust v0.10.16.
+
+    ``effective_packed`` solo es valido si se solicito packed; un bundle
+    no-packed es valido para ambos modos (LINE / sin atributos comprimibles y
+    legacy ``<layout16>`` no-packed leible con packing solicitado).
+    """
+    return (not effective_packed) or bool(requested_packed)
+
+
+def _bundle_dir_is_nonpacked(bundle_dir: Path) -> bool:
+    return Path(bundle_dir).name.endswith("_np")
+
+
+def parse_layout_hash_dir_name(name: str) -> Optional[int]:
+    """Parsea un nombre de directorio con exactamente 16 digitos hex."""
+    if not re.fullmatch(r"[0-9a-fA-F]{16}", name):
+        return None
+    return int(name, 16)
+
+
+def parse_bundle_dir_name(name: str) -> Optional[Tuple[int, bool]]:
+    """Parsea ``<layout16>`` (packed) o ``<layout16>_np`` (no-packed)."""
+    if name.endswith("_np"):
+        base = name[:-3]
+        lh = parse_layout_hash_dir_name(base)
+        return None if lh is None else (lh, False)
+    lh = parse_layout_hash_dir_name(name)
+    return None if lh is None else (lh, True)
+
+
+@dataclass
+class DiscoveredBundle:
+    dir_path: Path
+    dir_name: str
+    layout_hash: int
+    packed_attr: bool
+    name_valid: bool
+
+
+def discover_bundles(cache_root: Path) -> List[DiscoveredBundle]:
+    """Escanea ``<cache_root>/v11_cg14`` (solo directorios), ordenado por nombre.
+
+    Espejo de ``mh-warmer::logic::discover_bundles``: incluye directorios con
+    nombre invalido con ``name_valid=False`` (layout_hash=0, packed_attr=False).
+    """
+    base = dxil_cache_dir(cache_root)
+    if not base.is_dir():
+        return []
+    out: List[DiscoveredBundle] = []
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        parsed = parse_bundle_dir_name(entry.name)
+        out.append(
+            DiscoveredBundle(
+                dir_path=entry,
+                dir_name=entry.name,
+                layout_hash=parsed[0] if parsed is not None else 0,
+                packed_attr=parsed[1] if parsed is not None else False,
+                name_valid=parsed is not None,
+            )
+        )
+    out.sort(key=lambda d: d.dir_name)
+    return out
+
+
+def _read_bundle_artifact(
+    bundle_dir: Path, fname: str, size: int, crc: int
+) -> Optional[bytes]:
+    p = bundle_dir / fname
+    if size == 0:
+        if crc != 0:
+            raise BundleError(
+                f"{fname}: tamano declarado 0 con crc32 no nulo 0x{crc:08x}"
+            )
+        if p.exists():
+            try:
+                extra = p.read_bytes()
+            except OSError as exc:
+                raise BundleError(f"{fname}: no se pudo leer: {exc}") from exc
+            if len(extra) != 0:
+                raise BundleError(
+                    f"{fname}: tamano declarado 0 pero fichero de {len(extra)} B"
+                )
+        return None
+    if not p.is_file():
+        raise BundleError(f"falta artefacto {fname}")
+    try:
+        payload = p.read_bytes()
+    except OSError as exc:
+        raise BundleError(f"{fname}: no se pudo leer: {exc}") from exc
+    if len(payload) != size:
+        raise BundleError(
+            f"{fname}: tamano {len(payload)} != declarado {size}"
+        )
+    calc_crc = zlib.crc32(payload) & rs.MASK32
+    if calc_crc != crc:
+        raise BundleError(
+            f"{fname}: crc32 0x{calc_crc:08x} != declarado 0x{crc:08x}"
+        )
+    return payload
+
+
+def load_bundle_from_dir(
+    bundle_dir: Path,
+    layout_hash: int,
+    expected_packed: Optional[bool] = None,
+    convert_abi: int = rs.KCONVERT_ABI_CURRENT,
+) -> Tuple[MetaFile, Dict[str, bytes], int]:
+    """Carga y valida un bundle desde un directorio explicito.
+
+    Valida meta.bin (magic/version/header_size/ABI/layout_hash/flags conocidos
+    y combinaciones/paridad/campos de layout), paridad de directorio
+    (``_np`` nunca contiene meta packed), tamanos y CRC-32 por artefacto,
+    CRC-32 completo con ``fast_*`` incluidos y ``bundle.crc32``.
+    """
+    bdir = Path(bundle_dir)
     if not bdir.is_dir():
         raise BundleMissing(f"directorio de bundle ausente: {bdir}")
     meta_path = bdir / "meta.bin"
@@ -1786,80 +2091,62 @@ def load_bundle(
             f"meta.bin.layout_hash 0x{meta.layout_hash:016x} != "
             f"0x{layout_hash & rs.MASK64:016x}"
         )
+    meta_packed = bool(meta.fallback.flags & VARIANT_FLAG_PACKED_ATTR)
+    if _bundle_dir_is_nonpacked(bdir) and meta_packed:
+        raise BundleError(
+            f"meta.bin packed en directorio _np inconsistente: {bdir}"
+        )
+    if expected_packed is not None and not bundle_parity_compatible(
+        expected_packed, meta_packed
+    ):
+        raise BundleError(
+            "paridad de bundle incompatible: requested_packed="
+            f"{bool(expected_packed)} effective_packed={meta_packed}"
+        )
 
-    variant_specs = (
-        (meta.fast, "cs", meta.fast.cs_size, meta.fast.cs_crc32),
-        (meta.fast, "vs", meta.fast.vs_size, meta.fast.vs_crc32),
-        (meta.fallback, "cs", meta.fallback.cs_size, meta.fallback.cs_crc32),
-        (meta.fallback, "vs", meta.fallback.vs_size, meta.fallback.vs_crc32),
-    )
     artifacts: Dict[str, bytes] = {}
     chunks: List[bytes] = []
-    for fname, (_variant, _kind, size, crc) in zip(BUNDLE_ARTIFACT_NAMES, variant_specs):
-        p = bdir / fname
-        if size == 0:
-            if p.exists():
-                try:
-                    extra = p.read_bytes()
-                except OSError as exc:
-                    raise BundleError(f"{fname}: no se pudo leer: {exc}") from exc
-                if len(extra) != 0:
-                    raise BundleError(
-                        f"{fname}: tamaño declarado 0 pero fichero de {len(extra)} B"
-                    )
-            continue
-        if not p.is_file():
-            raise BundleError(f"falta artefacto {fname}")
-        try:
-            payload = p.read_bytes()
-        except OSError as exc:
-            raise BundleError(f"{fname}: no se pudo leer: {exc}") from exc
-        if len(payload) != size:
-            raise BundleError(
-                f"{fname}: tamaño {len(payload)} != declarado {size}"
-            )
-        calc_crc = zlib.crc32(payload) & rs.MASK32
-        if calc_crc != crc:
-            raise BundleError(
-                f"{fname}: crc32 0x{calc_crc:08x} != declarado 0x{crc:08x}"
-            )
-        artifacts[fname] = payload
-        chunks.append(payload)
+    artifact_specs = (
+        ("fast_cs.dxil", meta.fast.cs_size, meta.fast.cs_crc32),
+        ("fast_vs.dxil", meta.fast.vs_size, meta.fast.vs_crc32),
+        ("fallback_cs.dxil", meta.fallback.cs_size, meta.fallback.cs_crc32),
+        ("fallback_vs.dxil", meta.fallback.vs_size, meta.fallback.vs_crc32),
+    )
+    for fname, size, crc in artifact_specs:
+        payload = _read_bundle_artifact(bdir, fname, size, crc)
+        if payload is not None:
+            artifacts[fname] = payload
+            chunks.append(payload)
 
-    # Hito 7 (as_cs.dxil) y Hito 8B (tier0_vs.dxil) incluidos en bundle_crc32
-    extra_specs: List[Tuple[str, int, int]] = []
-    if meta.dxil_as_hash != 0 and meta.reserved[0] > 0:
-        extra_specs.append(("as_cs.dxil", meta.reserved[0], meta.reserved[1]))
-    elif meta.dxil_as_hash == 0 and meta.reserved[0] > 0:
-        extra_specs.append(("tier0_vs.dxil", meta.reserved[0], meta.reserved[1]))
-    for fname, size, crc in extra_specs:
-        p = bdir / fname
-        if not p.is_file():
-            raise BundleError(f"falta artefacto {fname}")
-        try:
-            payload = p.read_bytes()
-        except OSError as exc:
-            raise BundleError(f"{fname}: no se pudo leer: {exc}") from exc
-        if len(payload) != size:
-            raise BundleError(
-                f"{fname}: tamaño {len(payload)} != declarado {size}"
-            )
-        calc_crc = zlib.crc32(payload) & rs.MASK32
-        if calc_crc != crc:
-            raise BundleError(
-                f"{fname}: crc32 0x{calc_crc:08x} != declarado 0x{crc:08x}"
-            )
-        artifacts[fname] = payload
-        chunks.append(payload)
+    # Hito 7 (as_cs.dxil) y Hito 8B (tier0_vs.dxil) incluidos en bundle_crc32.
+    if meta.dxil_as_hash != 0:
+        payload = _read_bundle_artifact(
+            bdir, "as_cs.dxil", meta.reserved[0], meta.reserved[1]
+        )
+        if payload is not None:
+            artifacts["as_cs.dxil"] = payload
+            chunks.append(payload)
+    elif meta.reserved[0] != 0:
+        payload = _read_bundle_artifact(
+            bdir, "tier0_vs.dxil", meta.reserved[0], meta.reserved[1]
+        )
+        if payload is not None:
+            artifacts["tier0_vs.dxil"] = payload
+            chunks.append(payload)
 
-    canon_meta = bytearray(meta_raw)
-    canon_meta[META_BUNDLE_CRC_OFFSET : META_BUNDLE_CRC_OFFSET + 4] = b"\x00\x00\x00\x00"
-    calc_bundle_crc = zlib.crc32(bytes(canon_meta) + b"".join(chunks)) & rs.MASK32
     if meta.bundle_crc32 == 0:
         raise BundleError("meta.bin.bundle_crc32 == 0")
+    canon_meta = bytearray(meta_raw)
+    canon_meta[META_BUNDLE_CRC_OFFSET : META_BUNDLE_CRC_OFFSET + 4] = (
+        b"\x00\x00\x00\x00"
+    )
+    calc_bundle_crc = (
+        zlib.crc32(bytes(canon_meta) + b"".join(chunks)) & rs.MASK32
+    )
     if calc_bundle_crc != meta.bundle_crc32:
         raise BundleError(
-            f"bundle_crc32 0x{meta.bundle_crc32:08x} != calculado 0x{calc_bundle_crc:08x}"
+            f"bundle_crc32 0x{meta.bundle_crc32:08x} != calculado "
+            f"0x{calc_bundle_crc:08x}"
         )
 
     crc_path = bdir / "bundle.crc32"
@@ -1870,7 +2157,7 @@ def load_bundle(
     except (OSError, UnicodeDecodeError) as exc:
         raise BundleError(f"bundle.crc32 ilegible: {exc}") from exc
     if not re.fullmatch(r"[0-9a-fA-F]{8}", crc_text):
-        raise BundleError(f"bundle.crc32 con formato inválido: {crc_text!r}")
+        raise BundleError(f"bundle.crc32 con formato invalido: {crc_text!r}")
     if int(crc_text, 16) != meta.bundle_crc32:
         raise BundleError(
             f"bundle.crc32 (0x{int(crc_text, 16):08x}) != "
@@ -1878,6 +2165,115 @@ def load_bundle(
         )
     return meta, artifacts, meta.bundle_crc32
 
+
+def _try_load_bundle_dir(
+    bundle_dir: Path,
+    layout_hash: int,
+    expected_packed: bool,
+    convert_abi: int,
+) -> Tuple[
+    Optional[Tuple[MetaFile, Dict[str, bytes], int]],
+    Optional[Exception],
+    bool,
+]:
+    try:
+        return (
+            load_bundle_from_dir(
+                bundle_dir, layout_hash, expected_packed, convert_abi
+            ),
+            None,
+            False,
+        )
+    except BundleMissing as exc:
+        return None, exc, False
+    except (BundleError, OSError) as exc:
+        return None, exc, True
+
+
+def _resolve_bundle(
+    cache_root: Path,
+    layout_hash: int,
+    convert_abi: int,
+    requested_packed: bool,
+) -> Tuple[MetaFile, Dict[str, bytes], int, Path]:
+    """Resuelve el bundle canonico segun la regla Rust v0.10.16.
+
+    * ``requested_packed=True``: ``<layout16>`` packed > ``_np`` > legacy
+      ``<layout16>`` no-packed.
+    * ``requested_packed=False``: solo ``_np`` (meta packed en ``_np`` se
+      rechaza fail-closed; legacy ``<layout16>`` no se resuelve).
+    """
+    packed_dir = bundle_dir_for_parity(cache_root, layout_hash, True)
+    np_dir = bundle_dir_for_parity(cache_root, layout_hash, False)
+    if requested_packed:
+        hit_p, err_p, invalid_p = _try_load_bundle_dir(
+            packed_dir, layout_hash, True, convert_abi
+        )
+        if hit_p is not None and (
+            hit_p[0].fallback.flags & VARIANT_FLAG_PACKED_ATTR
+        ):
+            return hit_p[0], hit_p[1], hit_p[2], packed_dir
+        hit_np, err_np, invalid_np = _try_load_bundle_dir(
+            np_dir, layout_hash, False, convert_abi
+        )
+        if hit_np is not None:
+            return hit_np[0], hit_np[1], hit_np[2], np_dir
+        if hit_p is not None:
+            return hit_p[0], hit_p[1], hit_p[2], packed_dir
+        if invalid_p and err_p is not None:
+            raise err_p
+        if invalid_np and err_np is not None:
+            raise err_np
+        raise BundleMissing(
+            f"directorio de bundle ausente: {packed_dir} (y {np_dir})"
+        )
+    hit_np, err_np, invalid_np = _try_load_bundle_dir(
+        np_dir, layout_hash, False, convert_abi
+    )
+    if hit_np is not None:
+        return hit_np[0], hit_np[1], hit_np[2], np_dir
+    if invalid_np and err_np is not None:
+        raise err_np
+    raise BundleMissing(
+        f"directorio de bundle _np ausente: {np_dir}"
+    )
+
+
+def load_bundle_with_dir(
+    cache_root: Path,
+    layout_hash: int,
+    convert_abi: int = rs.KCONVERT_ABI_CURRENT,
+    packed_attr: Optional[bool] = None,
+) -> Tuple[MetaFile, Dict[str, bytes], int, Path]:
+    """Como :func:`load_bundle` pero devuelve tambien el directorio resuelto."""
+    if convert_abi != rs.KCONVERT_ABI_CURRENT:
+        raise BundleError(
+            f"convert_abi {convert_abi} != {rs.KCONVERT_ABI_CURRENT}"
+        )
+    requested_packed = True if packed_attr is None else bool(packed_attr)
+    meta, artifacts, crc, bdir = _resolve_bundle(
+        Path(cache_root), layout_hash, convert_abi, requested_packed
+    )
+    return meta, artifacts, crc, bdir
+
+
+def load_bundle(
+    cache_root: Path,
+    layout_hash: int,
+    convert_abi: int = rs.KCONVERT_ABI_CURRENT,
+    packed_attr: Optional[bool] = None,
+) -> Tuple[MetaFile, Dict[str, bytes], int]:
+    """Carga y valida un bundle completo.
+
+    Devuelve (meta, artefactos_por_nombre, bundle_crc32) o lanza
+    BundleMissing/BundleError. Con ``packed_attr=None`` aplica la resolucion
+    canonica de Rust v0.10.16 (prefiere ``<layout16>`` packed, luego ``_np``,
+    luego legacy ``<layout16>`` no-packed).
+    """
+    meta, artifacts, crc, _bdir = load_bundle_with_dir(
+        cache_root, layout_hash, convert_abi, packed_attr=packed_attr
+    )
+    return meta, artifacts, crc
 
 def validate_meta_against_entry(meta: MetaFile, entry: rs.RegistryEntry) -> None:
     """Comprueba identidad y geometría/metadata del bundle contra la entrada."""
@@ -1984,35 +2380,48 @@ def validate_meta_against_entry(meta: MetaFile, entry: rs.RegistryEntry) -> None
 
 
 def apply_bundle_to_entry(
-    entry: rs.RegistryEntry, cache_root: Optional[Path]
+    entry: rs.RegistryEntry,
+    cache_root: Optional[Path],
+    packed_attr: Optional[bool] = None,
 ) -> BundleApplyResult:
-    """Enriquece una entrada con el bundle convertido si es válido.
+    """Enriquece una entrada con el bundle convertido si es valido.
 
     Fail-safe: ante cualquier duda/ausencia/error deja artifact_crc32 = 0 y
     devuelve status missing/invalid con el motivo. No muta la entrada salvo
-    en caso de bundle totalmente válido.
+    en caso de bundle totalmente valido.
+
+    Resolucion de directorio (``bundle_dir`` del resultado = directorio real):
+    * ``packed_attr=None``: resolucion canonica Rust v0.10.16 (request packed):
+      prefiere ``<cache_root>/v11_cg14/<layout16>`` packed, luego
+      ``<layout16>_np`` no-packed y por ultimo legacy ``<layout16>`` no-packed.
+    * ``packed_attr=True``: igual que arriba (acepta packed y no-packed).
+    * ``packed_attr=False``: solo acepta el directorio canonico ``_np``
+      (rechaza fail-closed meta packed en ``_np``; no resuelve legacy).
     """
     if cache_root is None:
         return BundleApplyResult(ok=False, status="not_requested")
     lh = entry.identity.layout_hash
     abi = entry.classify.convert_abi
-    bdir = bundle_dir_for(cache_root, lh, abi)
+    requested_packed = True if packed_attr is None else bool(packed_attr)
+    failure_dir = bundle_dir_for_parity(cache_root, lh, requested_packed)
     try:
-        meta, _artifacts, bundle_crc = load_bundle(cache_root, lh, abi)
+        meta, _artifacts, bundle_crc, bdir = load_bundle_with_dir(
+            cache_root, lh, abi, packed_attr=requested_packed
+        )
         validate_meta_against_entry(meta, entry)
     except BundleMissing as exc:
         return BundleApplyResult(
             ok=False,
             status="missing",
             error=str(exc),
-            bundle_dir=str(bdir),
+            bundle_dir=str(failure_dir),
         )
     except (BundleError, OSError) as exc:
         return BundleApplyResult(
             ok=False,
             status="invalid",
             error=str(exc),
-            bundle_dir=str(bdir),
+            bundle_dir=str(failure_dir),
         )
 
     flags = entry.classify.flags
@@ -2028,7 +2437,7 @@ def apply_bundle_to_entry(
             flags |= rs.MregFlags.NAN_SANITIZED
         if v.flags & VARIANT_FLAG_NEEDS_LOWER16:
             flags |= rs.MregFlags.NEEDS_LOWER16
-    # Sincronización de entry.geometry.vertex_stride con meta.bin:
+    # Sincronizacion de entry.geometry.vertex_stride con meta.bin:
     #   FAST realmente disponible (AVAILABLE|INDEX_ONLY) => 0 (VS mode)
     #   sin FAST pero con FALLBACK disponible          => fallback.vertex_bytes
     #   sin variantes disponibles                      => 0
@@ -2045,6 +2454,7 @@ def apply_bundle_to_entry(
     entry.classify.flags = flags
     entry.classify.entry_crc32 = 0  # se recalcula al serializar el registro
     entry.name_artifact.artifact_crc32 = bundle_crc
+    effective_packed = bool(meta.fallback.flags & VARIANT_FLAG_PACKED_ATTR)
     return BundleApplyResult(
         ok=True,
         status="valid",
@@ -2054,6 +2464,7 @@ def apply_bundle_to_entry(
         fast_available=fast_ok,
         vertex_stride=applied_stride,
         vertex_stride_source=stride_source,
+        effective_packed=effective_packed,
     )
 
 
@@ -2788,8 +3199,9 @@ def analyze(
         notes_extra.extend(
             [
                 "--cache-root activo: artifact_crc32 se rellena con el "
-                "bundle_crc32 de <cache_root>/v<convert_abi>/<layout_hash_hex16>/"
-                " (meta.bin + artefactos fast_cs/fast_vs/fallback_cs/fallback_vs); "
+                f"bundle_crc32 de <cache_root>/{DXIL_CODEGEN_REV}/"
+                "<layout_hash_hex16>[_np]/ (packed / no-packed; meta.bin + "
+                "artefactos fast_cs/fast_vs/fallback_cs/fallback_vs); "
                 "bundle ausente/corrupto/incoherente => artifact_crc32=0 y warning",
                 "uso normal Hito 3/4: --assets-root <assets> --logs "
                 "<logs/capture.jsonl> --cache-root <cache_root>; el Hito 4 "
@@ -2881,8 +3293,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default="",
         help=(
             "directorio raíz de bundles convertidos "
-            "<cache_root>/v<convert_abi>/<layout_hash_hex16>/ (vacío = no "
-            "consultar bundles; artifact_crc32=0 y fallback). Con --assets-root "
+            f"<cache_root>/{DXIL_CODEGEN_REV}/<layout_hash_hex16>[_np]/ "
+            "(packed/no-packed; vacío = no consultar bundles; "
+            "artifact_crc32=0 y fallback). Con --assets-root "
             "y --logs permite habilitar STATIC_FAST_PATH cuando los bundles son "
             "válidos; el Hito 4 (mesh_warmer) lo automatizará"
         ),

@@ -20,8 +20,9 @@ namespace mh::dxil {
 inline constexpr uint32_t kMetaMagic = 0x544D484Du;  // "MHMT" LE
 inline constexpr uint16_t kMetaVersion = 1u;
 inline constexpr uint32_t kMetaHeaderSize = 208u;
-inline constexpr uint32_t kScratchCap = 256u << 20;
-inline constexpr uint32_t kDrawArgsOffset = kScratchCap;
+// v0.10.12: layout compacto de scratch (48 MiB de datos por item).
+inline constexpr uint32_t kScratchCap = 48u << 20;
+inline constexpr uint32_t kDrawArgsOffset = kScratchCap;  // 0x03000000
 // Hito 5B (ABI 11): region de argumentos indirectos por grupo en scratch.
 // [kDrawArgsOffset, kDrawArgsOffset + kDrawArgsRegionBytes) aloja
 // kMaxFastGroups records D3D12_DRAW_INDEXED_ARGUMENTS (5 dwords = 20 B) y,
@@ -31,23 +32,45 @@ inline constexpr uint32_t kDrawArgsRegionBytes = 64u * 1024u;
 inline constexpr uint32_t kIndirectCountReserveBytes = 256u;
 inline constexpr uint32_t kMaxFastGroups =
     (kDrawArgsRegionBytes - kIndirectCountReserveBytes) / kIndirectDrawArgStride;  // 3264
+// v0.10.12: registro compartido de 32 B que escribe el CS index-only para el VS:
+// [dimx, dimy, dimz, 0, magic_x, magic_y, 0, 0] en el hueco libre antes del
+// contador de grupos.
+inline constexpr uint32_t kEmuVsParamsOffset =
+    kDrawArgsOffset + kMaxFastGroups * kIndirectDrawArgStride;  // 0x0300FF00
+inline constexpr uint32_t kEmuVsParamsBytes = 32u;
 inline constexpr uint32_t kIndirectCountOffset =
-    kDrawArgsOffset + kDrawArgsRegionBytes - 16u;  // contador groups (u32)
-inline constexpr uint32_t kTrashOffset = kScratchCap + kDrawArgsRegionBytes;
+    kDrawArgsOffset + kDrawArgsRegionBytes - 16u;  // 0x0300FFF0 contador groups (u32)
+inline constexpr uint32_t kTrashOffset = kScratchCap + kDrawArgsRegionBytes;  // 0x03010000
 // Hito 7 Fase 3: region de emulacion Amplification Shader (AS + MS) dentro del
 // mismo scratch u0/t0 (space 999), sin anadir parametros root.
 inline constexpr uint32_t kTrashRegionBytes = 1u << 20;  // 1 MiB
-inline constexpr uint32_t kAsHeaderOffset = kTrashOffset + kTrashRegionBytes;  // 0x10110000
+inline constexpr uint32_t kAsHeaderOffset = kTrashOffset + kTrashRegionBytes;  // 0x03110000
 inline constexpr uint32_t kAsHeaderBytes = 256u;
 inline constexpr uint32_t kAsDispatchArgsOffset = kAsHeaderOffset + 16u;  // {x,y,z} u32
-inline constexpr uint32_t kAsWorklistOffset = kAsHeaderOffset + kAsHeaderBytes;  // 0x10110100
+inline constexpr uint32_t kAsWorklistOffset = kAsHeaderOffset + kAsHeaderBytes;  // 0x03110100
 inline constexpr uint32_t kAsWorklistEntryBytes = 16u;  // {payloadSlot, lgx, lgy, lgz}
 inline constexpr uint32_t kAsWorklistBytes = 4u << 20;  // 4 MiB (262,144 entradas)
 inline constexpr uint32_t kAsMaxWorklistEntries = kAsWorklistBytes / kAsWorklistEntryBytes;
-inline constexpr uint32_t kAsPayloadPoolOffset = kAsWorklistOffset + kAsWorklistBytes;  // 0x10510100
+inline constexpr uint32_t kAsPayloadPoolOffset = kAsWorklistOffset + kAsWorklistBytes;  // 0x03510100
 inline constexpr uint32_t kAsPayloadPoolBytes = 16u << 20;  // 16 MiB
 inline constexpr uint32_t kAsMaxPayloadBytes = 16384u;
-inline constexpr uint32_t kScratchTotal = kAsPayloadPoolOffset + kAsPayloadPoolBytes;
+inline constexpr uint32_t kScratchTotal = kAsPayloadPoolOffset + kAsPayloadPoolBytes;  // 0x04510100
+
+static_assert(kScratchCap == (48u << 20), "kScratchCap debe ser 48 MiB");
+static_assert(kDrawArgsOffset == 0x03000000u, "kDrawArgsOffset");
+static_assert(kIndirectCountOffset == 0x0300FFF0u, "kIndirectCountOffset");
+static_assert(kEmuVsParamsOffset == 0x0300FF00u, "kEmuVsParamsOffset");
+static_assert(kEmuVsParamsOffset + kEmuVsParamsBytes <= kIndirectCountOffset,
+              "registro VS params no cabe antes del contador");
+static_assert(kTrashOffset == 0x03010000u, "kTrashOffset");
+static_assert(kAsHeaderOffset == 0x03110000u, "kAsHeaderOffset");
+static_assert(kAsWorklistOffset == 0x03110100u, "kAsWorklistOffset");
+static_assert(kAsPayloadPoolOffset == 0x03510100u, "kAsPayloadPoolOffset");
+static_assert(kScratchTotal == 0x04510100u, "kScratchTotal");
+
+// v0.10.16: revision de codegen DXIL/cache (subdirectorio <cacheRoot>/v11_cg14).
+inline constexpr const char* kDxilCodegenRev = "v11_cg14";
+inline constexpr const wchar_t* kDxilCodegenRevW = L"v11_cg14";
 
 inline constexpr uint32_t kVariantFlagAvailable    = 1u << 0;
 inline constexpr uint32_t kVariantFlagIndexOnly    = 1u << 1;
@@ -110,8 +133,8 @@ struct VariantMeta {
     uint32_t vertex_bytes;      // offset 8  : 0 en FAST/index-only
     uint32_t max_groups;        // offset 12 : grupos scratch
     uint32_t idx_region;        // offset 16 : offset de vertices en scratch (256 align)
-    uint32_t draw_args_offset;  // offset 20 : kDrawArgsOffset (256 MiB)
-    uint32_t trash_offset;      // offset 24 : kTrashOffset (256 MiB + 64 KiB)
+    uint32_t draw_args_offset;  // offset 20 : kDrawArgsOffset (48 MiB)
+    uint32_t trash_offset;      // offset 24 : kTrashOffset (48 MiB + 64 KiB)
     uint16_t numthreads_x;      // offset 28
     uint16_t numthreads_y;      // offset 30
     uint16_t numthreads_z;      // offset 32
@@ -266,6 +289,57 @@ inline void SetTier0VsMeta(MetaFile& meta, uint32_t size, uint32_t crc) noexcept
 }
 
 ConvertResult ConvertMeshShader(const ConvertRequest& req);
+
+// v0.10.12/v0.10.16: cache versionada por revision de codegen DXIL.
+// `DxilCacheDir(cache_root)` devuelve `<cache_root>/v11_cg14` (o `v11_cg14`
+// si cache_root esta vacio). Los bundles viven en
+// `<DxilCacheDir>/<layout16>` (FALLBACK packed efectivo) o
+// `<DxilCacheDir>/<layout16>_np` (FALLBACK no-packed efectivo, incluidos MS
+// LINE y MS sin atributos comprimibles). Helpers publicos para que
+// proxy/warmer resuelvan y descubran bundles con la misma regla.
+std::wstring DxilCacheDir(const std::wstring& cache_root);
+std::wstring BundleDirWithParity(const std::wstring& cache_root, uint64_t layout_hash,
+                                 bool packed_attr);
+// Regla unica de compatibilidad parity: `!effective || requested`.
+// - effective_packed=true solo es valido si requested_packed=true;
+// - effective_packed=false es valido para ambos (LINE / sin comprimibles /
+//   bundles legacy no-packed en `<layout16>`).
+bool BundleParityCompatible(bool requested_packed, bool effective_packed);
+bool BundleDirIsNonPacked(const std::wstring& bundle_dir);
+
+// Expectativa minima para materializar FALLBACK desde `meta_index.bin`
+// (equivalente a `FallbackBundleExpectation` de Rust). `packed_attr` es la
+// paridad EFECTIVA de FALLBACK esperada y debe coincidir exactamente con
+// `meta.fallback.flags & PACKED_ATTR`.
+struct FallbackBundleExpectation {
+    uint64_t layout_hash = 0;
+    bool packed_attr = false;
+    uint32_t bundle_crc = 0;
+    uint32_t max_verts = 0;
+    uint32_t max_prims = 0;
+    uint32_t vertex_bytes = 0;
+    uint32_t max_groups = 0;
+    uint32_t idx_region = 0;
+};
+
+// Carga y valida un bundle desde `bundle_dir`:
+// - expected_packed = -1 (sin chequeo de directorio), 0 (no-packed), 1 (packed).
+// Valida meta.bin (magic/version/header/ABI/layout/reserved/flags/scratch),
+// paridad efectiva (`_np` nunca contiene meta packed), artefactos por tamano y
+// CRC, `bundle.crc32` y CRC completo. Fail-closed.
+bool LoadBundleFromDir(const std::wstring& bundle_dir, uint64_t layout_hash,
+                       int expected_packed, MetaFile& out_meta,
+                       std::vector<uint8_t>* out_fast_cs = nullptr,
+                       std::vector<uint8_t>* out_fast_vs = nullptr,
+                       std::vector<uint8_t>* out_fallback_cs = nullptr,
+                       std::vector<uint8_t>* out_fallback_vs = nullptr,
+                       std::string* err = nullptr,
+                       std::vector<uint8_t>* out_as_cs = nullptr,
+                       std::vector<uint8_t>* out_tier0_vs = nullptr,
+                       std::wstring* out_bundle_dir = nullptr);
+
+// Wrapper legacy: intenta `<layout16>` (expected packed=true, acepta legacy
+// no-packed) y despues `<layout16>_np` (expected packed=false).
 bool LoadBundle(const std::wstring& cache_root, uint64_t layout_hash,
                 MetaFile& out_meta, std::vector<uint8_t>* out_fast_cs = nullptr,
                 std::vector<uint8_t>* out_fast_vs = nullptr,
@@ -273,8 +347,42 @@ bool LoadBundle(const std::wstring& cache_root, uint64_t layout_hash,
                 std::vector<uint8_t>* out_fallback_vs = nullptr,
                 std::string* err = nullptr,
                 std::vector<uint8_t>* out_as_cs = nullptr,
-                std::vector<uint8_t>* out_tier0_vs = nullptr);
+                std::vector<uint8_t>* out_tier0_vs = nullptr,
+                std::wstring* out_bundle_dir = nullptr);
+
+// Resuelve por paridad solicitada (equivalente a `load_bundle_with_parity`):
+// - requested=false: solo `<layout16>_np` no-packed.
+// - requested=true: prefiere `<layout16>` packed; si no, `<layout16>_np`
+//   no-packed; si no, acepta legacy `<layout16>` no-packed.
+bool LoadBundleWithParity(const std::wstring& cache_root, uint64_t layout_hash,
+                          bool packed_attr, MetaFile& out_meta,
+                          std::vector<uint8_t>* out_fast_cs = nullptr,
+                          std::vector<uint8_t>* out_fast_vs = nullptr,
+                          std::vector<uint8_t>* out_fallback_cs = nullptr,
+                          std::vector<uint8_t>* out_fallback_vs = nullptr,
+                          std::string* err = nullptr,
+                          std::vector<uint8_t>* out_as_cs = nullptr,
+                          std::vector<uint8_t>* out_tier0_vs = nullptr,
+                          std::wstring* out_bundle_dir = nullptr);
+
+// Valida `meta.bin`, flags conocidos, paridad exacta respecto a `exp`, campos
+// de layout, artefactos y CRC completo antes de devolver FALLBACK (fail-closed).
+bool LoadFallbackBundleValidated(const std::wstring& bundle_dir,
+                                 const FallbackBundleExpectation& exp,
+                                 std::vector<uint8_t>* out_fallback_cs,
+                                 std::vector<uint8_t>* out_fallback_vs,
+                                 std::string* err = nullptr);
+bool LoadFallbackBundleForParity(const std::wstring& cache_root,
+                                 const FallbackBundleExpectation& exp,
+                                 std::vector<uint8_t>* out_fallback_cs,
+                                 std::vector<uint8_t>* out_fallback_vs,
+                                 std::string* err = nullptr);
+
 std::wstring BundleDir(const std::wstring& cache_root, uint64_t layout_hash);
+inline std::wstring BundleDir(const std::wstring& cache_root, uint64_t layout_hash,
+                              bool packed_attr) {
+    return BundleDirWithParity(cache_root, layout_hash, packed_attr);
+}
 std::vector<uint8_t> Lower16Bytecode(const std::vector<uint8_t>& bytecode,
                                      std::int32_t* hr, std::string* err);
 std::vector<uint8_t> NullVsBytecode();
@@ -292,5 +400,7 @@ bool CacheMetaMatchesRequestForTest(const MetaFile& meta,
                                     const ConvertRequest& req,
                                     uint64_t eff_ms, uint64_t eff_ps,
                                     uint64_t eff_as);
+// v0.10.11: expone la validacion de flags cruzados usada por los loaders.
+bool BundleFlagsValidForTest(const MetaFile& meta);
 
 }  // namespace mh::dxil

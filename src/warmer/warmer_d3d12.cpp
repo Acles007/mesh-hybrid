@@ -23,9 +23,9 @@
 #include <tuple>
 #include <vector>
 
-// Carga dinamica del d3d12.dll REAL de System32 (patron refs/SCSKiller): aunque
-// el target enlaza d3d12.lib, no se referencia ningun export importado, de modo
-// que si mesh_warmer.exe convive con el proxy d3d12.dll este no se carga.
+// Carga dinamica del d3d12.dll REAL de System32 (patron refs/SCSKiller): sin
+// imports estaticos de d3d12.lib/dxgi.lib, de modo que si mesh_warmer.exe
+// convive con el proxy d3d12.dll este no se carga.
 namespace {
 
 using PFN_CreateDeviceDyn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -34,6 +34,26 @@ using PFN_SerializeVrsDyn =
 using PFN_CreateVersionedRsDeserializerDyn = PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER;
 using PFN_GetInterfaceDyn = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
 using PFN_GetDebugInterfaceDyn = HRESULT(WINAPI*)(REFIID, void**);
+using PFN_CreateDXGIFactory1Dyn = HRESULT(WINAPI*)(REFIID, void**);
+
+struct DxgiRealApi {
+    HMODULE mod = nullptr;
+    PFN_CreateDXGIFactory1Dyn createFactory1 = nullptr;
+};
+
+const DxgiRealApi& RealDxgi() {
+    static DxgiRealApi api;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        HMODULE m = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!m) m = LoadLibraryW(L"dxgi.dll");
+        api.mod = m;
+        if (!m) return;
+        api.createFactory1 = reinterpret_cast<PFN_CreateDXGIFactory1Dyn>(
+            reinterpret_cast<void*>(GetProcAddress(m, "CreateDXGIFactory1")));
+    });
+    return api;
+}
 
 struct D3D12RealApi {
     HMODULE mod = nullptr;
@@ -773,8 +793,12 @@ struct DeviceInfo {
 std::string AdapterName(ID3D12Device* dev) {
     try {
         if (!dev) return "unknown";
+        const DxgiRealApi& dxgi = RealDxgi();
         Com<IDXGIFactory4> factory;
-        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.Put()))) || !factory) return "unknown";
+        if (!dxgi.createFactory1 ||
+            FAILED(dxgi.createFactory1(IID_PPV_ARGS(factory.Put()))) || !factory) {
+            return "unknown";
+        }
         Com<IDXGIAdapter1> adapter;
         const LUID luid = dev->GetAdapterLuid();
         if (FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter.Put()))) || !adapter) return "unknown";

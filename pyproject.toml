@@ -1,6 +1,6 @@
 [project]
 name = "mesh-hybrid-tools"
-version = "0.1.0"
+version = "0.10.8"
 description = "Herramientas offline (schema/analizador) del proxy híbrido D3D12 mesh-hybrid"
 requires-python = ">=3.10"
 dependencies = []

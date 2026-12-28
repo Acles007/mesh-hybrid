@@ -1230,8 +1230,8 @@ if ($isColdStartMode) {
         ConversionMode = 'VS mode'
         Reps = $meReps
     }
-    # --- mesh-hybrid FAST artifacts (bundle v11 + registry + verificacion, una vez) ---
-    Write-Host '      [mh_prep] generacion bundle v11 + mesh_registry.bin FAST + verificacion ...'
+    # --- mesh-hybrid FAST artifacts (bundle v11_cg14 + registry + verificacion, una vez) ---
+    Write-Host '      [mh_prep] generacion bundle v11_cg14 + mesh_registry.bin FAST + verificacion ...'
     $prepRun = New-RunDirectory -Name 'mh_prep' -D3D12Core $agilityCore -Harness $HarnessExe
     foreach ($f in @(@($mhDll, 'd3d12.dll'), @((Join-Path $mhOutDir 'dxcompiler.dll'), 'dxcompiler.dll'), @((Join-Path $mhOutDir 'dxil.dll'), 'dxil.dll'))) {
         Copy-Item $f[0] (Join-Path $prepRun $f[1]) -Force
@@ -1252,8 +1252,9 @@ if ($isColdStartMode) {
 
     $prepRegistry = Join-Path $prepRun 'logs\mesh_registry.bin'
     # Multi-PSO: cada bytecode PS distinto produce su propio layout_hash -> N bundles
-    # en cache\translated\v11; bench_make_registry necesita --all-bundles (ids
-    # 1337..1337+N-1). Con PsoCount=1 se mantiene el comando single-bundle original.
+    # en cache\translated\v11_cg14 (<layout16> o <layout16>_np); bench_make_registry
+    # necesita --all-bundles (ids 1337..1337+N-1). Con PsoCount=1 se mantiene el
+    # comando single-bundle original.
     $regMultiFlag = $(if ($PsoCount -gt 1) { ' --all-bundles' } else { '' })
     $mkRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --cache-root "{1}" --out "{2}" --mesh-group-id 1337{3}' -f $ScriptMakeRegistry, $prepCache, $prepRegistry, $regMultiFlag) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'cold_mh_make_registry.log') -Name 'bench_make_registry cold' -TimeoutMs 120000
     $regJson = Get-JsonFromLine -Text $mkRes.StdOut -What 'bench_make_registry cold'
@@ -1915,8 +1916,8 @@ if ($isIndirectMode) {
 $mhFbWarmCmpRes = Invoke-ProcOrThrow -FileName 'python.exe' -ArgLine ('"{0}" --compare "{1}" "{2}"' -f $ScriptReference, $refRgba, (Join-Path $mhFbRun 'warmup.rgba')) -WorkingDirectory $RepoRoot -LogPath (Join-Path $LogsDir 'mh_fallback_warmup_compare.log') -Name 'mh_fallback warmup compare'
 $mhFbWarmCmp = Get-JsonFromLine -Text $mhFbWarmCmpRes.StdOut -What 'mh_fallback warmup compare'
 Assert-True ([bool]$mhFbWarmCmp.pass) ("mesh-hybrid fallback warmup no coincide con referencia: big={0} cov={1}/{2}" -f $mhFbWarmCmp.big_pixels_gt2, $mhFbWarmCmp.coverage_test, $mhFbWarmCmp.coverage_reference)
-$mhFbBundles = @(Get-ChildItem (Join-Path $mhFbCache 'v11') -Directory -ErrorAction SilentlyContinue)
-Assert-True ($mhFbBundles.Count -ge 1) "mesh-hybrid fallback no genero bundle en $mhFbCache\v11"
+$mhFbBundles = @(Get-ChildItem (Join-Path $mhFbCache 'v11_cg14') -Directory -ErrorAction SilentlyContinue)
+Assert-True ($mhFbBundles.Count -ge 1) "mesh-hybrid fallback no genero bundle en $mhFbCache\v11_cg14"
 
 $configStates['mh_fallback'] = [pscustomobject]@{
     Name = 'mh_fallback'

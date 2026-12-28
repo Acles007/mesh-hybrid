@@ -1151,7 +1151,7 @@ void TestDeltaBinding() {
     Check(g_bindC.calls == 9, "delta: cambio de RS => full rebind 9 llamadas");
 
     g_bindC = BindCounters{};
-    std::vector<RootArg> noShrinkCache;
+    std::vector<BoundRootArg> noShrinkCache;
     BindRootArgsImplTrackedForTest(ClPtr(clv), ops, s->gfx, true, &map, nullptr, nullptr, &noShrinkCache);
     Check(g_bindC.calls == 9 && g_bindC.cbv == 1 && g_bindC.consts == 6,
           "delta: sin shrink no hay CBV dedicado (param0 consts, CBV directo de param4)");

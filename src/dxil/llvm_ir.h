@@ -115,6 +115,9 @@ MsInfo ParseMsInfo(const std::string& ms_ll);
 AsInfo ParseAsInfo(const std::string& as_ll);
 std::vector<SigElem> ParsePsInputs(const std::string& ps_ll);
 bool HasNative16Types(const std::string& ll);
+// v0.10.15: semantica de sistema generada por el rasterizador, ASCII
+// case-insensitive (equivalente a `is_system_generated_ps_input` en Rust).
+bool IsSystemGeneratedPsInput(const std::string& name);
 
 std::string LowerNative16(const std::string& ll);
 std::optional<std::string> VsModeBlocker(const std::string& ms_ll);
@@ -142,11 +145,27 @@ MsConvertResult ConvertMs(const std::string& ms_ll, const std::vector<SigElem>* 
 // Hito 7 Fase 1: selecciona FAST_R16_DIRECT (true) vs FAST_R16_COMPACTED
 // (false), respetando MESH_HYBRID_FAST_R16_MODE=direct|compacted|auto.
 bool ShouldPreferDirectR16(const std::string& ms_ll);
+// v0.10.15: variante con override explicito (paridad con Rust
+// `should_prefer_direct_r16_with_mode`). mode_override vacio/nullopt/"auto"
+// usa la heuristica; "direct"/"compacted" fuerzan la ruta.
+bool ShouldPreferDirectR16WithMode(const std::string& ms_ll,
+                                   const std::optional<std::string>& mode_override);
+inline bool ShouldPreferDirectR16WithMode(const std::string& ms_ll,
+                                          const char* mode_override) {
+    return ShouldPreferDirectR16WithMode(
+        ms_ll, mode_override ? std::optional<std::string>(mode_override) : std::nullopt);
+}
 std::string GenVs(const Meta& meta, const std::vector<SigElem>& ms_outputs,
                   const std::vector<SigElem>* ps_inputs);
 PullVsEligibility AnalyzePullVsEligibility(const std::string& ms_ll_raw);
 PullVsConvertResult ConvertMsToPullVs(const std::string& ms_ll_raw, bool sanitize_nan = true);
 std::vector<std::string> CheckLinkage(const std::string& vs_ll, const std::string& ps_ll);
 bool CountsCanExceedPrims(const std::string& ms_ll, long long bound_prims, long long declared_max_prims);
+// v0.10.16: alinea la firma de salida del VS (metadata `start_row`/`start_col`)
+// a los registros reales de entrada del PS y recoloca outputs extra que
+// solapen mascaras PS. Preserva el resto del LL byte a byte (incluido CRLF).
+// Devuelve nullopt si no hay cambios; lanza IrError si cols/rows no coinciden.
+std::optional<std::string> AlignVsOutputSignature(
+    const std::string& vs_ll_raw, const std::vector<SigElem>& ps_inputs);
 
 }  // namespace mh::dxil::ir

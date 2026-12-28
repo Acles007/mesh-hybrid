@@ -821,7 +821,7 @@ void TestConvertMsTailAndCull() {
         }
         Check(!slotOk.empty(), "ms compacted slot_ok gate uses lane_ok");
         Check(!slotOk.empty() && res.ll.find("= select i1 " + slotOk + ", ") != std::string::npos &&
-                  Contains(res.ll, std::to_string(268500992)),
+                  Contains(res.ll, std::to_string(mh::dxil::kTrashOffset)),
               "ms compacted slot_ok + TRASH guard select");
     }
 

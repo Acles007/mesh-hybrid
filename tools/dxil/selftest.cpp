@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "dxil_converter.h"
@@ -99,6 +100,8 @@ static std::string TrimToken(const std::string& s) {
 // trunc i32 (add v, %emu.gv) to i16 (indice global g*max_verts+v), no v solo.
 // Hito 5B render fix: los argumentos por grupo deben escribir
 // BaseVertexLocation = 0 (value3), manteniendo InstanceCount=1 y StartIndex.
+// En FAST directo se valida la plantilla unica en kDrawArgsOffset
+// (InstanceCount=1, StartIndex=0, BaseVertexLocation=0).
 static bool HasZeroBaseVertexArgs(const std::string& ll) {
     const char* kCall = "call void @dx.op.rawBufferStore.i32(";
     size_t pos = 0;
@@ -106,9 +109,15 @@ static bool HasZeroBaseVertexArgs(const std::string& ll) {
         const size_t lineEnd = ll.find('\n', pos);
         const std::string line = ll.substr(pos, lineEnd == std::string::npos ? std::string::npos : lineEnd - pos);
         pos += std::strlen(kCall);
-        if (line.find("i8 15, i32 4)") != std::string::npos &&
-            line.find(", i32 0, i32 1, i32 ") != std::string::npos &&
+        if (line.find("i8 15, i32 4)") == std::string::npos) continue;
+        // Compacted: registro por grupo (IndexCount=0, InstanceCount=1,
+        // StartIndex=%emu.iv2, BaseVertexLocation=0).
+        if (line.find(", i32 0, i32 1, i32 ") != std::string::npos &&
             line.find(", i32 0, i8 15, i32 4)") != std::string::npos)
+            return true;
+        // Direct R16: plantilla (IndexCount=%emu.ic, InstanceCount=1,
+        // StartIndex=0, BaseVertexLocation=0).
+        if (line.find(", i32 1, i32 0, i32 0, i8 15, i32 4)") != std::string::npos)
             return true;
     }
     return false;
@@ -117,6 +126,7 @@ static bool HasZeroBaseVertexArgs(const std::string& ll) {
 static bool HasGlobalVertexI16Stores(const std::string& ll) {
     std::vector<std::string> addGvNames;
     std::vector<std::string> truncNames;
+    std::vector<std::pair<std::string, std::string>> truncSources;
     size_t pos = 0;
     while (pos <= ll.size()) {
         const size_t nl = ll.find('\n', pos);
@@ -133,9 +143,39 @@ static bool HasGlobalVertexI16Stores(const std::string& ll) {
             const size_t to = rhs.find(" to i16");
             if (to != std::string::npos) {
                 const std::string src = TrimToken(rhs.substr(10, to - 10));
-                if (std::find(addGvNames.begin(), addGvNames.end(), src) != addGvNames.end())
-                    truncNames.push_back(lhs);
+                truncSources.emplace_back(lhs, src);
             }
+        }
+    }
+    // El trunc puede consumir directamente el add (v + %emu.gv) o el select
+    // de validez que elige entre ese add y %emu.gv.
+    for (const auto& ts : truncSources) {
+        if (std::find(addGvNames.begin(), addGvNames.end(), ts.second) != addGvNames.end())
+            truncNames.push_back(ts.first);
+    }
+    size_t scanPos = 0;
+    while (scanPos <= ll.size()) {
+        const size_t nl = ll.find('\n', scanPos);
+        const std::string line = ll.substr(scanPos, nl == std::string::npos ? std::string::npos : nl - scanPos);
+        scanPos = (nl == std::string::npos) ? ll.size() + 1 : nl + 1;
+        const std::string t = TrimToken(line);
+        const size_t eq = t.find(" = ");
+        if (eq == std::string::npos || eq == 0 || t[0] != '%') continue;
+        const std::string lhs = t.substr(0, eq);
+        const std::string rhs = t.substr(eq + 3);
+        if (rhs.rfind("select i1 ", 0) != 0) continue;
+        bool selectsGv = false;
+        for (const std::string& a : addGvNames) {
+            if (rhs.find(", i32 " + a + ",") != std::string::npos ||
+                rhs.find(", i32 " + a + ")") != std::string::npos) {
+                selectsGv = true;
+                break;
+            }
+        }
+        if (!selectsGv) continue;
+        for (const auto& ts : truncSources) {
+            if (ts.second == lhs && std::find(truncNames.begin(), truncNames.end(), ts.first) == truncNames.end())
+                truncNames.push_back(ts.first);
         }
     }
     const char* kCall = "call void @dx.op.rawBufferStore.i16(";
@@ -405,9 +445,10 @@ static bool RunFlagsContractPure() {
         !ValidateVariantMetaForTest(fastNoAvailBit, true, &err) &&
         Contains(err, "AVAILABLE|INDEX_ONLY");
 
-    // 5) bit reservado 1<<9 rechazado en FAST y FALLBACK (bits 0..8 conocidos).
-    const VariantMeta fastReserved = MakeFastVariant(fastBase | kVariantFlagNanFreeFast | (1u << 9));
-    const VariantMeta fbReserved = MakeFallbackVariant(kVariantFlagAvailable | (1u << 9));
+    // 5) bit reservado 1<<10 rechazado en FAST y FALLBACK (bits 0..9 conocidos;
+    // bit 9 = PACKED_ATTR solo FALLBACK).
+    const VariantMeta fastReserved = MakeFastVariant(fastBase | kVariantFlagNanFreeFast | (1u << 10));
+    const VariantMeta fbReserved = MakeFallbackVariant(kVariantFlagAvailable | (1u << 10));
     err.clear();
     const bool fastReservedRejected = !ValidateVariantMetaForTest(fastReserved, true, &err) &&
                                       Contains(err, "unknown bits");
@@ -416,7 +457,7 @@ static bool RunFlagsContractPure() {
                                     Contains(err, "unknown bits");
 
     // 5b) Hito 5B ABI 11: constantes de region indirecta / trash y flags
-    // INDEX_R16 (bit 7) + COMPACTED (bit 8).
+    // INDEX_R16 (bit 7), COMPACTED (bit 8) y PACKED_ATTR (bit 9).
     bool abi11ConstantsOk = true;
     abi11ConstantsOk = abi11ConstantsOk && kIndirectDrawArgStride == 20u;
     abi11ConstantsOk = abi11ConstantsOk && kDrawArgsRegionBytes == 64u * 1024u;
@@ -426,7 +467,8 @@ static bool RunFlagsContractPure() {
     abi11ConstantsOk = abi11ConstantsOk && kTrashOffset == kScratchCap + kDrawArgsRegionBytes;
     abi11ConstantsOk = abi11ConstantsOk && kVariantFlagIndexR16 == (1u << 7);
     abi11ConstantsOk = abi11ConstantsOk && kVariantFlagCompacted == (1u << 8);
-    abi11ConstantsOk = abi11ConstantsOk && kKnownVariantFlagsMask == 0x1FFu;
+    abi11ConstantsOk = abi11ConstantsOk && kVariantFlagPackedAttr == (1u << 9);
+    abi11ConstantsOk = abi11ConstantsOk && kKnownVariantFlagsMask == 0x3FFu;
 
     // R16 compacted valido: max_verts=64 => cota uint16 65536/64=1024 grupos
     // (min con kMaxFastGroups=3264 y con kScratchCap/idx_bytes).
@@ -451,14 +493,20 @@ static bool RunFlagsContractPure() {
     err.clear();
     const bool fastC32Ok = ValidateVariantMetaForTest(fastC32, true, &err) &&
                            fastC32.max_groups == 3264u && fastC32.index_size == 4u;
-    // M3: R16 sin COMPACTED rechazado (el emisor legacy non-compacted escribe
-    // indices R32 y el proxy elegiria R16_UINT si INDEX_R16 estuviera activo).
-    VariantMeta fastR16NC =
-        MakeFastVariant(fastBase | kVariantFlagIndexR16);
-    fastR16NC.index_size = 2;  // layout no compacted (formula antigua)
+    // Hito 7: INDEX_R16 sin COMPACTED es valido (FAST_R16_DIRECT) con el
+    // layout compacted; el layout legacy non-compacted se sigue rechazando.
+    const VariantMeta fastR16Direct =
+        MakeFastCompactedVariant(fastBase | kVariantFlagIndexR16, 2);
     err.clear();
-    const bool fastR16NcRejected = !ValidateVariantMetaForTest(fastR16NC, true, &err) &&
-                                   Contains(err, "INDEX_R16 requires COMPACTED");
+    const bool fastR16DirectOk = ValidateVariantMetaForTest(fastR16Direct, true, &err) &&
+                                 fastR16Direct.index_size == 2u;
+    VariantMeta fastR16Legacy =
+        MakeFastVariant(fastBase | kVariantFlagIndexR16);
+    fastR16Legacy.index_size = 2;  // layout no compacted (formula antigua)
+    err.clear();
+    const bool fastR16LegacyRejected =
+        !ValidateVariantMetaForTest(fastR16Legacy, true, &err) &&
+        (Contains(err, "uint16") || Contains(err, "scratch layout"));
 
     // Rechazos ABI 11.
     const VariantMeta c16WithoutAvail =
@@ -535,11 +583,13 @@ static bool RunFlagsContractPure() {
     const bool fastUnavailableOk = ValidateVariantMetaForTest(fastUnavail, true, &err);
 
     // Cache: bundle NanFree vs sanitizado y politica de request.
+    // Sin AS (dxil_as_hash == 0): wantsFast sigue activo para probar la
+    // politica NaN de la cache FAST.
     MetaFile metaNanFree{};
     metaNanFree.dxil_ms_hash = 0x1111;
     metaNanFree.dxil_ps_hash = 0x2222;
     metaNanFree.root_sig_hash = 0x3333;
-    metaNanFree.dxil_as_hash = 0x4444;
+    metaNanFree.dxil_as_hash = 0;
     metaNanFree.fast = fastNanFree;
     metaNanFree.fallback = fbSan;
 
@@ -547,7 +597,7 @@ static bool RunFlagsContractPure() {
     metaSan.dxil_ms_hash = 0x1111;
     metaSan.dxil_ps_hash = 0x2222;
     metaSan.root_sig_hash = 0x3333;
-    metaSan.dxil_as_hash = 0x4444;
+    metaSan.dxil_as_hash = 0;
     metaSan.fast = fastSan;
     metaSan.fallback = fbSan;
 
@@ -557,11 +607,11 @@ static bool RunFlagsContractPure() {
     metaNoNan.dxil_ms_hash = 0x1111;
     metaNoNan.dxil_ps_hash = 0x2222;
     metaNoNan.root_sig_hash = 0x3333;
-    metaNoNan.dxil_as_hash = 0x4444;
+    metaNoNan.dxil_as_hash = 0;
     metaNoNan.fast = MakeFastVariant(fastBase);
     metaNoNan.fallback = fbSan;
 
-    const uint64_t effMs = 0x1111, effPs = 0x2222, effAs = 0x4444;
+    const uint64_t effMs = 0x1111, effPs = 0x2222, effAs = 0;
 
     // Asegura MESH_HYBRID_STRICT_NAN ausente durante el test de coincidencia.
     wchar_t savedStrict[64] = L"";
@@ -641,7 +691,7 @@ static bool RunFlagsContractPure() {
     const bool ok = fastNanFreeOk && fastSanOk && fbSanOk && fbNanFreeRejected &&
                     conflictRejected && missingBitsRejected && fastReservedRejected &&
                     fbReservedRejected && abi11ConstantsOk && fastC16Ok && fastC16V256Ok &&
-                    fastC32Ok && fastR16NcRejected &&
+                    fastC32Ok && fastR16DirectOk && fastR16LegacyRejected &&
                     abi11MissingBitsRejected && abi11IndexCoherenceRejected &&
                     abi11BadIndexSizeRejected && abi11FallbackRejected && abi11LayoutRejected &&
                     fastUnavailableOk && nanFreeTrustFalseRejected && nanFreeForceFbRejected &&
@@ -656,17 +706,19 @@ static bool RunFlagsContractPure() {
         "missing_bits_rej=%d resv_fast_rej=%d resv_fb_rej=%d cache_nanfree_trust0_rej=%d "
         "cache_nanfree_fbfb_rej=%d cache_san_trust1_rej=%d cache_nanfree_hit=%d "
         "cache_san_hit=%d no_nan_policy_rej=%d strict_nanfree_rej=%d strict_san_hit=%d "
-        "strict0_nanfree_hit=%d | abi11 const=%d c16=%d c16v256=%d c32=%d r16nc_rej=%d "
-        "miss_bits_rej=%d idx_coh_rej=%d bad_idx_rej=%d fb_rej=%d layout_rej=%d unavail_ok=%d\n",
+        "strict0_nanfree_hit=%d | abi11 const=%d c16=%d c16v256=%d c32=%d r16direct=%d "
+        "r16legacy_rej=%d miss_bits_rej=%d idx_coh_rej=%d bad_idx_rej=%d fb_rej=%d "
+        "layout_rej=%d unavail_ok=%d\n",
         (int)fastNanFreeOk, (int)fastSanOk, (int)fbSanOk, (int)fbNanFreeRejected,
         (int)conflictRejected, (int)missingBitsRejected, (int)fastReservedRejected,
         (int)fbReservedRejected, (int)nanFreeTrustFalseRejected, (int)nanFreeForceFbRejected,
         (int)sanTrustTrueRejected, (int)nanFreeTrustTrueHit, (int)sanTrustFalseHit,
         (int)noNanPolicyRejected, (int)strictNanFreeRejected, (int)strictSanHit,
         (int)strictZeroNanFreeHit, (int)abi11ConstantsOk, (int)fastC16Ok, (int)fastC16V256Ok,
-        (int)fastC32Ok, (int)fastR16NcRejected, (int)abi11MissingBitsRejected,
-        (int)abi11IndexCoherenceRejected, (int)abi11BadIndexSizeRejected,
-        (int)abi11FallbackRejected, (int)abi11LayoutRejected, (int)fastUnavailableOk);
+        (int)fastC32Ok, (int)fastR16DirectOk, (int)fastR16LegacyRejected,
+        (int)abi11MissingBitsRejected, (int)abi11IndexCoherenceRejected,
+        (int)abi11BadIndexSizeRejected, (int)abi11FallbackRejected, (int)abi11LayoutRejected,
+        (int)fastUnavailableOk);
     return ok;
 }
 
@@ -864,11 +916,12 @@ int main(int argc, char** argv) {
         std::printf("FAST unavailable: %s\n", r.reason.c_str());
     } else {
         if (!(r.meta.fast.flags & kVariantFlagIndexOnly)) return 7;
-        // Hito 5B ABI 11: FAST debe salir compacted R16 (AVAILABLE|INDEX_ONLY|
-        // COMPACTED|INDEX_R16, index_size=2, layout capado a kMaxFastGroups).
-        constexpr uint32_t needC =
-            kVariantFlagAvailable | kVariantFlagIndexOnly | kVariantFlagCompacted | kVariantFlagIndexR16;
-        if ((r.meta.fast.flags & needC) != needC || r.meta.fast.index_size != 2u) return 44;
+        // Hito 5B ABI 11 / Hito 7: FAST debe salir R16 (directo o compacted,
+        // AVAILABLE|INDEX_ONLY|INDEX_R16, index_size=2) con layout capado a
+        // kMaxFastGroups.
+        constexpr uint32_t needR16 =
+            kVariantFlagAvailable | kVariantFlagIndexOnly | kVariantFlagIndexR16;
+        if ((r.meta.fast.flags & needR16) != needR16 || r.meta.fast.index_size != 2u) return 44;
         if (r.meta.fast.draw_args_offset != kDrawArgsOffset || r.meta.fast.trash_offset != kTrashOffset ||
             r.meta.fallback.draw_args_offset != kDrawArgsOffset || r.meta.fallback.trash_offset != kTrashOffset)
             return 45;
@@ -930,19 +983,27 @@ int main(int argc, char** argv) {
     }
     if (!r.fast_cs.empty()) {
         std::int32_t dhr = dxc::Disassemble(r.fast_cs, &ll, &err);
+        const bool fastCompacted = (r.meta.fast.flags & kVariantFlagCompacted) != 0u;
         const bool hasI16 = HasCanonicalRawStoreI16(ll);
         const bool hasGvI16 = HasGlobalVertexI16Stores(ll);
         const bool hasBase0 = HasZeroBaseVertexArgs(ll);
         const bool hasWave = HasCanonicalWaveOps(ll);
         const bool hasAtomic = HasCanonicalAtomicAdd(ll);
-        const bool hasArgsRegion = Contains(ll, "268435456") && Contains(ll, "268500976") &&
-                                   Contains(ll, "268500992");
-        std::printf("fast_cs disasm hr=%08x len=%zu idxstore=%d i16=%d gv_i16=%d base0=%d wave=%d "
-                    "atomic=%d args_region=%d sm_ok=%d\n",
-                    static_cast<unsigned>(dhr), ll.size(), Contains(ll, "rawBufferStore.i32"), hasI16,
-                    hasGvI16, hasBase0, hasWave, hasAtomic, hasArgsRegion, Contains(ll, csSmNeedle));
+        // Compacted: kDrawArgsOffset + kIndirectCountOffset + kTrashOffset.
+        // Direct R16: kDrawArgsOffset + kEmuVsParamsOffset + kTrashOffset.
+        const bool hasArgsRegion = fastCompacted
+                                       ? (Contains(ll, "50331648") && Contains(ll, "50397168") &&
+                                          Contains(ll, "50397184"))
+                                       : (Contains(ll, "50331648") && Contains(ll, "50396928") &&
+                                          Contains(ll, "50397184"));
+        const bool compactedOpsOk = fastCompacted ? (hasWave && hasAtomic) : true;
+        std::printf("fast_cs disasm hr=%08x len=%zu compacted=%d idxstore=%d i16=%d gv_i16=%d "
+                    "base0=%d wave=%d atomic=%d args_region=%d sm_ok=%d\n",
+                    static_cast<unsigned>(dhr), ll.size(), static_cast<int>(fastCompacted),
+                    Contains(ll, "rawBufferStore.i32"), hasI16, hasGvI16, hasBase0, hasWave,
+                    hasAtomic, hasArgsRegion, Contains(ll, csSmNeedle));
         if (dhr != 0 || !Contains(ll, "rawBufferStore.i32") || !hasI16 || !hasGvI16 || !hasBase0 ||
-            !hasWave || !hasAtomic || !hasArgsRegion || Contains(ll, "!dbg") || !Contains(ll, csSmNeedle))
+            !compactedOpsOk || !hasArgsRegion || Contains(ll, "!dbg") || !Contains(ll, csSmNeedle))
             return 11;
     }
     {
@@ -988,8 +1049,8 @@ int main(int argc, char** argv) {
         };
         SetEnvironmentVariableW(L"MESH_HYBRID_STRICT_NAN", nullptr);
 
-        constexpr uint32_t needCompactFlags =
-            kVariantFlagAvailable | kVariantFlagIndexOnly | kVariantFlagCompacted | kVariantFlagIndexR16;
+        constexpr uint32_t needR16Flags =
+            kVariantFlagAvailable | kVariantFlagIndexOnly | kVariantFlagIndexR16;
         auto fastIsSanitized = [](const ConvertResult& c) -> bool {
             return c.ok && (c.meta.fast.flags & kVariantFlagAvailable) != 0u &&
                    (c.meta.fast.flags & kVariantFlagNanFreeFast) == 0u &&
@@ -1029,7 +1090,7 @@ int main(int argc, char** argv) {
         r0.trust_asset_finite = false;
         ConvertResult s1 = ConvertMeshShader(r0);
         const bool okS1 = !s1.from_cache && fastIsSanitized(s1) &&
-                          (s1.meta.fast.flags & needCompactFlags) == needCompactFlags &&
+                          (s1.meta.fast.flags & needR16Flags) == needR16Flags &&
                           s1.meta.fast.index_size == 2u;
         ConvertResult s2 = ConvertMeshShader(r0);
         const bool okS2 = s2.from_cache && fastIsSanitized(s2);
@@ -1047,7 +1108,7 @@ int main(int argc, char** argv) {
         rs.layout_hash = lh ^ 0x00000000005771C7ULL;
         ConvertResult st1 = ConvertMeshShader(rs);
         const bool okSt1 = !st1.from_cache && fastIsSanitized(st1) &&
-                           (st1.meta.fast.flags & needCompactFlags) == needCompactFlags;
+                           (st1.meta.fast.flags & needR16Flags) == needR16Flags;
         ConvertResult st2 = ConvertMeshShader(rn);
         const bool okSt2 = !st2.from_cache && fastIsSanitized(st2);
         restoreStrictEnv();
@@ -1081,7 +1142,9 @@ int main(int argc, char** argv) {
     ConvertResult rAs = ConvertMeshShader(ra);
     std::printf("as reject ok=%d hr=%08x flags=%08x reason=%s\n", static_cast<int>(rAs.ok),
                 static_cast<unsigned>(rAs.hresult), rAs.flags, rAs.reason.c_str());
-    if (rAs.ok || rAs.hresult != static_cast<std::int32_t>(0x80070057L) ||
+    // Hito 7: AS+MS soportado; un AS invalido falla en el desensamblado con
+    // flags Rejected|Amplification (E_FAIL) en lugar del antiguo E_INVALIDARG.
+    if (rAs.ok || rAs.hresult != static_cast<std::int32_t>(0x80004005L) ||
         !(rAs.flags & kVariantFlagRejected) || !(rAs.flags & kVariantFlagAmplification))
         return 16;
     {
@@ -1091,7 +1154,7 @@ int main(int argc, char** argv) {
                       static_cast<unsigned long long>(ms8));
         std::string j;
         const bool readOk = ReadTextFile(std::wstring(L"failed\\") + std::filesystem::path(name).wstring(), j);
-        const bool jsonOk = readOk && Contains(j, "\"hresult\":\"0x80070057\"") && Contains(j, "\"hr\":\"0x80070057\"");
+        const bool jsonOk = readOk && Contains(j, "\"hresult\":\"0x80004005\"") && Contains(j, "\"hr\":\"0x80004005\"");
         std::printf("json_fail_0x ok=%d file=%s\n", static_cast<int>(jsonOk), name);
         if (!jsonOk) return 24;
     }
@@ -1245,7 +1308,7 @@ int main(int argc, char** argv) {
         MetaFile m{};
         std::string lerr4;
         if (!LoadBundle(rc.cache_root, rc.layout_hash, m, nullptr, nullptr, nullptr, nullptr, &lerr4)) return 33;
-        const std::wstring metaPath = BundleDir(rc.cache_root, rc.layout_hash) + L"\\meta.bin";
+        const std::wstring metaPath = c1.bundle_dir + L"\\meta.bin";
         std::vector<uint8_t> bytes;
         {
             std::ifstream in(std::filesystem::path(metaPath), std::ios::binary);
